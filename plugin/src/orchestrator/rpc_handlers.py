@@ -437,7 +437,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "stall_threshold_sec": {"type": "integer", "minimum": 1},
                 "effort_plan": {
                     "type": "object",
-                    "description": "{target_effort, selection_reason, planned_source[, override_unavailable_reason]}",
+                    "description": "Audit-only inheritance record (planned_source='explicit' forbidden; omit model and reasoning_effort on spawn_agent to inherit parent).",
                 },
             },
             "required": ["run_id", "name", "role"],
@@ -789,7 +789,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                 "session_id": {"type": "string", "minLength": 1},
                 "effort_plan": {
                     "type": "object",
-                    "description": "{target_effort, selection_reason, planned_source[, override_unavailable_reason]}",
+                    "description": "Audit-only inheritance record (planned_source='explicit' forbidden; omit model and reasoning_effort on spawn_agent to inherit parent).",
                 },
                 "options": {
                     "type": "object",
@@ -2508,6 +2508,7 @@ class RpcDispatcher:
                 "host_tool": "spawn_agent",
                 "task_name": inferred_task_name,
                 "target_agent_path": target_agent_path,
+                "omit_arguments": ["model", "reasoning_effort"],
                 "step_id": step["id"],
                 "message_id": msg["id"],
                 "workspace_path": hint_path,

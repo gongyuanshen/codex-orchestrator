@@ -129,11 +129,15 @@ def test_mode_files_keep_their_own_normal_path_macros(mode: str) -> None:
 
 def test_reasoning_effort_policy_is_shared_by_all_modes() -> None:
     shared = shared_text()
-    assert "`medium`" in shared and "`high`" in shared and "`ultra`" in shared
+    assert "ALWAYS omit both `model` and `reasoning_effort`" in shared
     assert "reference/reasoning-effort.md" in shared
-    assert "choose it for the task or omit it" not in shared
+    assert "Use `medium`" not in shared and "choose it for the task or omit it" not in shared
     for mode in MODES:
-        assert "choose it for the task or omit it" not in skill_text(mode)
+        text = skill_text(mode)
+        assert "omit `model` and `reasoning_effort`" in text, mode
+        assert "choose it for the task or omit it" not in text
+        assert "Pick each worker's reasoning tier" not in text
+        assert "tier per Route A" not in text
 
 
 def test_teamwork_clarifies_inline_and_keeps_interviewer_optional() -> None:

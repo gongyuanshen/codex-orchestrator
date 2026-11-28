@@ -286,6 +286,7 @@ def _json_or_none(raw: Any) -> Any:
 EFFORT_SOURCES = frozenset({
     "explicit", "role_override", "agents_default", "model_default", "session_inheritance", "unknown",
 })
+EFFORT_PLAN_SOURCES = frozenset(EFFORT_SOURCES - {"explicit"})
 EFFORT_EVIDENCE_KINDS = frozenset({"first_turn", "catalog_snapshot", "spawn_result"})
 _EFFORT_PLAN_KEYS = frozenset({"target_effort", "selection_reason", "planned_source", "override_unavailable_reason"})
 _EFFORT_OBSERVATION_KEYS = frozenset({"observed_effort", "observed_source", "evidence_ref", "evidence_kind", "codex_thread_id"})
@@ -298,7 +299,7 @@ def _short_label(value: Any, field: str) -> str:
 
 
 def normalize_effort_plan(plan: Any) -> dict[str, Any]:
-    """Validate a per-task effort plan (frozen with the dispatch; observability only, never a gate)."""
+    """Validate an audit-only effort plan (coordinator explicit selection is forbidden; never a gate)."""
     if not isinstance(plan, dict):
         raise ValueError("effort_plan must be an object")
     unknown = set(plan) - _EFFORT_PLAN_KEYS
@@ -310,8 +311,13 @@ def normalize_effort_plan(plan: Any) -> dict[str, Any]:
         raise ValueError("effort_plan.selection_reason must be a nonblank string")
     result["selection_reason"] = reason.strip()
     source = plan.get("planned_source")
-    if source not in EFFORT_SOURCES:
-        raise ValueError(f"effort_plan.planned_source must be one of {sorted(EFFORT_SOURCES)}")
+    if source == "explicit":
+        raise ValueError(
+            "Coordinator-selected reasoning effort (planned_source='explicit') is forbidden; "
+            "omit model and reasoning_effort on spawn_agent so subagents inherit the parent session"
+        )
+    if source not in EFFORT_PLAN_SOURCES:
+        raise ValueError(f"effort_plan.planned_source must be one of {sorted(EFFORT_PLAN_SOURCES)}")
     result["planned_source"] = source
     override = plan.get("override_unavailable_reason")
     if override is not None:

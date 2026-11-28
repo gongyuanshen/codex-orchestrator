@@ -1,4 +1,4 @@
-# Route A · workflow5 · 0.6.13/schema10
+# Route A · workflow5 · 0.6.14/schema10
 
 Read references on demand:
 
@@ -11,7 +11,7 @@ Read references on demand:
 | Stored workflow0..4 | [legacy](reference/legacy-resume.md) |
 | Missing role | [inline roles](reference/inline-roles.md) |
 | Human board post or pause/stop | [controls](reference/human-control.md) |
-| Choose/record reasoning effort | [effort](reference/reasoning-effort.md) |
+| Inherit parent model & effort | [effort](reference/reasoning-effort.md) |
 | Named tool absent from core | [advanced tools](reference/advanced-tools.md): `tool_advanced(tool=..., arguments=...)` |
 
 ## Hard rules
@@ -22,7 +22,7 @@ Read references on demand:
 
 ## Subagent rules
 
-- On spawn, omit `model`; use Codex role and session settings. Always omit both `model` and `reasoning_effort` with `fork_turns="all"`. Pass `reasoning_effort` only with `fork_turns="none"` when host schema and model support the requested tier. Use `medium` for bounded reads, `high` for critical/cross-module analysis, `ultra` only if needed. Record plan and observation.
+- On EVERY `spawn_agent` (both `fork_turns="none"` and `fork_turns="all"`, across all roles/helpers), ALWAYS omit both `model` and `reasoning_effort`. Coordinator and helpers MUST NOT choose, override, or adjust a subagent's model or reasoning effort; every subagent inherits the parent session's model and reasoning effort via Codex session settings ([effort](reference/reasoning-effort.md)).
 - Check the live `spawn_agent` schema and active `CODEX_HOME` (default `~/.codex`) agents directory. If absent, omit `agent_type` and inline the linked role contract; keep the logical role.
 - A custom `agent_type` applies regardless of `fork_turns`. Use `fork_turns: "none"` for verifier/challenger unbiased blind review; `fork_turns: "all"` allows warm KV cache for coders and scoped investigators.
 - `max_depth = 2`: interviewer, investigator and challenger never spawn. Depth-1 planner/coder/swarm_worker/verifier may delegate only read-only cross-module lookup to investigators; helpers never edit, register on 18790 or submit receipts.

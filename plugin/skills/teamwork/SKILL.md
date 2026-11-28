@@ -21,11 +21,11 @@ If requirements are ambiguous, clarify them yourself in the main conversation: a
 
 ### Step 2: Ownership plan (`planner`)
 
-For non-trivial decomposition spawn `planner` (`fork_turns="none"`; tier per Route A). Persist locked interfaces, mutually exclusive `file_ownership`, verifiable acceptance criteria and merge order via `task_packet_save`; confirm with `task_packet_get(run_id=run_id)`.
+For non-trivial decomposition spawn `planner` (`fork_turns="none"`; always omit `model` and `reasoning_effort` to inherit parent). Persist locked interfaces, mutually exclusive `file_ownership`, verifiable acceptance criteria and merge order via `task_packet_save`; confirm with `task_packet_get(run_id=run_id)`.
 
 ### Step 3: Parallel implementation (`coder`)
 
-Register the logical `verifier` (or per-slice `verifier_1`, `verifier_2`, ...), then per admitted writer: `workflow_prepare_dispatch(create_workspace=True, task_name="coder_1", owner="coder-1", verifier="verifier", dispatch_action="dispatch", ...)` → `spawn_agent` → `native_action_record_call`. Poll per Route A.
+Register the logical `verifier` (or per-slice `verifier_1`, `verifier_2`, ...), then per admitted writer: `workflow_prepare_dispatch(create_workspace=True, task_name="coder_1", owner="coder-1", verifier="verifier", dispatch_action="dispatch", ...)` → `spawn_agent` (always omit `model` and `reasoning_effort` to inherit parent) → `native_action_record_call`. Poll per Route A.
 
 ### Step 4: Two-stage verification (`verifier`)
 

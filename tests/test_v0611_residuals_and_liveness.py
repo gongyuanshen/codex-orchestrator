@@ -243,16 +243,21 @@ def test_role_based_default_stall_threshold(env):
 # Structured reasoning-effort plan and observation
 # ---------------------------------------------------------------------------
 
-PLAN = {"target_effort": "medium", "selection_reason": "bounded read-only contract check", "planned_source": "explicit"}
+PLAN = {"target_effort": "ultra", "selection_reason": "inherit parent session effort", "planned_source": "session_inheritance"}
 
 
 def test_effort_plan_via_register_and_dispatch_options(env):
     project, db, mgr, dispatcher = env
     run_id = _run(dispatcher, project)
+    with pytest.raises(ValueError, match="forbidden"):
+        dispatcher.dispatch("worker_register", {
+            "run_id": run_id, "name": "bad_explicit", "role": "coder",
+            "effort_plan": {**PLAN, "target_effort": "medium", "planned_source": "explicit"},
+        })
     worker = dispatcher.dispatch("worker_register", {"run_id": run_id, "name": "helper", "role": "investigator",
                                                      "effort_plan": PLAN})
-    assert worker["effort_plan"]["target_effort"] == "medium"
-    assert worker["effort_plan"]["planned_source"] == "explicit" and worker["effort_plan"]["recorded_at"] > 0
+    assert worker["effort_plan"]["target_effort"] == "ultra"
+    assert worker["effort_plan"]["planned_source"] == "session_inheritance" and worker["effort_plan"]["recorded_at"] > 0
     with pytest.raises(ValueError, match="planned_source"):
         dispatcher.dispatch("worker_register", {"run_id": run_id, "name": "bad", "role": "coder",
                                                 "effort_plan": {**PLAN, "planned_source": "guess"}})
@@ -262,15 +267,22 @@ def test_effort_plan_via_register_and_dispatch_options(env):
 
     dispatcher.dispatch("task_packet_save", {"run_id": run_id, "title": "T", "goal": "G",
         "file_ownership": {"coder_1": ["main.py"]}, "acceptance_criteria": ["AC-1"]})
-    high = {"target_effort": "high", "selection_reason": "cross-module change", "planned_source": "explicit"}
+    with pytest.raises(ValueError, match="forbidden"):
+        dispatcher.dispatch("workflow_prepare_dispatch", {
+            "run_id": run_id, "create_workspace": True, "owner": "coder_1", "task_name": "coder_1",
+            "verifier": "verifier_1", "step_key": "s1", "criteria": ["AC-1"], "instruction": "do it",
+            "options": {"effort_plan": {**PLAN, "target_effort": "high", "planned_source": "explicit"}},
+        })
+    inherited = {"target_effort": "ultra", "selection_reason": "fixed to parent session", "planned_source": "session_inheritance"}
     prep = dispatcher.dispatch("workflow_prepare_dispatch", {
         "run_id": run_id, "create_workspace": True, "owner": "coder_1", "task_name": "coder_1",
         "verifier": "verifier_1", "step_key": "s1", "criteria": ["AC-1"], "instruction": "do it",
-        "options": {"effort_plan": high},
+        "options": {"effort_plan": inherited},
     })
-    assert db.get_worker_by_name(run_id, "coder_1")["effort_plan"]["target_effort"] == "high"
+    assert prep["native_call_hint"]["omit_arguments"] == ["model", "reasoning_effort"]
+    assert db.get_worker_by_name(run_id, "coder_1")["effort_plan"]["target_effort"] == "ultra"
 
-    observation = {"observed_effort": "high", "observed_source": "explicit",
+    observation = {"observed_effort": "ultra", "observed_source": "session_inheritance",
                    "evidence_ref": "rollout first turn #1", "evidence_kind": "first_turn"}
     recorded = dispatcher.dispatch("native_action_record_call", {
         "run_id": run_id, "action_id": prep["action_id"], "claim_token": prep["claim_token"],
@@ -279,7 +291,7 @@ def test_effort_plan_via_register_and_dispatch_options(env):
     })
     assert recorded["status"] == "confirmed"
     stored = db.get_worker_by_name(run_id, "coder_1")["effort_observation"]
-    assert stored["observed_effort"] == "high" and stored["evidence_kind"] == "first_turn"
+    assert stored["observed_effort"] == "ultra" and stored["evidence_kind"] == "first_turn"
 
 
 def test_effort_observation_validation(env):

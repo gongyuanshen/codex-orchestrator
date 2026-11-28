@@ -13,11 +13,11 @@ Every `task/rework/review/result` is bound with `step_id=step["id"]` to the step
 
 ### 1. Run, plan & channels
 
-`run_list(status="active", mode="swarm")`, else `run_create(mode="swarm", ...)` per Route A. For non-trivial decomposition spawn `planner` (`fork_turns="none"`); freeze `task_packet_save` with mutually exclusive ownership; open channels with `board_post` (`main`, `#backend`, `#ui`, `#verify`).
+`run_list(status="active", mode="swarm")`, else `run_create(mode="swarm", ...)` per Route A. For non-trivial decomposition spawn `planner` (`fork_turns="none"`, omitting `model` and `reasoning_effort` to inherit parent); freeze `task_packet_save` with mutually exclusive ownership; open channels with `board_post` (`main`, `#backend`, `#ui`, `#verify`).
 
 ### 2. Isolated workers
 
-Register the logical `verifier` (or per-slice `verifier_1`, `verifier_2`, ...), then per slice: `workflow_prepare_dispatch(create_workspace=True, task_name="backend_1", owner="backend-1", verifier="verifier", dispatch_action="dispatch", ...)` → `spawn_agent` (`fork_turns="all"` when context is warm) → `native_action_record_call`. Pick each worker's reasoning tier per task ([reasoning-effort](../reference/reasoning-effort.md)).
+Register the logical `verifier` (or per-slice `verifier_1`, `verifier_2`, ...), then per slice: `workflow_prepare_dispatch(create_workspace=True, task_name="backend_1", owner="backend-1", verifier="verifier", dispatch_action="dispatch", ...)` → `spawn_agent` (`fork_turns="all"` when context is warm; always omit `model` and `reasoning_effort` to inherit parent, per [reasoning-effort](../reference/reasoning-effort.md)) → `native_action_record_call`.
 
 ### 3. Anti-context-explosion (CRITICAL)
 
@@ -30,7 +30,7 @@ Workers never paste diffs, logs or long prose into replies. They submit with `wo
 
 ### 5. Cross-verification, sequential merge & close
 
-1. On the first `#verify` handoff, spawn the verifier per Route A step 5 (`task_name="verifier_1"`, `fork_turns="none"`; it runs `workflow_verifier_turn` prepare → verify → record) and reuse it via `followup_task` for all later handoffs, rework and integrated gates.
+1. On the first `#verify` handoff, spawn the verifier per Route A step 5 (`task_name="verifier_1"`, `fork_turns="none"`, omitting `model` and `reasoning_effort`; it runs `workflow_verifier_turn` prepare → verify → record) and reuse it via `followup_task` for all later handoffs, rework and integrated gates.
 2. On `VERDICT: FAIL`, route rework to the owning `swarm_worker` thread via `followup_task`.
 3. Run `workspace_status`/`workspace_diff`/`workspace_merge_preview` across verified workspaces as parallel calls, then `workspace_merge(workspace_id, strategy="merge")` sequentially.
 4. Integrated gate (`scope="integrated"`), then `workflow_closeout_run(run_id)`; report leftovers.

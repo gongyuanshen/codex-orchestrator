@@ -18,7 +18,7 @@ Resume/create Boost; freeze verbatim goal, owner paths and criteria.
 Use a read-only investigator for substantive unknowns (actual callers, shared state, reproduction, independent work); known local fixes need no extra author. Post `route_decision` via `board_post(msg_type="info")`: packet version, grounds, ownership/dependency boundary.
 
 - **Solo**: [local-steps](../reference/local-steps.md) gives exact arguments. `workflow_prepare_dispatch(dispatch_action="accept_local")` registers the owner and logical verifier, bundles `workflow_step_save(execution_kind="coordinator_local")`, dispatch with `agent_id=step["owner_agent_id"]`, and accept. Edit/test; `submit_local_for_verify` submits and prepares the review. Revisions: `local_revision_boundary → task_packet_save → fresh local_revision_boundary → workflow_step_save`.
-- **Delegation**: `workflow_prepare_dispatch(dispatch_action="dispatch", create_workspace=True, ...)` → spawn the scoped coder → `native_action_record_call`.
+- **Delegation**: `workflow_prepare_dispatch(dispatch_action="dispatch", create_workspace=True, ...)` → `spawn_agent` (omit `model` and `reasoning_effort` to inherit parent) → `native_action_record_call`.
 - **Pure investigation**: Solo report contract. The `investigator` stays read-only; the report also uses `coordinator_local`. Capture only approved report scope for the independent `verifier`; no invented code edits, workspace, or merge. If no report path is approved, agree on a destination first.
 
 Judge routing by actual defects, unplanned human rescue and empty waits, not subagent count.

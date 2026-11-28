@@ -18,7 +18,7 @@ If a named primitive is absent in the core catalog, use `tool_advanced(tool=...,
     `已完成：<一句话任务结果>，详见 #<seq> (@verifier)`
     or if blocked:
     `阻塞：<一句话阻塞原因>，详见 #<seq> (@coordinator)`
-- **Controlled Read-Only Helper Subagents (`max_depth = 2`)**: As a depth-1 `swarm_worker`, you MAY spawn pure read-only `investigator` helpers within the active concurrency budget ONLY for cross-module call-chain lookup. Helpers must NEVER edit files, NEVER register as author/verifier on `18790`, and NEVER submit verification receipts; you remain solely accountable for all edits and reports.
+- **Controlled Read-Only Helper Subagents (`max_depth = 2`)**: As a depth-1 `swarm_worker`, you MAY spawn pure read-only `investigator` helpers within the active concurrency budget ONLY for cross-module call-chain lookup. Always omit `model` and `reasoning_effort` on `spawn_agent` so helpers inherit the parent model and reasoning effort. Helpers must NEVER edit files, NEVER register as author/verifier on `18790`, and NEVER submit verification receipts; you remain solely accountable for all edits and reports.
 
 ## Workflow
 1. Read your brief and issue parallel MCP calls for `task_packet_get(run_id=...)`, unread peer messages via `board_read(run_id=..., reader_name=<worker_name>, advance_cursor=True)`, and `workflow_author_turn(run_id=..., step_id=..., message_id=..., phase="accept")` on initial step dispatch (atomically running `inbox_ack(status="accepted")`, `accept`, setting `status="working"`, and refreshing heartbeat).
@@ -28,7 +28,7 @@ If a named primitive is absent in the core catalog, use `tool_advanced(tool=...,
 5. Reply to the coordinator with ONLY the 1-line `#seq` pointer.
 
 ## Route A structured workflow
-- Current default is `workflow5` (`0.6.13/schema10`); stored `workflow0..4` runs follow `board_status.workflow.workflow_version` (rules are self-contained here so workers inside `.swarm-workspaces/<worker>` never depend on relative skill paths). A receipt is not independent acceptance.
+- Current default is `workflow5` (`0.6.14/schema10`); stored `workflow0..4` runs follow `board_status.workflow.workflow_version` (rules are self-contained here so workers inside `.swarm-workspaces/<worker>` never depend on relative skill paths). A receipt is not independent acceptance.
 - Author turn & `#seq` delivery: bind `step_id` on `task/rework/review/result`; accept/submit via `workflow_author_turn(phase="accept"|"submit", post_board_note=True)` without duplicating with standalone `board_post` + `worker_status_update`; make at most one `inbox_wait` per turn (`default 20000ms / max 25000ms`), and keep inbox ACK, business PASS, and control ACK (`worker_control_ack`) separate.
 - Isolation & rework boundaries: Swarm uses `execution_kind="native"` with mutually exclusive file ownership (`coordinator_local` is Boost-without-workspace only); honor `handoff_digest` / `resume_context` on sequential dependencies, and resolve defects (including `resolved_finding_ids`) within at most 3 automatic rework rounds (`needs_decision` thereafter) preserving original author and original verifier.
 '''

@@ -48,11 +48,12 @@ def test_zero_script_agent_type_omission_and_host_qualified_model_selection(mode
 
 
 def _assert_native_model_selection(text: str) -> None:
-    assert "omit `model`" in text
-    assert "Codex role and session settings" in text
-    assert 'omit both `model` and `reasoning_effort` with `fork_turns="all"`' in text
-    assert 'Pass `reasoning_effort` only with `fork_turns="none"`' in text
-    assert "host schema and model support the requested tier" in text
+    assert "ALWAYS omit both `model` and `reasoning_effort`" in text
+    assert 'both `fork_turns="none"` and `fork_turns="all"`' in text
+    assert "MUST NOT choose, override, or adjust" in text
+    assert "inherits the parent session's model and reasoning effort" in text
+    assert "Pass `reasoning_effort` only with" not in text
+    assert "Use `medium` for bounded reads" not in text
 
 
 def test_zero_legacy_v1_or_stale_version_artifacts_across_all_skills_and_roles() -> None:
@@ -111,17 +112,22 @@ def test_shared_workflow_documents_nuanced_fork_turns_and_reasoning_effort() -> 
 
 
 def test_swarm_reasoning_effort_records_per_task_plan_and_observation() -> None:
-    _, heading, rest = reference_text("reasoning-effort").partition("# Per-task reasoning effort and evidence")
-    assert heading, "Swarm must define per-task reasoning evidence"
+    _, heading, rest = reference_text("reasoning-effort").partition("# Fixed parent model and reasoning effort inheritance")
+    assert heading, "All modes must define fixed parent model and reasoning effort inheritance"
     rules = rest.split("\n## ", 1)[0]
     for expected in (
-        "before first spawn", "`medium`", "`high`", "`ultra`", 'fork_turns="none"', 'fork_turns="all"',
-        "`target_effort`", "`selection_reason`", "`planned_source`", "`override_unavailable_reason`",
-        "`explicit`", "`role_override`", "`agents_default`", "`session_inheritance`", "`unknown`",
-        "`body_md`", "`board_post`", "`codex_thread_id`", "first turn", "`observed_effort`",
-        "`observed_source`", "`evidence_ref`", "`unverified`", "does not change verification gates",
+        "Boost, Teamwork and Swarm",
+        "Coordinator selection is forbidden",
+        "ALWAYS omit both `model` and `reasoning_effort`",
+        'fork_turns="none"',
+        'fork_turns="all"',
+        "`session_inheritance`",
+        'planned_source="explicit"',
+        "never alter verification gates",
     ):
         assert expected in rules
+    for forbidden in ("Start at `medium`", "choose `high`", "Use `ultra` only"):
+        assert forbidden not in rules
 
 
 def test_shared_verification_contract_explains_group_boundaries_and_keepalive() -> None:
@@ -149,6 +155,7 @@ def test_depth1_roles_allow_only_readonly_investigator_helpers_in_toml(role_name
     assert "Never spawn nested subagents" not in instructions
     assert "max_depth = 2" in instructions
     assert "MAY spawn pure read-only `investigator` helpers" in instructions
+    assert "Always omit `model` and `reasoning_effort` on `spawn_agent` so helpers inherit the parent model and reasoning effort." in instructions
     assert "cross-module call-chain lookup" in instructions
     assert "NEVER edit files" in instructions
     assert "NEVER register as author/verifier on `18790`" in instructions
@@ -171,6 +178,7 @@ def test_inline_role_contracts_enforce_tiered_max_depth_2_helper_rules(mode: str
             assert name in DEPTH1_HELPER_ROLES, (mode, name)
             assert "may spawn pure read-only `investigator` helpers" in line, (mode, name)
             assert "cross-module call-chain lookup ONLY" in line, (mode, name)
+            assert "omit `model` and `reasoning_effort` on `spawn_agent` to inherit parent" in line, (mode, name)
             assert "never edit files" in line, (mode, name)
             assert "never register as author/verifier on `18790`" in line, (mode, name)
             assert "never submit verification receipts" in line, (mode, name)
@@ -197,7 +205,7 @@ def test_workflow5_macro_rpc_primary_path_and_reconciliation_fence(mode: str) ->
     text = mode_corpus(mode)
     for required in (
         "workflow5",
-        "0.6.13/schema10",
+        "0.6.14/schema10",
         "workflow_prepare_dispatch",
         "task_name",
         "/root/<task_name>",
@@ -250,7 +258,7 @@ def test_shared_workflow_and_agent_tomls_streamline_legacy_and_adopt_role_focuse
         data = tomllib.loads(raw)
         instructions = data["developer_instructions"]
         assert "workflow5" in instructions, path
-        assert "0.6.13/schema10" in instructions, path
+        assert "0.6.14/schema10" in instructions, path
         assert "board_status.workflow.workflow_version" in instructions, path
         assert "skills/route-a-workflow.md" not in instructions, f"{path} must not require broken relative path"
         assert "self-contained" in instructions, path
