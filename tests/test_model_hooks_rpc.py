@@ -427,6 +427,7 @@ def test_resolve_live_model_and_effort_and_mid_session_switch_backfill(
                     "project_root": str(project),
                     "session_id": "sess-switch",
                     "turn_id": "turn-2",
+                    "on_active_session_run": "allow_parallel",
                 },
             )
             assert run2["trigger_model"] == "gpt-6.2-sol"
@@ -511,6 +512,7 @@ def test_resolve_live_model_and_effort_and_mid_session_switch_backfill(
                     "project_root": str(project),
                     "session_id": "sess-switch",
                     "turn_id": "turn-3",
+                    "on_active_session_run": "allow_parallel",
                 },
             )
             assert (run3["trigger_model"], run3["trigger_reasoning_effort"]) == (

@@ -294,7 +294,7 @@ def _read_session_subagents(
 ) -> dict[str, list[_SubagentThread]]:
     ids = list(dict.fromkeys(session_ids))
     result: dict[str, list[_SubagentThread]] = {sid: [] for sid in ids}
-    if not ids or not _table_exists(conn, "thread_spawn_edges"):
+    if not ids or not _table_exists(conn, "thread_spawn_edges") or not _table_exists(conn, "threads"):
         return result
 
     edge_cols = _table_columns(conn, "thread_spawn_edges")
@@ -316,6 +316,11 @@ def _read_session_subagents(
         for col in optional_cols
     ]
     order_created = "coalesce(t.created_at, 0) ASC, " if "created_at" in thread_cols else ""
+    thread_source_filter = (
+        "\n        WHERE lower(coalesce(t.thread_source, '')) != 'guardian_review'"
+        if "thread_source" in thread_cols
+        else ""
+    )
 
     query = f"""
         WITH RECURSIVE tree(parent_thread_id, child_thread_id, edge_status, depth, path_trace) AS (
@@ -345,8 +350,7 @@ def _read_session_subagents(
                tree.edge_status,
                {", ".join(select_exprs)}
         FROM tree
-        JOIN threads AS t ON t.id = tree.child_thread_id
-        WHERE lower(coalesce(t.thread_source, '')) != 'guardian_review'
+        JOIN threads AS t ON t.id = tree.child_thread_id{thread_source_filter}
         ORDER BY tree.depth ASC, {order_created}t.id ASC
     """
 

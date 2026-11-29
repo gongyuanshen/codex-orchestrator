@@ -915,10 +915,19 @@ class Database:
         is_git: bool | None = None,
         codex_project_id: str | None = None,
         codex_project_name: str | None = None,
+        _codex_roots: frozenset[Path] | None = None,
     ) -> dict[str, Any]:
         """Insert or update a project keyed by its root path."""
         norm_root = self._normalize_root(root_path)
         resolved_name = (name or Path(norm_root).name or norm_root).strip()
+        codex_roots = (
+            _codex_roots
+            if _codex_roots is not None
+            else frozenset(
+                _project_path(item["root_path"])
+                for item in codex_bridge.list_codex_projects()
+            )
+        )
         now = time.time()
         with self.transaction() as conn:
             existing = conn.execute(
@@ -950,9 +959,7 @@ class Database:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, (project_id, norm_root, resolved_name, int(bool(is_git)), now,
                       codex_project_id, codex_project_name, classify_project_kind(norm_root)))
-            _refresh_canonical_projects(conn, _project_path(norm_root), codex_roots=frozenset(
-                _project_path(item["root_path"]) for item in codex_bridge.list_codex_projects()
-            ))
+            _refresh_canonical_projects(conn, _project_path(norm_root), codex_roots=codex_roots)
             row = conn.execute(
                 "SELECT * FROM projects WHERE id = ?;", (project_id,)
             ).fetchone()
@@ -1028,6 +1035,12 @@ class Database:
         clean_trigger_effort = _clean_opt_str(trigger_reasoning_effort)
         meta_json = _json_dumps(metadata, "{}")
         rid = run_id or _new_id("run")
+        prefetched_codex_roots: frozenset[Path] | None = None
+        if project_id is None:
+            prefetched_codex_roots = frozenset(
+                _project_path(item["root_path"])
+                for item in codex_bridge.list_codex_projects()
+            )
 
         with self.transaction() as conn:
             now = time.time()
@@ -1036,7 +1049,10 @@ class Database:
             if resolved_project_id is None:
                 assert project_root is not None
                 proj = self.ensure_project(
-                    project_root, name=project_name, is_git=is_git
+                    project_root,
+                    name=project_name,
+                    is_git=is_git,
+                    _codex_roots=prefetched_codex_roots,
                 )
                 resolved_project_id = proj["id"]
                 resolved_root_path = proj["root_path"]
@@ -1154,6 +1170,197 @@ class Database:
             row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
             return _run_from_row(row) if row is not None else None
 
+    def _update_run_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        status: str | None = None,
+        title: str | None = None,
+        metadata: dict[str, Any] | str | None = None,
+        confirm_workers_stopped: bool = False,
+        force_resolve_controls: bool = False,
+        reason: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if status is not None and status not in VALID_RUN_STATUSES:
+            raise ValueError(
+                f"Invalid run status {status!r}; expected one of {sorted(VALID_RUN_STATUSES)}"
+            )
+        if not isinstance(confirm_workers_stopped, bool):
+            raise ValueError("confirm_workers_stopped must be a boolean")
+        if not isinstance(force_resolve_controls, bool):
+            raise ValueError("force_resolve_controls must be a boolean")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("reason must be a string when provided")
+        clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+
+        now = time.time()
+        existing = conn.execute(
+            "SELECT * FROM runs WHERE id = ?;", (run_id,)
+        ).fetchone()
+        if existing is None:
+            raise NotFoundError(f"Run not found: {run_id}")
+
+        new_status = status if status is not None else existing["status"]
+        if force_resolve_controls and new_status not in {"archived", "failed"}:
+            raise ValueError(
+                "force_resolve_controls is only allowed when transitioning a run to 'archived' or 'failed'"
+            )
+        if existing["workflow_version"] not in {0, 1, 2, 3, 4, 5}:
+            from orchestrator.workflow import WorkflowConflictError
+            raise WorkflowConflictError("Unsupported workflow version")
+        if existing["workflow_version"] in {1, 2, 3, 4, 5}:
+            from orchestrator.workflow import WorkflowConflictError, WorkflowService
+            if existing["status"] != "active" and new_status == "active":
+                raise WorkflowConflictError("Create a new continuation run instead of reopening a terminal workflow")
+            if new_status == "completed":
+                WorkflowService(self).require_completion(run_id)
+        new_title = title if title is not None else existing["title"]
+        new_meta = (
+            _json_dumps(metadata, "{}")
+            if metadata is not None
+            else existing["metadata_json"]
+        )
+        if clean_reason is not None:
+            meta_obj = _json_loads(new_meta, {})
+            if not isinstance(meta_obj, dict):
+                meta_obj = {}
+            meta_obj["close_reason"] = clean_reason
+            new_meta = _json_dumps(meta_obj, "{}")
+
+        resolved_controls: list[dict[str, Any]] = []
+        if new_status != "active":
+            pending_rows = conn.execute(
+                "SELECT id FROM worker_controls WHERE run_id = ? AND status = 'pending' ORDER BY created_at, id;",
+                (run_id,),
+            ).fetchall()
+            if pending_rows:
+                if force_resolve_controls and new_status in {"archived", "failed"}:
+                    audit_note = (
+                        f"Force-resolved while marking run {new_status}: {clean_reason}"
+                        if clean_reason
+                        else f"Force-resolved while marking run {new_status}"
+                    )
+                    pending_ids = [r["id"] for r in pending_rows]
+                    conn.execute(
+                        """
+                        UPDATE worker_controls
+                        SET status = 'failed', result = ?, resolved_at = ?
+                        WHERE run_id = ? AND status = 'pending';
+                        """,
+                        (audit_note, now, run_id),
+                    )
+                    placeholders = ",".join("?" for _ in pending_ids)
+                    resolved_controls = [
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT * FROM worker_controls WHERE id IN ({placeholders}) ORDER BY created_at, id;",
+                            pending_ids,
+                        ).fetchall()
+                    ]
+                else:
+                    raise ValueError("Acknowledge pending controls before closing run")
+
+        conn.execute(
+            """
+            UPDATE runs
+            SET status = ?, title = ?, metadata_json = ?, updated_at = ?
+            WHERE id = ?;
+            """,
+            (new_status, new_title, new_meta, now, run_id),
+        )
+
+        demoted_session_ids: list[str] = []
+        stopped_workers: list[dict[str, Any]] = []
+        leaving_active_or_closing = new_status != "active" and (
+            existing["status"] == "active" or status is not None or confirm_workers_stopped
+        )
+        if leaving_active_or_closing:
+            demoted_rows = conn.execute(
+                "SELECT session_id FROM session_run_bindings WHERE run_id = ? AND is_primary != 0;",
+                (run_id,),
+            ).fetchall()
+            if demoted_rows:
+                demoted_session_ids = [r["session_id"] for r in demoted_rows if r["session_id"]]
+                conn.execute(
+                    "UPDATE session_run_bindings SET is_primary = 0 WHERE run_id = ? AND is_primary != 0;",
+                    (run_id,),
+                )
+                for sid in demoted_session_ids:
+                    next_active = conn.execute(
+                        """
+                        SELECT b.run_id
+                        FROM session_run_bindings AS b
+                        JOIN runs AS r ON r.id = b.run_id
+                        WHERE b.session_id = ? AND b.run_id != ? AND r.status = 'active'
+                        ORDER BY b.is_primary DESC, r.session_seq DESC, b.updated_at DESC, b.rowid DESC
+                        LIMIT 1;
+                        """,
+                        (sid, run_id),
+                    ).fetchone()
+                    if next_active is not None:
+                        conn.execute(
+                            "UPDATE session_run_bindings SET is_primary = 1 WHERE session_id = ? AND run_id = ?;",
+                            (sid, next_active["run_id"]),
+                        )
+            stop_statuses = ("waiting", "working") if confirm_workers_stopped else ("waiting",)
+            st_placeholders = ",".join("?" for _ in stop_statuses)
+            target_worker_rows = conn.execute(
+                f"SELECT id FROM workers WHERE run_id = ? AND status IN ({st_placeholders}) ORDER BY created_at ASC, name ASC;",
+                (run_id, *stop_statuses),
+            ).fetchall()
+            if target_worker_rows:
+                target_worker_ids = [r["id"] for r in target_worker_rows]
+                conn.execute(
+                    f"""
+                    UPDATE workers
+                    SET status = 'stopped', stalled_alerted = 0, updated_at = ?
+                    WHERE run_id = ? AND status IN ({st_placeholders});
+                    """,
+                    (now, run_id, *stop_statuses),
+                )
+                id_placeholders = ",".join("?" for _ in target_worker_ids)
+                stopped_workers = [
+                    _worker_from_row(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM workers WHERE id IN ({id_placeholders}) ORDER BY created_at ASC, name ASC;",
+                        target_worker_ids,
+                    ).fetchall()
+                ]
+
+        row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
+        assert row is not None
+        effects = {
+            "previous_status": existing["status"],
+            "stopped_workers": stopped_workers,
+            "resolved_controls": resolved_controls,
+            "demoted_session_ids": demoted_session_ids,
+        }
+        return _run_from_row(row), effects
+
+    def update_run_with_effects(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        title: str | None = None,
+        metadata: dict[str, Any] | str | None = None,
+        confirm_workers_stopped: bool = False,
+        force_resolve_controls: bool = False,
+        reason: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        with self.transaction() as conn:
+            return self._update_run_in_tx(
+                conn,
+                run_id,
+                status=status,
+                title=title,
+                metadata=metadata,
+                confirm_workers_stopped=confirm_workers_stopped,
+                force_resolve_controls=force_resolve_controls,
+                reason=reason,
+            )
+
     def update_run(
         self,
         run_id: str,
@@ -1161,48 +1368,57 @@ class Database:
         status: str | None = None,
         title: str | None = None,
         metadata: dict[str, Any] | str | None = None,
+        confirm_workers_stopped: bool = False,
+        force_resolve_controls: bool = False,
+        reason: str | None = None,
     ) -> dict[str, Any]:
-        if status is not None and status not in VALID_RUN_STATUSES:
-            raise ValueError(
-                f"Invalid run status {status!r}; expected one of {sorted(VALID_RUN_STATUSES)}"
-            )
-        now = time.time()
-        with self.transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM runs WHERE id = ?;", (run_id,)
-            ).fetchone()
-            if existing is None:
-                raise NotFoundError(f"Run not found: {run_id}")
+        run, _effects = self.update_run_with_effects(
+            run_id,
+            status=status,
+            title=title,
+            metadata=metadata,
+            confirm_workers_stopped=confirm_workers_stopped,
+            force_resolve_controls=force_resolve_controls,
+            reason=reason,
+        )
+        return run
 
-            new_status = status if status is not None else existing["status"]
-            if existing["workflow_version"] not in {0, 1, 2, 3, 4, 5}:
-                from orchestrator.workflow import WorkflowConflictError
-                raise WorkflowConflictError("Unsupported workflow version")
-            if existing["workflow_version"] in {1, 2, 3, 4, 5}:
-                from orchestrator.workflow import WorkflowConflictError, WorkflowService
-                if existing["status"] != "active" and new_status == "active":
-                    raise WorkflowConflictError("Create a new continuation run instead of reopening a terminal workflow")
-                if new_status == "completed":
-                    WorkflowService(self).require_completion(run_id)
-            new_title = title if title is not None else existing["title"]
-            new_meta = (
-                _json_dumps(metadata, "{}")
-                if metadata is not None
-                else existing["metadata_json"]
-            )
-            if new_status != "active" and conn.execute("SELECT 1 FROM worker_controls WHERE run_id = ? AND status = 'pending'", (run_id,)).fetchone():
-                raise ValueError("Acknowledge pending controls before closing run")
-            conn.execute(
-                """
-                UPDATE runs
-                SET status = ?, title = ?, metadata_json = ?, updated_at = ?
-                WHERE id = ?;
-                """,
-                (new_status, new_title, new_meta, now, run_id),
-            )
-            row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
-            assert row is not None
-            return _run_from_row(row)
+    def find_active_session_runs_for_root_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        canonical_project_id: str,
+        normalized_root: str,
+    ) -> list[dict[str, Any]]:
+        """Return active runs sharing (session_id, canonical_project_id, normalized_root)."""
+        rows = conn.execute(
+            """
+            SELECT r.*, p.root_path AS _project_root_path,
+                   COALESCE(p.canonical_project_id, p.id) AS _canonical_project_id
+            FROM runs AS r
+            JOIN projects AS p ON p.id = r.project_id
+            WHERE r.status = 'active'
+              AND (
+                  r.session_id = ?
+                  OR EXISTS (
+                      SELECT 1 FROM session_run_bindings AS b
+                      WHERE b.run_id = r.id AND b.session_id = ?
+                  )
+              )
+            ORDER BY r.session_seq DESC, r.created_at DESC, r.rowid DESC;
+            """,
+            (session_id, session_id),
+        ).fetchall()
+        matches: list[dict[str, Any]] = []
+        for row in rows:
+            if row["_canonical_project_id"] != canonical_project_id:
+                continue
+            eff_root = row["execution_root"] or row["_project_root_path"]
+            row_norm_root = os.path.normcase(str(Path(eff_root).resolve(strict=False)))
+            if row_norm_root == normalized_root:
+                matches.append(_run_from_row(row))
+        return matches
 
     def list_runs(
         self,
@@ -1350,11 +1566,15 @@ class Database:
                     if run_row["workflow_version"] in {4, 5}:
                         retained.update({key: checkpoint[key] for key in (
                             "merge_history", "handoff_history", "handoff_ack_history", "findings",
-                            "review_dimensions", "complexity", "execution_kind",
+                            "review_dimensions", "complexity", "execution_kind", "source_root",
                             "coordinator_local_boundaries", "local_revision_boundaries",
                             "native_observations", "owner_last_dispatch_at", "last_failure_at",
                             "pending_owner_path", "pending_verifier_path", "frozen_verifier_binding",
                         ) if key in checkpoint})
+                        if "source_root" not in retained:
+                            admission = checkpoint.get("admission")
+                            if isinstance(admission, dict) and admission.get("source_root"):
+                                retained["source_root"] = admission["source_root"]
                         if step['state'] == 'rework':
                             retained['admission_revision_required'] = True
                     state = step["state"] if step["state"] in {"rework", "needs_decision"} else "planned"
@@ -2008,7 +2228,7 @@ class Database:
             self._reject_pending(conn, existing["id"])
             if existing["status"] in {"stopped", "killed"}:
                 raise ValueError(
-                    f"Cannot record heartbeat for killed worker {existing['name']!r}"
+                    f"Cannot record heartbeat for {existing['status']} worker {existing['name']!r}"
                 )
             new_status = status if status is not None else existing["status"]
             new_task = current_task if current_task is not None else existing["current_task"]
@@ -2493,7 +2713,7 @@ class Database:
         ).fetchone()[0])
 
     _SESSION_BINDING_ORDER = """
-        ORDER BY b.is_primary DESC, (r.status = 'active') DESC, b.updated_at DESC, b.rowid DESC
+        ORDER BY b.is_primary DESC, (r.status = 'active') DESC, r.session_seq DESC, b.updated_at DESC, b.rowid DESC
     """
 
     @staticmethod
@@ -2521,13 +2741,21 @@ class Database:
         is_primary: bool = True,
     ) -> dict[str, Any]:
         ts = float(now) if now is not None else time.time()
+        run_status_row = conn.execute("SELECT status FROM runs WHERE id = ?;", (run_id,)).fetchone()
+        target_is_active = run_status_row is not None and run_status_row["status"] == "active"
+        effective_primary = bool(is_primary and target_is_active)
+        if effective_primary:
+            conn.execute(
+                "UPDATE session_run_bindings SET is_primary = 0 WHERE session_id = ? AND run_id != ?;",
+                (session_id, run_id),
+            )
         conn.execute("""
             INSERT INTO session_run_bindings (session_id, run_id, project_root, updated_at, is_primary)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT (session_id, run_id) DO UPDATE SET
                 project_root = excluded.project_root, updated_at = excluded.updated_at,
                 is_primary = excluded.is_primary
-        """, (session_id, run_id, self._normalize_root(project_root), ts, int(is_primary)))
+        """, (session_id, run_id, self._normalize_root(project_root), ts, int(effective_primary)))
         row = self._session_binding_row(conn, session_id, run_id)
         assert row is not None
         return self._session_binding_from_row(row)
@@ -2593,9 +2821,9 @@ class Database:
                 raise NotFoundError(f"Session binding not found: {clean_session}")
             bound_run_id = existing["run_id"]
             conn.execute("""
-                UPDATE session_run_bindings SET last_stop_blocked_key = ?, updated_at = ?
+                UPDATE session_run_bindings SET last_stop_blocked_key = ?
                 WHERE session_id = ? AND run_id = ?
-            """, (blocked_key, time.time(), clean_session, bound_run_id))
+            """, (blocked_key, clean_session, bound_run_id))
             row = self._session_binding_row(conn, clean_session, bound_run_id)
             assert row is not None
             return self._session_binding_from_row(row)

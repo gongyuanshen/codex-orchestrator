@@ -35,7 +35,7 @@ from orchestrator.config import Settings, get_settings
 from orchestrator.db import Database, NotFoundError, SCHEMA_VERSION, VALID_RUN_MODES, VALID_WORKER_ROLES, require_runtime_schema
 from orchestrator.inbox import InboxConflictError, request_wait
 from orchestrator.workflow import WorkflowConflictError
-from orchestrator.rpc_handlers import EventBus, RpcDispatcher
+from orchestrator.rpc_handlers import EventBus, RpcDispatcher, _compact_workspace_payload
 from orchestrator.watchdog import StallWatchdog
 from orchestrator.workspace_mgr import (
     WORKSPACES_DIRNAME,
@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 ALLOWED_MANUAL_WORKER_STATUSES = frozenset({"stopped", "killed"})
+ALLOWED_MANUAL_RUN_STATUSES = frozenset({"archived", "failed"})
 _DIRECTORY_OPENER_WAIT_SECONDS = 3.0
 
 
@@ -960,8 +961,17 @@ def create_app(
                 except Exception:
                     logger.exception("Background GC pass failed")
                 else:
+                    publish_future = asyncio.ensure_future(
+                        asyncio.to_thread(_publish_gc_events, database, event_bus, gc_result)
+                    )
                     try:
-                        _publish_gc_events(database, event_bus, gc_result)
+                        await asyncio.shield(publish_future)
+                    except asyncio.CancelledError:
+                        try:
+                            await publish_future
+                        except Exception:
+                            logger.exception("Failed to publish background GC events during shutdown")
+                        raise
                     except Exception:
                         logger.exception("Failed to publish background GC events")
 
@@ -1082,7 +1092,7 @@ def create_app(
             name = tool_name.strip()
             arguments = dispatcher.validate_arguments(name, body.get("arguments"))
             if name == "inbox_wait":
-                dispatcher.record_activity(name, arguments)
+                await asyncio.to_thread(dispatcher.record_activity, name, arguments)
                 result = await request_wait(request, arguments)
                 if result is None:
                     return Response(status_code=499)
@@ -1548,17 +1558,20 @@ def create_app(
                 })
                 group["runs"].append(run)
                 group["active_count"] += run["status"] == "active"
-            sessions = sorted(
-                groups.values(),
-                key=lambda group: (group["active_count"] > 0, group["runs"][0]["updated_at"]),
-                reverse=True,
-            )
-            for group in sessions:
+            for group in groups.values():
                 group["runs"].sort(key=lambda run: (run["session_seq"], run["updated_at"]), reverse=True)
                 model_run = next((r for r in group["runs"] if r.get("codex_model") is not None), group["runs"][0])
                 group["codex_model"] = model_run.get("codex_model")
                 group["codex_reasoning_effort"] = model_run.get("codex_reasoning_effort")
                 group["codex_model_provider"] = model_run.get("codex_model_provider")
+            sessions = sorted(
+                groups.values(),
+                key=lambda group: (
+                    group["active_count"] > 0,
+                    max((run["updated_at"] for run in group["runs"]), default=0.0),
+                ),
+                reverse=True,
+            )
             payload: dict[str, Any] = {
                 "sessions": sessions,
                 "global_active_runs": [enriched[run["id"]] for run in global_active],
@@ -1845,6 +1858,61 @@ def create_app(
         except Exception as exc:
             return _map_exception_to_response(exc)
 
+    def _update_run_status_sync(
+        state: Any,
+        run_id: str,
+        rpc_args: dict[str, Any],
+    ) -> dict[str, Any]:
+        result = state.dispatcher.dispatch("run_update", rpc_args)
+        updated_run = state.db.get_run(run_id)
+        run_payload = updated_run if updated_run is not None else {
+            k: v
+            for k, v in result.items()
+            if k not in {"cli_executables", "residuals", "stopped_workers", "resolved_controls"}
+        }
+        payload: dict[str, Any] = {
+            "ok": True,
+            "run": run_payload,
+            "residuals": result.get("residuals") or {},
+            "stopped_workers": result.get("stopped_workers") or [],
+        }
+        if "resolved_controls" in result:
+            payload["resolved_controls"] = result["resolved_controls"]
+        return payload
+
+    async def api_run_status(request: Request) -> JSONResponse:
+        """Human-confirmed closeout of a run to 'archived' or 'failed'."""
+        run_id = request.path_params["run_id"]
+        try:
+            body = await _parse_json_body(request)
+            raw_status = body.get("status")
+            if not isinstance(raw_status, str) or raw_status.strip() not in ALLOWED_MANUAL_RUN_STATUSES:
+                raise ValueError("Run status update only allows 'archived' or 'failed'")
+            if body.get("confirm") is not True:
+                raise ValueError("Run status update requires explicit confirmation (confirm=true)")
+            raw_reason = body.get("reason")
+            if raw_reason is not None and not isinstance(raw_reason, str):
+                raise ValueError("'reason' must be a string")
+            clean_reason = raw_reason.strip() if isinstance(raw_reason, str) else ""
+            force_resolve_controls = _parse_bool_flag(body, "force_resolve_controls", False)
+            confirm_workers_stopped = _parse_bool_flag(body, "confirm_workers_stopped", False)
+
+            rpc_args: dict[str, Any] = {
+                "run_id": run_id,
+                "status": raw_status.strip(),
+                "force_resolve_controls": force_resolve_controls,
+                "confirm_workers_stopped": confirm_workers_stopped,
+            }
+            if clean_reason:
+                rpc_args["reason"] = clean_reason
+
+            payload = await asyncio.to_thread(
+                _update_run_status_sync, request.app.state, run_id, rpc_args
+            )
+            return JSONResponse(payload)
+        except Exception as exc:
+            return _map_exception_to_response(exc)
+
     async def api_worker_status(request: Request) -> JSONResponse:
         worker_id = request.path_params["worker_id"]
         state = request.app.state
@@ -1926,15 +1994,16 @@ def create_app(
 
         res = workspace_mgr.workspace_cleanup(workspace_id, force=False)
         updated_ws = database.get_workspace(workspace_id)
-        if updated_ws is not None:
+        compact_ws = _compact_workspace_payload(updated_ws) if updated_ws is not None else None
+        if compact_ws is not None:
             event_bus.publish(
                 "workspace_updated",
-                {"run_id": updated_ws["run_id"], "workspace": updated_ws},
-                run_id=updated_ws["run_id"],
+                {"run_id": compact_ws["run_id"], "workspace": compact_ws},
+                run_id=compact_ws["run_id"],
             )
         return {
             "ok": True,
-            "workspace": updated_ws,
+            "workspace": compact_ws,
             "result": res,
             "message": "Merged clean workspace directory removed.",
         }
@@ -2119,6 +2188,7 @@ def create_app(
         Route("/api/runs/{run_id}", api_run, methods=["GET"]),
         Route("/api/runs/{run_id}/snapshot", api_run_snapshot, methods=["GET"]),
         Route("/api/runs/{run_id}/export", api_run_export, methods=["GET"]),
+        Route("/api/runs/{run_id}/status", api_run_status, methods=["POST"]),
         Route("/api/runs/{run_id}/human-message", api_human_message, methods=["POST"]),
         Route("/api/runs/{run_id}/workers/{worker_name}/heartbeat", api_worker_heartbeat, methods=["POST"]),
         Route("/api/events", api_events, methods=["GET"]),

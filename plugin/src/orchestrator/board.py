@@ -259,7 +259,12 @@ class BoardService:
         mentions: list[str] | None = None,
         msg_type: str = "info",
     ) -> dict[str, Any]:
-        """Persist a board message and return a compact pointer without full body_md."""
+        """Persist a board message and return a compact pointer without full body_md.
+
+        ``msg_type='human'`` is reserved for real human operator messages
+        (``sender='human'``); coordinator notes must use ``msg_type='info'``
+        (or another non-human type) so they never enter ``needs_clarification``.
+        """
         if msg_type not in VALID_MSG_TYPES:
             raise ValueError(
                 f"Invalid msg_type {msg_type!r}; expected one of {sorted(VALID_MSG_TYPES)}"
@@ -267,6 +272,15 @@ class BoardService:
         sender_clean = sender.strip()
         if not sender_clean:
             raise ValueError("sender must be a non-empty string")
+        sender_role_clean = sender_role.strip()
+        if msg_type == "human" and (
+            sender_clean.lower() == "coordinator"
+            or sender_role_clean.lower() == "coordinator"
+        ):
+            raise ValueError(
+                "sender='coordinator' cannot post msg_type='human' "
+                "(reserved for real human messages); use msg_type='info' instead."
+            )
 
         resolved_channel = channel.strip() or "main"
         resolved_summary = _derive_summary(summary, body_md)
@@ -277,7 +291,7 @@ class BoardService:
         msg = self.db.insert_board_message(
             run_id,
             sender=sender_clean,
-            sender_role=sender_role.strip(),
+            sender_role=sender_role_clean,
             channel=resolved_channel,
             mentions=resolved_mentions,
             msg_type=msg_type,

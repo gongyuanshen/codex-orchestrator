@@ -99,6 +99,99 @@ _HEALTH_CACHE: dict[tuple[str, str], _HealthCacheEntry] = {}
 _POOLED_CLIENTS: dict[tuple[int, str], _PooledClientEntry] = {}
 
 
+class _ResilientRotatingFileHandler(RotatingFileHandler):
+    """RotatingFileHandler resilient to Windows multi-process WinError 32 rollover locks."""
+
+    def __init__(
+        self,
+        filename: str | os.PathLike[str],
+        mode: str = "a",
+        maxBytes: int = 0,
+        backupCount: int = 0,
+        encoding: str | None = None,
+        delay: bool = False,
+        errors: str | None = None,
+        *,
+        close_after_emit: bool = False,
+        rollover_backoff_sec: float = 5.0,
+    ) -> None:
+        self._close_after_emit = bool(close_after_emit)
+        self._rollover_backoff_sec = max(0.0, float(rollover_backoff_sec))
+        self._rollover_retry_after = 0.0
+        super().__init__(
+            filename,
+            mode=mode,
+            maxBytes=maxBytes,
+            backupCount=backupCount,
+            encoding=encoding,
+            delay=delay,
+            errors=errors,
+        )
+
+    def _open(self):
+        for attempt in range(5):
+            try:
+                return super()._open()
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+        return super()._open()
+
+    def shouldRollover(self, record: logging.LogRecord) -> bool:
+        if self._rollover_retry_after and time.monotonic() < self._rollover_retry_after:
+            return False
+        try:
+            return bool(super().shouldRollover(record))
+        except (PermissionError, OSError):
+            return False
+
+    def doRollover(self) -> None:
+        if self.stream is not None:
+            try:
+                self.stream.close()
+            except OSError:
+                pass
+            self.stream = None
+        try:
+            if self.maxBytes > 0:
+                try:
+                    if os.path.getsize(self.baseFilename) < self.maxBytes:
+                        self._rollover_retry_after = 0.0
+                        if not self.delay:
+                            self.stream = self._open()
+                        return
+                except FileNotFoundError:
+                    self._rollover_retry_after = 0.0
+                    if not self.delay:
+                        self.stream = self._open()
+                    return
+            super().doRollover()
+            self._rollover_retry_after = 0.0
+        except (PermissionError, OSError):
+            # Another Windows process holds the log handle (WinError 32); back off rotation
+            # and continue appending safely without ever crashing the MCP shim.
+            self._rollover_retry_after = time.monotonic() + self._rollover_backoff_sec
+            if self.stream is None and not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    self.stream = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except (PermissionError, OSError):
+            pass
+        finally:
+            if self._close_after_emit and self.stream is not None:
+                try:
+                    self.stream.close()
+                except OSError:
+                    pass
+                self.stream = None
+
+
 def configure_shim_logging(settings: Settings) -> None:
     """Configure shim logging strictly to shim.log (never to stdout)."""
     settings.ensure_data_dir()
@@ -106,11 +199,13 @@ def configure_shim_logging(settings: Settings) -> None:
     for handler in list(shim_logger.handlers):
         if getattr(handler, "_tri_orch_shim_handler", False):
             return
-    file_handler = RotatingFileHandler(
+    file_handler = _ResilientRotatingFileHandler(
         settings.shim_log_path,
         maxBytes=2 * 1024 * 1024,
         backupCount=2,
         encoding="utf-8",
+        delay=True,
+        close_after_emit=(os.name == "nt"),
     )
     file_handler._tri_orch_shim_handler = True  # type: ignore[attr-defined]
     file_handler.setFormatter(

@@ -7,7 +7,7 @@ Tri Orchestrator 是一个在本机运行的 Codex 插件。它把一项任务�
 需要 Git、uv、Python 3.12 或更高版本，以及支持 `codex plugin`、`multi_agent` 和 `multi_agent_v2` 的 Codex CLI。首次安装执行：
 
 ```sh
-codex plugin marketplace add gongyuanshen/codex-orchestrator@v0.6.14
+codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.0
 codex plugin add tri-orchestrator@tri-orchestrator
 codex features enable multi_agent
 codex features enable multi_agent_v2
@@ -15,14 +15,14 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `0.6.14`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.0`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
 只装插件也能使用三种模式：没有专用角色时，技能会在派单时给出角色要求。要让 Codex 使用独立的角色配置，从与插件相同标签的**完整仓库源码**运行安装脚本。插件发行 ZIP 和 Python wheel 不包含这些脚本。
 
 ```sh
-git clone --branch v0.6.14 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
+git clone --branch v1.0.0 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
 cd codex-orchestrator
 ```
 
@@ -109,19 +109,19 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
 ## 从旧版升级
 
-**从 v0.6.13 到 v0.6.14 不需要迁移数据库**：两版都是 schema 10，保留 `state.db`。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
+**从 v0.6.14 到 v1.0.0 不需要迁移数据库**：两版都是 schema 10，保留 `state.db`。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
 
 1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
 2. **更新插件。** 固定在旧标签时，依次运行下面三条命令。若原来跟踪默认分支，改用 `codex plugin marketplace upgrade tri-orchestrator`，然后运行第三条；若登记的是本地源码市场，则检出目标标签并重跑该版本的安装脚本。
 
    ```sh
    codex plugin marketplace remove tri-orchestrator
-   codex plugin marketplace add gongyuanshen/codex-orchestrator@v0.6.14
+   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.0
    codex plugin add tri-orchestrator@tri-orchestrator
    ```
 
 3. **同步角色。** 只在装过专用角色时需要：从新标签的完整源码执行前面对应平台的角色安装命令。检查四个钩子的信任状态。
-4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `0.6.14`、`schema_version` 为 `10`，`data_dir` 仍是原目录。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
+4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.0`、`schema_version` 为 `10`，`data_dir` 仍是原目录。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
 
 ### 旧数据库：离线迁移与回滚
 
@@ -193,6 +193,13 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 | `CODEX_HOME`、`CODEX_BIN` | 前者默认为 `~/.codex`；后者可指定宿主盲审使用的 Codex CLI 路径。 |
 
 后台配置在进程启动时读取。只开一个新会话会复用健康的旧后台；要更换端口、数据目录或默认工作区后端，先结束活跃任务、按升级步骤核对并停止旧后台，再从设好变量的环境启动。
+
+## v1.0.0 的变化
+
+- **轮次生命周期防冲突与安全收尾。** 统一会话主轮次绑定与排序，`stop_blocked` 保留原 `updated_at` 且离线迁移保持只读防护；`run_create` 默认拦截同一 `execution_root` 的并行活跃轮次（返回 HTTP 409 引导，支持显式 `archive_previous` / `allow_parallel`）；新增 `POST /api/runs/{run_id}/status` 安全改态/收尾接口及控制台收尾入口、确认弹窗与告警横幅，保护仍在 `working` 的成员并对 `force_resolve_controls` 留存审计记录；`workflow_closeout_run` 校验任务包并原子落盘，工作区清理遇 `PermissionError` 不破坏收尾结果，同时补齐 `board_post` 护栏与 `dismiss_clarification` 高级工具入口。
+- **重型 I/O 脱离 SQLite 写锁与事件循环。** 工作区检出改为两阶段 `PreparedWorkspaceCheckout`（提交失败零孤儿回滚）；`ensure_project`、`verifier_turn(prepare)` 乐观并发、后台 GC 及 `inbox_wait` 活动记录移出写事务或卸载到后台线程，消除高并发阻塞。
+- **工作区清理、看门狗与 Windows 稳定性加固。** 已终态已合入工作区在主树有后续编辑后仍可正常清理，失败任务的已合入副本可被 GC 回收（未合入副本继续保留），控制台清理失败展示真实 HTTP 409 原因；子目录与单文件采集统一遵守 `.triignore`；`_merge_git_gated` 保留后置异常不再误标 `merge_uncertain`；`plan_readiness` 与 `StallWatchdog` 按轮次错误隔离；Windows 端引入 `_ResilientRotatingFileHandler` 规避 `shim.log` 轮转 `WinError 32` 并分离 `daemon-bootstrap.log`；同时修复 `save_task_packet` 保留 `source_root`、`verify_runner` 心跳绕过代理、HTTP/SSE 剥离超大 `snapshot_manifest` 与 `workflow_updated` / `stall_hint` 实时推送、`codex_bridge` 兼容缺 `thread_source` 列的旧库、`/api/sessions` 组内轮次排序及心跳状态报错文案。
+- 本版保留 schema 10，从 v0.6.14 升级无需迁移数据库。
 
 ## v0.6.14 的变化
 

@@ -591,6 +591,26 @@ class _WorkspaceSource:
     use_git_clone: bool
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedWorkspaceCheckout:
+    """Uncommitted physical workspace checkout created outside any DB write lock."""
+
+    run_id: str
+    worker_name: str
+    ws_dir: Path
+    mode: str
+    branch_name: str | None
+    base_commit: str | None
+    snapshot_manifest: dict[str, Any]
+    source_root: Path
+    placement_root: Path
+    use_linked_worktree: bool
+    created_worktree_commit: str | None
+    workspaces_parent_existed_before: bool
+    copied_bytes: int | None = None
+    file_count: int | None = None
+
+
 class WorkspaceManager:
     """Manages isolated worker workspaces (git clone --local or non-git snapshot) and safe merges."""
 
@@ -601,6 +621,8 @@ class WorkspaceManager:
         self.db = db
         self.settings = settings or db.settings
         self._lock = threading.RLock()
+        self._in_flight_ws_dirs: set[str] = set()
+        self._in_flight_branches: set[str] = set()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -869,7 +891,12 @@ class WorkspaceManager:
         candidate_dir = workspaces_root / candidate_name
         branch_name = f"swarm/{run_short}/{safe_worker}"
         suffix = 2
-        while candidate_dir.exists() or candidate_dir.is_symlink():
+        while (
+            candidate_dir.exists()
+            or candidate_dir.is_symlink()
+            or os.path.normcase(str(candidate_dir.resolve(strict=False))) in self._in_flight_ws_dirs
+            or branch_name in self._in_flight_branches
+        ):
             candidate_name = f"{run_short}-{safe_worker}-{suffix}"
             candidate_dir = workspaces_root / candidate_name
             branch_name = f"swarm/{run_short}/{safe_worker}-{suffix}"
@@ -978,7 +1005,27 @@ class WorkspaceManager:
         else:
             _rmtree_safe(ws_path)
 
-    def workspace_create(
+    def cleanup_prepared_workspace(self, prepared: PreparedWorkspaceCheckout) -> None:
+        """Idempotently remove an uncommitted checkout created by prepare_workspace_checkout."""
+        if prepared.created_worktree_commit is not None and prepared.branch_name is not None:
+            self._detach_git_worktree_safe(
+                prepared.source_root,
+                prepared.ws_dir,
+                prepared.branch_name,
+                prepared.created_worktree_commit,
+            )
+        elif not prepared.use_linked_worktree:
+            _rmtree_safe(prepared.ws_dir)
+
+        if not prepared.workspaces_parent_existed_before:
+            parent = prepared.ws_dir.parent
+            if parent.name == WORKSPACES_DIRNAME and parent.is_dir():
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+
+    def prepare_workspace_checkout(
         self,
         run_id: str,
         worker_name: str,
@@ -986,8 +1033,10 @@ class WorkspaceManager:
         copy_env: bool = True,
         dep_mode: str = "none",
         git_backend: str = "auto",
-    ) -> dict[str, Any]:
-        """Create an isolated git clone --local (or git worktree / non-git snapshot) workspace and allocate a port."""
+    ) -> PreparedWorkspaceCheckout:
+        """Phase 1 (outside DB write lock): prepare physical git/snapshot checkout and hashes."""
+        if type(copy_env) is not bool:
+            raise ValueError("copy_env must be a boolean")
         if dep_mode not in VALID_DEP_MODES:
             raise ValueError(
                 f"Invalid dep_mode {dep_mode!r}; expected one of {sorted(VALID_DEP_MODES)}"
@@ -1008,158 +1057,241 @@ class WorkspaceManager:
         if not worker_name or not worker_name.strip():
             raise ValueError("worker_name must be a non-empty string")
 
-        with self._lock:
-            source = self._resolve_workspace_source(run_id, project_root)
-            base_root = source.root
-            if not base_root.is_dir():
-                raise FileNotFoundError(f"Source root directory does not exist: {base_root}")
-            if not source.placement_root.is_dir():
-                raise FileNotFoundError(f"Execution root directory does not exist: {source.placement_root}")
-            use_git_clone = source.use_git_clone
-            use_linked_worktree = use_git_clone and effective_git_backend == "worktree"
-            copy_paths: list[str] = []
-            if use_linked_worktree:
-                if copy_env:
-                    copy_paths.extend(name for name in ENV_FILENAMES if any((root / name).is_file() for root in source.env_roots))
-                if dep_mode == "fresh_venv_uv":
-                    copy_paths.append(".venv/")
-                elif dep_mode in {"link_ro_cache", "copy"}:
-                    copy_paths.extend(f"{name}/" for name in DEP_DIRNAMES if (base_root / name).is_dir())
-                self._validate_worktree_copy_rules(base_root, copy_paths)
+        source = self._resolve_workspace_source(run_id, project_root)
+        base_root = source.root
+        if not base_root.is_dir():
+            raise FileNotFoundError(f"Source root directory does not exist: {base_root}")
+        if not source.placement_root.is_dir():
+            raise FileNotFoundError(f"Execution root directory does not exist: {source.placement_root}")
+        use_git_clone = source.use_git_clone
+        use_linked_worktree = use_git_clone and effective_git_backend == "worktree"
+        copy_paths: list[str] = []
+        if use_linked_worktree:
+            if copy_env:
+                copy_paths.extend(name for name in ENV_FILENAMES if any((root / name).is_file() for root in source.env_roots))
+            if dep_mode == "fresh_venv_uv":
+                copy_paths.append(".venv/")
+            elif dep_mode in {"link_ro_cache", "copy"}:
+                copy_paths.extend(f"{name}/" for name in DEP_DIRNAMES if (base_root / name).is_dir())
+            self._validate_worktree_copy_rules(base_root, copy_paths)
 
+        triignore_text = ""
+        triignore = _TriIgnoreMatcher()
+        if not use_git_clone:
+            triignore_text = _read_triignore(base_root)
+            triignore = _parse_triignore(triignore_text)
+            estimated_bytes, estimated_files = _estimate_snapshot_size(
+                base_root,
+                copy_env=copy_env,
+                triignore=triignore,
+            )
+            max_snapshot_mb = int(self.settings.max_snapshot_mb)
+            if max_snapshot_mb > 0:
+                limit_bytes = max_snapshot_mb * 1024 * 1024
+                if estimated_bytes > limit_bytes:
+                    estimated_mb = estimated_bytes / (1024 * 1024)
+                    raise WorkspaceError(
+                        f"Snapshot workspace size {estimated_mb:.2f} MB ({estimated_files} files) "
+                        f"exceeds max_snapshot_mb={max_snapshot_mb} MB ({limit_bytes} bytes) "
+                        f"for source root {base_root}. Suggestions: initialize a Git repository (git init), "
+                        "narrow execution_root, configure .triignore exclusions, or adjust "
+                        "TRI_ORCH_MAX_SNAPSHOT_MB (0 = unlimited)."
+                    )
+
+        workspaces_root = source.placement_root / WORKSPACES_DIRNAME
+        with self._lock:
             if source.git_common_dir is not None:
                 _append_git_exclude_entries(source.git_common_dir, [EXCLUDE_ENTRY])
-
-            if not use_git_clone:
-                triignore_text = _read_triignore(base_root)
-                triignore = _parse_triignore(triignore_text)
-                estimated_bytes, estimated_files = _estimate_snapshot_size(
-                    base_root,
-                    copy_env=copy_env,
-                    triignore=triignore,
-                )
-                max_snapshot_mb = int(self.settings.max_snapshot_mb)
-                if max_snapshot_mb > 0:
-                    limit_bytes = max_snapshot_mb * 1024 * 1024
-                    if estimated_bytes > limit_bytes:
-                        estimated_mb = estimated_bytes / (1024 * 1024)
-                        raise WorkspaceError(
-                            f"Snapshot workspace size {estimated_mb:.2f} MB ({estimated_files} files) "
-                            f"exceeds max_snapshot_mb={max_snapshot_mb} MB ({limit_bytes} bytes) "
-                            f"for source root {base_root}. Suggestions: initialize a Git repository (git init), "
-                            "narrow execution_root, configure .triignore exclusions, or adjust "
-                            "TRI_ORCH_MAX_SNAPSHOT_MB (0 = unlimited)."
-                        )
-
+            workspaces_parent_existed_before = workspaces_root.exists()
             ws_dir, branch_name = self._allocate_workspace_dir_and_branch(
                 source.placement_root, run_id, worker_name
             )
-            created_worktree_commit = None
-            try:
-                if use_git_clone:
-                    if use_linked_worktree:
+            ws_dir_key = os.path.normcase(str(ws_dir.resolve(strict=False)))
+            self._in_flight_ws_dirs.add(ws_dir_key)
+            self._in_flight_branches.add(branch_name)
+
+        created_worktree_commit: str | None = None
+        try:
+            if use_git_clone:
+                if use_linked_worktree:
+                    with self._lock:
                         if self._registered_worktree(base_root, ws_dir) is not None:
                             raise WorkspaceGitError(f"Git already has a registered worktree at {ws_dir}")
                         start_commit = _run_git(base_root, "rev-parse", "HEAD", check=True).stdout.strip()
                         _run_git(base_root, "branch", "--no-track", branch_name, start_commit, check=True)
                         created_worktree_commit = start_commit
                         _run_git(base_root, "worktree", "add", str(ws_dir), branch_name, check=True)
-                        self._validate_worktree_copy_rules(ws_dir, copy_paths)
-                        git_manifest: dict[str, Any] = {
-                            "project_root": str(base_root),
-                            "git_backend": "worktree",
-                        }
-                    else:
-                        _run_cmd(
-                            ["git", "clone", "--local", str(base_root), str(ws_dir)],
-                            check=True,
-                        )
-                        _run_git(ws_dir, "checkout", "-b", branch_name, check=True)
-                        self._copy_git_identity(base_root, ws_dir)
-                        git_manifest = {"project_root": str(base_root)}
-                    base_commit = _run_git(ws_dir, "rev-parse", "HEAD", check=True).stdout.strip()
-
-                    if copy_env:
-                        self._copy_git_env_files(source.env_roots, ws_dir)
-                    self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=True)
-
-                    ws_record = self.db.create_workspace(
-                        run_id,
-                        worker_name,
-                        path=ws_dir,
-                        mode="git_clone",
-                        branch_name=branch_name,
-                        base_commit=base_commit,
-                        auto_allocate_port=True,
-                        snapshot_manifest=git_manifest,
-                    )
-                else:
-                    ws_dir.mkdir(parents=True, exist_ok=True)
-                    baseline_files: dict[str, str] = {}
-                    copied_bytes = 0
-                    file_count = 0
-
-                    for dirpath, dirnames, filenames in os.walk(base_root):
-                        parent = Path(dirpath)
-                        rel_dir = parent.relative_to(base_root)
-                        is_root = rel_dir == Path(".")
-                        kept_dirs: list[str] = []
-                        for d in sorted(dirnames):
-                            if d in SNAPSHOT_EXCLUDE_DIRS or _is_reparse_or_symlink(parent / d):
-                                continue
-                            rel_d = d if is_root else f"{rel_dir.as_posix()}/{d}"
-                            if triignore.matches(rel_d, is_dir=True):
-                                continue
-                            kept_dirs.append(d)
-                        dirnames[:] = kept_dirs
-                        (ws_dir / rel_dir).mkdir(parents=True, exist_ok=True)
-                        for fname in sorted(filenames):
-                            if not copy_env and is_root and fname in ENV_FILENAMES:
-                                continue
-                            src_file = parent / fname
-                            if _is_reparse_or_symlink(src_file):
-                                continue
-                            rel_posix = fname if is_root else f"{rel_dir.as_posix()}/{fname}"
-                            if triignore.matches(rel_posix, is_dir=False):
-                                continue
-                            dst_file = ws_dir / rel_dir / fname
-                            src_size = src_file.lstat().st_size
-                            shutil.copy2(src_file, dst_file)
-                            copied_bytes += src_size
-                            file_count += 1
-                            if not (is_root and fname in ENV_FILENAMES):
-                                baseline_files[rel_posix] = _sha256_file(src_file)
-
-                    self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=False)
-
-                    manifest = {
+                    self._validate_worktree_copy_rules(ws_dir, copy_paths)
+                    git_manifest: dict[str, Any] = {
                         "project_root": str(base_root),
-                        "copy_env": bool(copy_env),
-                        "files": baseline_files,
-                        "triignore": triignore_text,
-                        "copied_bytes": copied_bytes,
-                        "file_count": file_count,
+                        "git_backend": "worktree",
                     }
-                    ws_record = self.db.create_workspace(
-                        run_id,
-                        worker_name,
-                        path=ws_dir,
-                        mode="snapshot",
-                        branch_name=None,
-                        base_commit=None,
-                        auto_allocate_port=True,
-                        snapshot_manifest=manifest,
+                else:
+                    _run_cmd(
+                        ["git", "clone", "--local", str(base_root), str(ws_dir)],
+                        check=True,
                     )
-                    ws_record["copied_bytes"] = copied_bytes
-                    ws_record["file_count"] = file_count
-            except BaseException:
-                if created_worktree_commit is not None:
-                    self._detach_git_worktree_safe(base_root, ws_dir, branch_name, created_worktree_commit)
-                elif not use_linked_worktree:
-                    _rmtree_safe(ws_dir)
-                raise
+                    _run_git(ws_dir, "checkout", "-b", branch_name, check=True)
+                    self._copy_git_identity(base_root, ws_dir)
+                    git_manifest = {"project_root": str(base_root)}
+                base_commit = _run_git(ws_dir, "rev-parse", "HEAD", check=True).stdout.strip()
 
-            return ws_record
+                if copy_env:
+                    self._copy_git_env_files(source.env_roots, ws_dir)
+                self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=True)
+
+                return PreparedWorkspaceCheckout(
+                    run_id=run_id,
+                    worker_name=worker_name,
+                    ws_dir=ws_dir,
+                    mode="git_clone",
+                    branch_name=branch_name,
+                    base_commit=base_commit,
+                    snapshot_manifest=git_manifest,
+                    source_root=base_root,
+                    placement_root=source.placement_root,
+                    use_linked_worktree=use_linked_worktree,
+                    created_worktree_commit=created_worktree_commit,
+                    workspaces_parent_existed_before=workspaces_parent_existed_before,
+                )
+
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            baseline_files: dict[str, str] = {}
+            copied_bytes = 0
+            file_count = 0
+
+            for dirpath, dirnames, filenames in os.walk(base_root):
+                parent = Path(dirpath)
+                rel_dir = parent.relative_to(base_root)
+                is_root = rel_dir == Path(".")
+                kept_dirs: list[str] = []
+                for d in sorted(dirnames):
+                    if d in SNAPSHOT_EXCLUDE_DIRS or _is_reparse_or_symlink(parent / d):
+                        continue
+                    rel_d = d if is_root else f"{rel_dir.as_posix()}/{d}"
+                    if triignore.matches(rel_d, is_dir=True):
+                        continue
+                    kept_dirs.append(d)
+                dirnames[:] = kept_dirs
+                (ws_dir / rel_dir).mkdir(parents=True, exist_ok=True)
+                for fname in sorted(filenames):
+                    if not copy_env and is_root and fname in ENV_FILENAMES:
+                        continue
+                    src_file = parent / fname
+                    if _is_reparse_or_symlink(src_file):
+                        continue
+                    rel_posix = fname if is_root else f"{rel_dir.as_posix()}/{fname}"
+                    if triignore.matches(rel_posix, is_dir=False):
+                        continue
+                    dst_file = ws_dir / rel_dir / fname
+                    src_size = src_file.lstat().st_size
+                    shutil.copy2(src_file, dst_file)
+                    copied_bytes += src_size
+                    file_count += 1
+                    if not (is_root and fname in ENV_FILENAMES):
+                        baseline_files[rel_posix] = _sha256_file(src_file)
+
+            self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=False)
+
+            manifest = {
+                "project_root": str(base_root),
+                "copy_env": bool(copy_env),
+                "files": baseline_files,
+                "triignore": triignore_text,
+                "copied_bytes": copied_bytes,
+                "file_count": file_count,
+            }
+            return PreparedWorkspaceCheckout(
+                run_id=run_id,
+                worker_name=worker_name,
+                ws_dir=ws_dir,
+                mode="snapshot",
+                branch_name=None,
+                base_commit=None,
+                snapshot_manifest=manifest,
+                source_root=base_root,
+                placement_root=source.placement_root,
+                use_linked_worktree=False,
+                created_worktree_commit=None,
+                workspaces_parent_existed_before=workspaces_parent_existed_before,
+                copied_bytes=copied_bytes,
+                file_count=file_count,
+            )
+        except BaseException:
+            if created_worktree_commit is not None:
+                self._detach_git_worktree_safe(base_root, ws_dir, branch_name, created_worktree_commit)
+            elif not use_linked_worktree:
+                _rmtree_safe(ws_dir)
+            if not workspaces_parent_existed_before and workspaces_root.is_dir():
+                try:
+                    workspaces_root.rmdir()
+                except OSError:
+                    pass
+            raise
+        finally:
+            with self._lock:
+                self._in_flight_ws_dirs.discard(ws_dir_key)
+                self._in_flight_branches.discard(branch_name)
+
+    def commit_workspace_record(
+        self,
+        prepared: PreparedWorkspaceCheckout,
+        *,
+        workspace_id: str | None = None,
+        auto_allocate_port: bool = True,
+        assigned_port: int | None = None,
+        cleanup_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Phase 2 (short DB tx): persist workspace record & allocate port; clean checkout on error."""
+        try:
+            with self.db.transaction() as conn:
+                if workspace_id is not None:
+                    if conn.execute(
+                        "SELECT 1 FROM workspaces WHERE id = ?;", (workspace_id,)
+                    ).fetchone():
+                        raise ValueError(f"Workspace ID already exists: {workspace_id}")
+                ws_record = self.db.create_workspace(
+                    prepared.run_id,
+                    prepared.worker_name,
+                    path=prepared.ws_dir,
+                    mode=prepared.mode,
+                    branch_name=prepared.branch_name,
+                    base_commit=prepared.base_commit,
+                    assigned_port=assigned_port,
+                    auto_allocate_port=auto_allocate_port,
+                    snapshot_manifest=prepared.snapshot_manifest,
+                    workspace_id=workspace_id,
+                )
+        except BaseException:
+            if cleanup_on_error:
+                self.cleanup_prepared_workspace(prepared)
+            raise
+
+        if prepared.copied_bytes is not None:
+            ws_record["copied_bytes"] = prepared.copied_bytes
+        if prepared.file_count is not None:
+            ws_record["file_count"] = prepared.file_count
+        return ws_record
+
+    def workspace_create(
+        self,
+        run_id: str,
+        worker_name: str,
+        project_root: str | Path | None = None,
+        copy_env: bool = True,
+        dep_mode: str = "none",
+        git_backend: str = "auto",
+    ) -> dict[str, Any]:
+        """Create an isolated git clone --local (or git worktree / non-git snapshot) workspace and allocate a port."""
+        prepared = self.prepare_workspace_checkout(
+            run_id,
+            worker_name,
+            project_root=project_root,
+            copy_env=copy_env,
+            dep_mode=dep_mode,
+            git_backend=git_backend,
+        )
+        return self.commit_workspace_record(prepared)
 
     def workspace_status(self, workspace_id: str) -> dict[str, Any]:
         """Inspect current git or snapshot status of a workspace."""
@@ -1751,7 +1883,7 @@ class WorkspaceManager:
                     "conflict_files": [], "merge_id": merge_id,
                     "message": f"Applied and read back {len(changes)} approved snapshot changes"}
         except BaseException as exc:
-            if begun_merge:
+            if begun_merge and not merge_finished:
                 service.mark_merge_uncertain(step["id"], f"{type(exc).__name__}: {exc}")
             raise
         finally:
@@ -1793,6 +1925,7 @@ class WorkspaceManager:
                           "target_before_commit": before, "target_branch": target,
                           "desired_tree": desired_tree, "strategy": strategy}
             service.begin_merge(step["id"], checkpoint)
+            merge_finished = False
             try:
                 if self._current_branch_or_head(root) != branch or _run_git(root, "rev-parse", target, check=True).stdout.strip() != before:
                     raise WorkspaceConflictError("Git target moved after merge preparation")
@@ -1814,6 +1947,7 @@ class WorkspaceManager:
                     self.db.update_workspace(ws["id"], status="merged", merged_commit=commit,
                                              merged_target_commit=target_commit)
                     service.finish_merge(step["id"], proof)
+                merge_finished = True
                 return {"workspace_id": ws["id"], "mode": "git_clone", "merged": True,
                         "has_conflicts": False, "status": "merged", "target_branch": target,
                         "strategy": strategy, "commits_merged": commits,
@@ -1823,7 +1957,14 @@ class WorkspaceManager:
                         "conflict_files": [], "merge_id": merge_id,
                         "message": "Merged and read back the approved candidate"}
             except BaseException as exc:
-                service.mark_merge_uncertain(step["id"], f"{type(exc).__name__}: {exc}")
+                if merge_finished:
+                    logger.exception(
+                        "Post-merge step failed after git merge finished for workspace %s (step %s)",
+                        ws["id"],
+                        step["id"],
+                    )
+                else:
+                    service.mark_merge_uncertain(step["id"], f"{type(exc).__name__}: {exc}")
                 raise
         finally:
             _run_git(root, "update-ref", "-d", ref)
@@ -2184,7 +2325,7 @@ class WorkspaceManager:
             ws = self._require_workspace(workspace_id)
             ws_path = Path(ws["path"])
 
-            if ws["status"] == "cleaned" and not ws_path.exists():
+            if ws["status"] == "cleaned" and not ws_path.exists() and not _is_reparse_or_symlink(ws_path):
                 return {
                     "workspace_id": workspace_id,
                     "cleaned": True,
@@ -2201,47 +2342,59 @@ class WorkspaceManager:
             run = self.db.get_run(ws["run_id"])
             if run is None:
                 raise NotFoundError(f"Run not found: {ws['run_id']}")
-            if run["workflow_version"] != 0:
-                from orchestrator.workflow import WorkflowService
-                WorkflowService(self.db).require_integrated(workspace_id)
 
-            is_empty_git_shell = (
-                ws["mode"] == "git_clone"
-                and ws_path.is_dir()
-                and not (ws_path / ".git").exists()
-                and not any(ws_path.iterdir())
-            )
-            if not is_empty_git_shell:
-                status_info = self.workspace_status(workspace_id)
-                if status_info["dirty"] or status_info["has_uncommitted_changes"]:
-                    raise WorkspaceCleanupGuardError(
-                        f"Refusing cleanup for workspace {workspace_id}: workspace has uncommitted changes ({status_info['uncommitted_files']})"
-                    )
+            if run["status"] == "active":
+                if run["workflow_version"] != 0:
+                    from orchestrator.workflow import WorkflowService
+                    WorkflowService(self.db).require_integrated(workspace_id)
 
-            if ws["mode"] == "git_clone":
-                if not ws["merged_commit"] or not ws["merged_target_commit"]:
-                    raise WorkspaceCleanupGuardError(
-                        f"Refusing cleanup for workspace {workspace_id}: missing merged commit proof; merge again"
-                    )
-                if ws_path.exists():
-                    if (ws_path / ".git").exists():
-                        actual_branch = self._current_branch_or_head(ws_path)
-                        if actual_branch != ws["branch_name"]:
-                            raise WorkspaceCleanupGuardError(
-                                f"Refusing cleanup for workspace {workspace_id}: on {actual_branch!r}, "
-                                f"expected branch {ws['branch_name']!r}"
-                            )
-                        current_head = _run_git(ws_path, "rev-parse", "HEAD", check=True).stdout.strip()
-                        if current_head != ws["merged_commit"]:
-                            raise WorkspaceCleanupGuardError(
-                                f"Refusing cleanup for workspace {workspace_id}: HEAD {current_head} "
-                                f"differs from merged commit {ws['merged_commit']}; merge again"
-                            )
-                        self._require_preserved_clone_refs(ws)
-                    elif any(ws_path.iterdir()):
+                is_empty_git_shell = (
+                    ws["mode"] == "git_clone"
+                    and ws_path.is_dir()
+                    and not (ws_path / ".git").exists()
+                    and not any(ws_path.iterdir())
+                )
+                if not is_empty_git_shell:
+                    status_info = self.workspace_status(workspace_id)
+                    if status_info["dirty"] or status_info["has_uncommitted_changes"]:
                         raise WorkspaceCleanupGuardError(
-                            f"Refusing cleanup for workspace {workspace_id}: missing .git metadata in non-empty directory"
+                            f"Refusing cleanup for workspace {workspace_id}: workspace has uncommitted changes ({status_info['uncommitted_files']})"
                         )
+
+                if ws["mode"] == "git_clone":
+                    if not ws["merged_commit"] or not ws["merged_target_commit"]:
+                        raise WorkspaceCleanupGuardError(
+                            f"Refusing cleanup for workspace {workspace_id}: missing merged commit proof; merge again"
+                        )
+                    if ws_path.exists():
+                        if (ws_path / ".git").exists():
+                            actual_branch = self._current_branch_or_head(ws_path)
+                            if actual_branch != ws["branch_name"]:
+                                raise WorkspaceCleanupGuardError(
+                                    f"Refusing cleanup for workspace {workspace_id}: on {actual_branch!r}, "
+                                    f"expected branch {ws['branch_name']!r}"
+                                )
+                            current_head = _run_git(ws_path, "rev-parse", "HEAD", check=True).stdout.strip()
+                            if current_head != ws["merged_commit"]:
+                                raise WorkspaceCleanupGuardError(
+                                    f"Refusing cleanup for workspace {workspace_id}: HEAD {current_head} "
+                                    f"differs from merged commit {ws['merged_commit']}; merge again"
+                                )
+                            self._require_preserved_clone_refs(ws)
+                        elif any(ws_path.iterdir()):
+                            raise WorkspaceCleanupGuardError(
+                                f"Refusing cleanup for workspace {workspace_id}: missing .git metadata in non-empty directory"
+                            )
+            elif run["status"] in {"completed", "archived", "failed"}:
+                safety = self.workspace_gc_safety(workspace_id)
+                if not safety["safe_to_clean"]:
+                    raise WorkspaceCleanupGuardError(
+                        f"Refusing cleanup for workspace {workspace_id}: {safety['reason']}"
+                    )
+            else:
+                raise WorkspaceCleanupGuardError(
+                    f"Refusing cleanup for workspace {workspace_id}: unsupported run status {run['status']!r}"
+                )
 
             self.remove_workspace_checkout(ws)
             parent = ws_path.parent
@@ -2573,9 +2726,18 @@ class WorkspaceManager:
                     f"~M:{len(modified_files)}, -D:{len(deleted_files)})"
                 )
             else:
-                self._require_preserved_clone_refs(ws)
-                safe = True
-                reason = "Merged git_clone workspace is clean (+A:0, ~M:0)"
+                source_root = self.workspace_source_root(ws)
+                target_check = _run_git(source_root, "cat-file", "-e", f"{ws['merged_target_commit']}^{{commit}}")
+                if target_check.returncode != 0:
+                    safe = False
+                    reason = (
+                        f"Merged target commit {ws['merged_target_commit']} "
+                        "is not intact in source repository"
+                    )
+                else:
+                    self._require_preserved_clone_refs(ws)
+                    safe = True
+                    reason = "Merged git_clone workspace is clean (+A:0, ~M:0)"
 
             return {
                 "workspace_id": workspace_id,
@@ -2627,7 +2789,10 @@ class WorkspaceManager:
                 run = self.db.get_run(ws["run_id"])
                 if run is None:
                     raise NotFoundError(f"Run not found: {ws['run_id']}")
-                if run["status"] not in {"completed", "archived"}:
+                if not (
+                    run["status"] in {"completed", "archived"}
+                    or (run["status"] == "failed" and ws["status"] == "merged")
+                ):
                     raise WorkspaceCleanupGuardError(
                         f"Refusing GC cleanup for workspace {workspace_id}: run status is {run['status']!r}"
                     )

@@ -31,3 +31,17 @@ For fallback, controls, human guidance, or stored `workflow1..4` runs (where adm
 ## Merge recovery & post-merge reverify
 
 Never replay uncertain writes blindly: an interrupted merge enters `reconciliation_required`; resolve it with `workspace_merge(reconcile=True)`. If a later merge touches approved scope, reopen the affected step with `action="reverify"` before completion or `needs_decision`.
+
+## Closing, archiving & superseding active runs
+
+- **Same-root active run guard**: `run_create` rejects (HTTP 409) creating a second active run for the same `(session_id, canonical_project_id, normalized_source_root)` by default (`on_active_session_run="reject"`).
+  - Close a ready run with `workflow_closeout_run(run_id=...)`.
+  - Archive and supersede an unfinished same-root run in one call with `run_create(..., on_active_session_run="archive_previous")`: it atomically archives the previous same-root run(s), demotes `is_primary=0`, stops only `waiting` workers (never auto-stopping `working` workers), keeps all unmerged workspaces intact, and returns `superseded_runs[].residuals`.
+  - Only pass `on_active_session_run="allow_parallel"` when intentional parallel active runs on the same root are required (returns `other_active_session_runs`). Runs in different projects or distinct `execution_root` directories are never blocked.
+- **Explicit archive / fail via `tool_advanced`**: call `tool_advanced(tool="run_update", arguments={"run_id": "...", "status": "archived"|"failed", "reason": "...", "confirm_workers_stopped": False, "force_resolve_controls": False})`.
+  - `status="archived"|"failed"` demotes `is_primary=0`, stops only `waiting` workers, and reports `residuals` (`workspaces`, `native_actions`, `working_workers`).
+  - Set `confirm_workers_stopped=True` **only** after verifying in the native host that still-`working` subagents have ended; never discard a workspace while its author is `working`.
+  - Set `force_resolve_controls=True` **only** for `archived` or `failed` (forbidden for `completed`) when dangling pending `worker_controls` belong to lost subagents; they are marked `failed` with an audit note.
+- **Resolving `needs_clarification` & coordinator board posts**:
+  - Coordinator notes MUST use `msg_type="info"` (never `msg_type="human"`, which is reserved for real human messages).
+  - To clear an ambiguous human message in `needs_clarification` after handling it, call `tool_advanced(tool="native_action_update", arguments={"action": "dismiss_clarification", "run_id": "...", "source_id": "<seq>", "reason": "..."})`.

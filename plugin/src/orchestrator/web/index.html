@@ -298,12 +298,16 @@
               <h1 id="runTitleHeading" class="run-title">未选择运行任务</h1>
               <p id="projectPathSubtitle" class="run-subtitle mono">请在左侧选择项目与运行任务</p>
             </div>
-            <div id="sseBadge" class="sse-indicator" role="status" aria-live="polite" title="实时事件流 (SSE /api/events)">
-              <span class="status-dot dot-muted"></span>
-              <span class="status-text">SSE 空闲</span>
+            <div class="run-header-actions">
+              <button id="runArchiveBtn" class="btn btn-warning btn-xs hidden" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="runStatusModalDialog" title="归档或标记失败结束当前活跃任务">归档 / 结束任务</button>
+              <div id="sseBadge" class="sse-indicator" role="status" aria-live="polite" title="实时事件流 (SSE /api/events)">
+                <span class="status-dot dot-muted"></span>
+                <span class="status-text">SSE 空闲</span>
+              </div>
             </div>
           </div>
 
+          <div id="runAlertsBanner" class="run-alerts-banner hidden" role="alert" aria-live="polite"></div>
           <p id="contextStatus" class="context-status hidden" role="status" aria-live="polite"></p>
           <nav class="tab-bar" role="tablist" aria-label="主视图页签">
             <button type="button" id="tabBtnOverview" class="tab-item active" data-tab="overview" role="tab" tabindex="0" aria-selected="true" aria-controls="tab-overview">
@@ -545,6 +549,29 @@
         <button id="storageGcBtn" class="btn btn-accent" type="button" disabled>
           立即清理安全缓存与已合入工作区
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Run Closeout / Archive Confirmation Modal -->
+  <div id="runStatusModalBackdrop" class="cmd-backdrop run-status-backdrop hidden" aria-hidden="true">
+    <div id="runStatusModalDialog" class="run-status-dialog" role="dialog" aria-modal="true" aria-labelledby="runStatusModalTitle">
+      <div class="storage-dialog-header">
+        <div class="storage-dialog-title-wrap">
+          <h2 id="runStatusModalTitle" class="storage-dialog-title" tabindex="-1">归档 / 结束活跃任务</h2>
+          <p id="runStatusModalSubtitle" class="storage-dialog-subtitle">结束活跃运行将解除主会话绑定并收尾待命成员；未合入的隔离工作区不会被自动删除。</p>
+        </div>
+        <div class="storage-dialog-actions">
+          <button id="runStatusCloseBtn" class="btn btn-ghost btn-xs" type="button" aria-label="关闭任务结束确认弹窗">关闭</button>
+        </div>
+      </div>
+      <div id="runStatusModalBody" class="storage-dialog-body"></div>
+      <div class="storage-dialog-footer run-status-footer">
+        <span id="runStatusFooterNote" class="actions-note">仅允许将活跃任务设为「已归档」或「已失败」；未合入工作区将完整保留在磁盘供人工核查。</span>
+        <div class="run-status-footer-btns">
+          <button id="runStatusCancelBtn" class="btn btn-secondary" type="button">取消</button>
+          <button id="runStatusConfirmBtn" class="btn btn-warning" type="button" disabled>确认归档任务</button>
+        </div>
       </div>
     </div>
   </div>

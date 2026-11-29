@@ -41,14 +41,47 @@ class WindowsDaemonProcess:
     kill = terminate
 
 
+_BOOTSTRAP_CODE = (
+    "import os,sys,runpy,traceback\n"
+    "_d=os.environ['TRI_ORCH_DATA_DIR']\n"
+    "_bp=os.path.join(_d,'daemon-bootstrap.log')\n"
+    "_dl=os.path.join(_d,'daemon.log')\n"
+    "sys.stdin=open(os.devnull)\n"
+    "_bf=open(_bp,'a+',encoding='utf-8')\n"
+    "_bf.seek(0,os.SEEK_END)\n"
+    "_pos=_bf.tell()\n"
+    "sys.stdout=sys.stderr=_bf\n"
+    "try:\n"
+    "    runpy.run_module('orchestrator.daemon',run_name='__main__')\n"
+    "except SystemExit as _e:\n"
+    "    _bf.flush()\n"
+    "    if _e.code not in (None,0):\n"
+    "        try:\n"
+    "            _bf.seek(_pos)\n"
+    "            _txt=_bf.read(65536)\n"
+    "            if _txt:\n"
+    "                with open(_dl,'a',encoding='utf-8') as _f: _f.write(_txt)\n"
+    "        except OSError:\n"
+    "            pass\n"
+    "    raise\n"
+    "except BaseException:\n"
+    "    _tb=traceback.format_exc()\n"
+    "    _bf.write(_tb)\n"
+    "    _bf.flush()\n"
+    "    try:\n"
+    "        _bf.seek(_pos)\n"
+    "        _txt=_bf.read(65536)\n"
+    "        with open(_dl,'a',encoding='utf-8') as _f: _f.write(_txt or _tb)\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    sys.exit(1)\n"
+)
+
+
 def spawn_daemon(command: list[str], environment: dict[str, str]) -> WindowsDaemonProcess:
-    # Open logs before importing the application so bootstrap/import errors remain observable.
-    bootstrap = (
-        "import os,sys,runpy; "
-        "sys.stdin=open(os.devnull); "
-        "sys.stdout=sys.stderr=open(os.path.join(os.environ['TRI_ORCH_DATA_DIR'],'daemon.log'),'a',encoding='utf-8'); "
-        "runpy.run_module('orchestrator.daemon',run_name='__main__')"
-    )
+    # Redirect bootstrap stdout/stderr to daemon-bootstrap.log so daemon.log is never held open
+    # across RotatingFileHandler rollovers (WinError 32); startup failures mirror briefly to daemon.log.
+    bootstrap = f"exec({_BOOTSTRAP_CODE!r})"
     args = [command[0], "-c", bootstrap, *command[3:]]
     # Strip caller's Git/venv env vars from the shared daemon environment (case-insensitive on Windows).
     _strip_keys_upper = {'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'VIRTUAL_ENV'}

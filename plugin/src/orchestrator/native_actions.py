@@ -99,7 +99,7 @@ class NativeActionStore:
         elif source_type == 'human':
             if not isinstance(source_id, str) or not source_id.isascii() or (not source_id.isdecimal()) or source_id.startswith('0'):
                 raise ValueError('Human source_id must be canonical positive decimal seq')
-            row = conn.execute("SELECT * FROM board_messages WHERE seq=? AND run_id=? AND msg_type='human'", (source_id, run_id)).fetchone()
+            row = conn.execute("SELECT * FROM board_messages WHERE seq=? AND run_id=? AND msg_type='human' AND sender='human'", (source_id, run_id)).fetchone()
             if row is None:
                 raise NotFoundError('Human source not found')
             source = dict(row)
@@ -147,13 +147,177 @@ class NativeActionStore:
             self._fence(conn, 'lease_expires_at<=?', (time.time(),))
 
     def update(self, **arguments):
-        if arguments.get('action') in {'claim_group', 'begin_group', 'record_group', 'reconcile_group'}:
+        action = arguments.get('action')
+        if action in {'claim_group', 'begin_group', 'record_group', 'reconcile_group'}:
             return self._update_group(**arguments)
+        if action == 'dismiss_clarification':
+            return self._dismiss_clarification_from_update(**arguments)
         # Commit any lease fence before surfacing the rejected stale claim.
         result = self._update_transaction(**arguments)
         if result is None:
             raise NativeActionConflictError('Native lease expired; claim is fenced for reconciliation')
         return result
+
+    def _dismiss_clarification_from_update(
+        self,
+        *,
+        action='dismiss_clarification',
+        run_id=None,
+        source_type=None,
+        source_id=None,
+        reason=None,
+        result=None,
+        evidence_ref=None,
+        evidence_digest=None,
+        cancel=False,
+        **extra,
+    ):
+        del action
+        unexpected = sorted(k for k, v in extra.items() if v is not None)
+        if cancel:
+            unexpected.append('cancel')
+        if unexpected:
+            raise ValueError(f'Unsupported parameters for dismiss_clarification: {unexpected}')
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError('reason must be a non-empty string')
+        if result is not None and not isinstance(result, str):
+            raise ValueError('result must be a non-empty string')
+        clean_reason = reason.strip() if isinstance(reason, str) else ''
+        clean_result = result.strip() if isinstance(result, str) else ''
+        if clean_reason and clean_result and clean_reason != clean_result:
+            raise ValueError('Provide either reason or result, not conflicting values')
+        audit_reason = clean_reason or clean_result
+        return self.dismiss_clarification(
+            run_id=run_id,
+            source_id=source_id,
+            reason=audit_reason,
+            source_type='human' if source_type is None else source_type,
+            evidence_ref=evidence_ref,
+            evidence_digest=evidence_digest,
+        )
+
+    def dismiss_clarification(
+        self,
+        *,
+        run_id: str,
+        source_id: str,
+        reason: str,
+        source_type: str = 'human',
+        evidence_ref: str | None = None,
+        evidence_digest: str | None = None,
+    ):
+        """Explicitly resolve a needs_clarification human board message with coordinator audit trail."""
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError('dismiss_clarification requires a non-empty run_id')
+        if source_type != 'human':
+            raise ValueError("dismiss_clarification only supports source_type='human'")
+        if not isinstance(source_id, str) or not source_id.isascii() or (not source_id.isdecimal()) or source_id.startswith('0'):
+            raise ValueError('Human source_id must be canonical positive decimal seq')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('dismiss_clarification requires a non-empty reason')
+        audit_reason = reason.strip()
+        if evidence_ref is not None:
+            if not isinstance(evidence_ref, str) or not evidence_ref.strip():
+                raise ValueError('evidence_ref must be a non-empty string when provided')
+            resolved_evidence_ref = evidence_ref.strip()
+        else:
+            resolved_evidence_ref = 'coordinator:dismiss_clarification'
+        if evidence_digest is not None:
+            if not isinstance(evidence_digest, str) or len(evidence_digest) != 64 or any(c not in '0123456789abcdef' for c in evidence_digest):
+                raise ValueError('evidence_digest must be SHA256 hex')
+            resolved_evidence_digest = evidence_digest
+        else:
+            resolved_evidence_digest = digest({
+                'action': 'dismiss_clarification',
+                'run_id': run_id,
+                'source_type': 'human',
+                'source_id': source_id,
+                'reason': audit_reason,
+            })
+
+        self.expire()
+        with self.db.transaction() as conn:
+            run = conn.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+            if run is None:
+                raise NotFoundError(f'Run not found: {run_id}')
+            if run['status'] != 'active':
+                raise NativeActionConflictError('Run is not active')
+            row = conn.execute(
+                "SELECT * FROM board_messages WHERE seq=? AND run_id=? AND msg_type='human' AND sender='human'",
+                (source_id, run_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError('Human source not found')
+            source = dict(row)
+            prior = conn.execute(
+                "SELECT stable_key,status,outcome,content_digest FROM native_actions WHERE run_id=? AND source_type='human' AND source_id=?",
+                (run_id, source_id),
+            ).fetchall()
+            if prior and any(not (r['status'] == 'failed' and r['outcome'] in {'not_called', 'rejected'}) for r in prior):
+                raise NativeActionConflictError('Human source already has a settled or in-flight native action')
+
+            mentions = json.loads(source['mentions_json'] or '[]')
+            clarification_reason = None
+            if len(mentions) != 1:
+                clarification_reason = 'Recipient is ambiguous'
+            else:
+                try:
+                    _, key, _, content = self._source(conn, run_id, 'human', source_id, mentions[0], 'send_message')
+                except (InboxConflictError, ValueError, NotFoundError) as exc:
+                    clarification_reason = str(exc)
+                else:
+                    if prior and any(r['stable_key'] != key for r in prior):
+                        clarification_reason = 'Original native action has a different frozen version/binding; reconcile original source'
+                    elif prior and any(r['content_digest'] != content for r in prior):
+                        clarification_reason = 'Same stable key has different source contents'
+            if clarification_reason is None:
+                raise NativeActionConflictError(
+                    'Human source has a valid bound recipient and does not need clarification; deliver via claim/begin/record'
+                )
+
+            now = time.time()
+            action_id = 'nat_' + uuid.uuid4().hex
+            recipient = mentions[0] if len(mentions) == 1 else 'coordinator'
+            stable_key = digest(['human', source_id, run_id, 'dismiss_clarification'])
+            snapshot = {
+                'source': source,
+                'mentions': mentions,
+                'workflow_version': run['workflow_version'],
+                'clarification_reason': clarification_reason,
+                'dismissed_by': 'coordinator',
+                'reason': audit_reason,
+            }
+            history = [{
+                'operation': 'dismiss_clarification',
+                'outcome': 'dismissed',
+                'actor': 'coordinator',
+                'reason': audit_reason,
+                'clarification_reason': clarification_reason,
+                'evidence_ref': resolved_evidence_ref,
+                'evidence_digest': resolved_evidence_digest,
+                'at': now,
+            }]
+            conn.execute(
+                "INSERT INTO native_actions VALUES (?,?,?,?,?,?,?,?,?,?,'cancelled',1,NULL,NULL,'dismissed',?,?,?,?,?)",
+                (
+                    action_id,
+                    stable_key,
+                    run_id,
+                    'human',
+                    source_id,
+                    recipient,
+                    'dismiss_clarification',
+                    digest(snapshot),
+                    digest(source),
+                    json.dumps(snapshot, ensure_ascii=False),
+                    resolved_evidence_ref,
+                    resolved_evidence_digest,
+                    audit_reason,
+                    json.dumps(history, ensure_ascii=False),
+                    now,
+                ),
+            )
+            return self.get(action_id)
 
     def _update_transaction(self, action, run_id=None, source_type=None, source_id=None, recipient=None, action_type=None, source_digest=None, action_id=None, expected_revision=None, claim_token=None, outcome=None, evidence_ref=None, evidence_digest=None, result=None, agent_id=None, cancel=False, _group_id=None, _skip_expire=False):
         if action not in {'claim', 'begin', 'record', 'reconcile'}:
@@ -541,7 +705,7 @@ class NativeActionStore:
             if run is None:
                 raise NotFoundError(f'Run not found: {run_id}')
             group_keys, groups = set(), {}
-            queries = (('control', "SELECT c.id AS source_id,w.name AS recipient FROM worker_controls c JOIN workers w ON w.id=c.worker_id WHERE c.run_id=? AND c.status='pending' ORDER BY c.created_at", 'interrupt_agent'), ('inbox', "SELECT id AS source_id,recipient,kind FROM inbox_messages WHERE run_id=? AND status='pending' ORDER BY board_seq", 'followup_task'), ('human', "SELECT seq AS source_id,mentions_json,summary,body_md FROM board_messages WHERE run_id=? AND msg_type='human' ORDER BY seq", 'send_message'))
+            queries = (('control', "SELECT c.id AS source_id,w.name AS recipient FROM worker_controls c JOIN workers w ON w.id=c.worker_id WHERE c.run_id=? AND c.status='pending' ORDER BY c.created_at", 'interrupt_agent'), ('inbox', "SELECT id AS source_id,recipient,kind FROM inbox_messages WHERE run_id=? AND status='pending' ORDER BY board_seq", 'followup_task'), ('human', "SELECT seq AS source_id,mentions_json,summary,body_md FROM board_messages WHERE run_id=? AND msg_type='human' AND sender='human' ORDER BY seq", 'send_message'))
             for typ, query, act in queries:
                 for source_row in conn.execute(query, (run_id,)):
                     if run['workflow_version'] in {4, 5} and typ == 'inbox' and source_row['kind'] == 'notice':

@@ -188,6 +188,7 @@ def test_trigger_moves_from_provisional_run_without_adopting_unlinked_turns(dash
         return client.post("/api/rpc", json={"tool": tool, "arguments": arguments}).raise_for_status().json()["result"]
 
     def create(**arguments):
+        arguments.setdefault("on_active_session_run", "allow_parallel")
         return rpc("run_create", mode="swarm", title="Run", project_id=parent["id"], session_id="same", **arguments)
 
     def hook(turn_id, cwd=root, invoked=False):

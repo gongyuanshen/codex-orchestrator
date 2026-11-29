@@ -229,3 +229,188 @@ def test_human_seq_alias_does_not_create_second_action(setup,alias):
     store.update(action='claim',**args)
     with pytest.raises(ValueError,match='canonical'):
         store.update(action='claim',**(args|{'source_id':alias.replace('1',str(pointer['seq']))}))
+
+
+def test_coordinator_cannot_post_human_msg_type_and_legacy_rows_never_self_lock(setup):
+    db, board, run, message, store = setup
+    with pytest.raises(ValueError, match="msg_type='info'"):
+        board.board_post(run['id'], 'coordinator', body_md='coordinator note', msg_type='human')
+    with pytest.raises(ValueError, match="msg_type='info'"):
+        board.board_post(
+            run['id'], 'root', sender_role='coordinator', body_md='coordinator role note', msg_type='human'
+        )
+    # Coordinator notes using msg_type='info' succeed normally and never block clarification.
+    info_ptr = board.board_post(run['id'], 'coordinator', body_md='coordinator note', msg_type='info')
+    assert info_ptr['seq'] >= 1
+
+    # Simulate a legacy DB row created before the board_post guard: must NOT enter needs_clarification
+    # or next_actions, and cannot be claimed as a human source.
+    legacy = db.insert_board_message(
+        run['id'],
+        sender='coordinator',
+        sender_role='coordinator',
+        channel='main',
+        mentions=[],
+        msg_type='human',
+        summary='legacy note',
+        body_md='legacy coordinator note without mention',
+    )
+    legacy_with_mention = db.insert_board_message(
+        run['id'],
+        sender='coordinator',
+        sender_role='coordinator',
+        channel='main',
+        mentions=['author'],
+        msg_type='human',
+        summary='legacy note with mention',
+        body_md='@author legacy coordinator note',
+    )
+    projection = store.project(run['id'])
+    assert projection['needs_clarification'] == []
+    assert projection['needs_clarification_count'] == 0
+    assert all(a['source_type'] != 'human' for a in projection['next_actions'])
+    with pytest.raises(Exception, match='Human source not found'):
+        store.update(
+            action='dismiss_clarification',
+            run_id=run['id'],
+            source_id=str(legacy['seq']),
+            reason='should not match coordinator row',
+        )
+    with pytest.raises(Exception, match='Human source not found'):
+        store.update(
+            action='claim',
+            run_id=run['id'],
+            source_type='human',
+            source_id=str(legacy_with_mention['seq']),
+            recipient='author',
+            action_type='send_message',
+            source_digest='0' * 64,
+        )
+
+
+def test_dismiss_clarification_resolves_ambiguous_and_unroutable_human_messages(setup):
+    from orchestrator.watchdog import classify_run
+
+    db, board, run, message, store = setup
+    ambiguous = board.board_post(run['id'], 'human', body_md='General guidance for coordinator', msg_type='human')
+    to_coord = board.board_post(
+        run['id'], 'human', body_md='@coordinator please prioritize P0', mentions=['coordinator'], msg_type='human'
+    )
+    multi = board.board_post(
+        run['id'], 'human', body_md='@author @verifier align', mentions=['author', 'verifier'], msg_type='human'
+    )
+
+    before = store.project(run['id'])
+    assert before['needs_clarification_count'] == 3
+    assert {item['source_id'] for item in before['needs_clarification']} == {
+        str(ambiguous['seq']),
+        str(to_coord['seq']),
+        str(multi['seq']),
+    }
+
+    # Dismiss via explicit reason
+    dismissed_1 = store.update(
+        action='dismiss_clarification',
+        run_id=run['id'],
+        source_type='human',
+        source_id=str(ambiguous['seq']),
+        reason='Handled directly by coordinator in task packet update',
+    )
+    assert dismissed_1['status'] == 'cancelled'
+    assert dismissed_1['outcome'] == 'dismissed'
+    assert dismissed_1['action_type'] == 'dismiss_clarification'
+    assert dismissed_1['result'] == 'Handled directly by coordinator in task packet update'
+    assert dismissed_1['history'][-1]['operation'] == 'dismiss_clarification'
+    assert dismissed_1['history'][-1]['outcome'] == 'dismissed'
+    assert dismissed_1['history'][-1]['reason'] == 'Handled directly by coordinator in task packet update'
+
+    # Dismiss via result fallback alias & omitted source_type
+    dismissed_2 = store.update(
+        action='dismiss_clarification',
+        run_id=run['id'],
+        source_id=str(to_coord['seq']),
+        result='Coordinator acknowledged guidance directly',
+    )
+    assert dismissed_2['status'] == 'cancelled'
+    assert dismissed_2['outcome'] == 'dismissed'
+    assert dismissed_2['result'] == 'Coordinator acknowledged guidance directly'
+
+    # Dismiss multi-mention message via direct method
+    dismissed_3 = store.dismiss_clarification(
+        run_id=run['id'],
+        source_id=str(multi['seq']),
+        reason='Split into individual step dispatches',
+    )
+    assert dismissed_3['status'] == 'cancelled'
+    assert dismissed_3['outcome'] == 'dismissed'
+
+    after = store.project(run['id'])
+    assert after['needs_clarification'] == []
+    assert after['needs_clarification_count'] == 0
+    assert after['counts']['cancelled'] == 3
+
+    # Watchdog no longer sees clarify_source blockers
+    classification = classify_run(db, run['id'])
+    assert all(b['kind'] != 'clarify_source' for b in classification['blockers'])
+
+    # Re-dismissing an already dismissed message conflicts
+    with pytest.raises(NativeActionConflictError, match='already has a settled'):
+        store.update(
+            action='dismiss_clarification',
+            run_id=run['id'],
+            source_id=str(ambiguous['seq']),
+            reason='duplicate dismissal',
+        )
+
+
+def test_dismiss_clarification_validation_and_actionable_guard(setup):
+    db, board, run, message, store = setup
+    ambiguous = board.board_post(run['id'], 'human', body_md='clarify me', msg_type='human')
+    valid_target = board.board_post(
+        run['id'], 'human', body_md='@author check edge case', mentions=['author'], msg_type='human'
+    )
+
+    # Validation errors
+    with pytest.raises(ValueError, match='reason'):
+        store.update(action='dismiss_clarification', run_id=run['id'], source_id=str(ambiguous['seq']), reason='   ')
+    with pytest.raises(ValueError, match="source_type='human'"):
+        store.update(
+            action='dismiss_clarification',
+            run_id=run['id'],
+            source_type='inbox',
+            source_id=str(ambiguous['seq']),
+            reason='wrong type',
+        )
+    with pytest.raises(ValueError, match='canonical'):
+        store.update(action='dismiss_clarification', run_id=run['id'], source_id='01', reason='bad seq')
+    with pytest.raises(ValueError, match='conflicting'):
+        store.update(
+            action='dismiss_clarification',
+            run_id=run['id'],
+            source_id=str(ambiguous['seq']),
+            reason='one',
+            result='two',
+        )
+
+    # Valid bound single-worker human message is in next_actions, not needs_clarification -> cannot dismiss
+    with pytest.raises(NativeActionConflictError, match='does not need clarification'):
+        store.update(
+            action='dismiss_clarification',
+            run_id=run['id'],
+            source_id=str(valid_target['seq']),
+            reason='trying to skip valid delivery',
+        )
+
+    # If that worker later stops, the unhandled human message enters needs_clarification and CAN be dismissed
+    board.worker_status_update(run['id'], 'author', 'stopped')
+    proj = store.project(run['id'])
+    assert any(item['source_id'] == str(valid_target['seq']) for item in proj['needs_clarification'])
+    dismissed = store.update(
+        action='dismiss_clarification',
+        run_id=run['id'],
+        source_id=str(valid_target['seq']),
+        reason='Worker already stopped; coordinator absorbed instruction',
+    )
+    assert dismissed['status'] == 'cancelled'
+    assert dismissed['outcome'] == 'dismissed'
+    assert not any(item['source_id'] == str(valid_target['seq']) for item in store.project(run['id'])['needs_clarification'])

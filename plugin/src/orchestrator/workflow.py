@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator.artifacts import capture_content, capture_evidence, digest, evidence_current, recapture
-from orchestrator.db import Database, NotFoundError
+from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.admission import ownership_scopes, overlap, contains
 from orchestrator.workspace_mgr import WorkspaceManager
 
@@ -366,27 +366,327 @@ class WorkflowService:
         return current
 
     def plan_readiness(self, run_id: str) -> dict:
-        steps = self._steps(run_id)
-        packet = self.db.get_task_packet(run_id)
-        covered = {criterion for step in steps for criterion in step['criteria']}
-        uncovered = sorted(set(packet['acceptance_criteria']) - covered) if packet else []
-        conflicts = []
-        if len(steps) > 1 and self.db.get_run(run_id)['workflow_version'] in {4, 5}:
-            roots = {step['id']: self._source_root(step) for step in steps}
+        with self.db.read_connection() as conn:
+            started_snapshot = False
+            if not conn.in_transaction:
+                conn.execute('BEGIN DEFERRED;')
+                started_snapshot = True
+            try:
+                run_row = conn.execute('SELECT * FROM runs WHERE id = ?;', (run_id,)).fetchone()
+                packet_row = conn.execute(
+                    'SELECT * FROM task_packets WHERE run_id = ? ORDER BY version DESC LIMIT 1;',
+                    (run_id,),
+                ).fetchone()
+                step_rows = conn.execute(
+                    'SELECT * FROM workflow_steps WHERE run_id = ? ORDER BY created_at, id;',
+                    (run_id,),
+                ).fetchall()
+                ws_rows = conn.execute(
+                    'SELECT * FROM workspaces WHERE run_id = ?;',
+                    (run_id,),
+                ).fetchall()
+                project_row = (
+                    conn.execute('SELECT * FROM projects WHERE id = ?;', (run_row['project_id'],)).fetchone()
+                    if run_row is not None else None
+                )
+                extra_ws_ids = {
+                    row['workspace_id']
+                    for row in step_rows
+                    if row['workspace_id']
+                } - {row['id'] for row in ws_rows}
+                if extra_ws_ids:
+                    placeholders = ','.join('?' for _ in extra_ws_ids)
+                    ws_rows = list(ws_rows) + list(conn.execute(
+                        f'SELECT * FROM workspaces WHERE id IN ({placeholders});',
+                        tuple(extra_ws_ids),
+                    ).fetchall())
+            finally:
+                if started_snapshot and conn.in_transaction:
+                    conn.execute('ROLLBACK;')
+
+        contract_mismatches: list[dict[str, Any]] = []
+        stale_steps: list[dict[str, Any]] = []
+
+        if run_row is None:
+            contract_mismatches.append({'reason': 'run_not_found', 'run_id': run_id})
+            return {
+                'ready': False,
+                'uncovered_criteria': [],
+                'ownership_conflicts': [],
+                'contract_mismatches': contract_mismatches,
+                'stale_steps': stale_steps,
+            }
+
+        run = dict(run_row)
+        project_root = (
+            Path(project_row['root_path']).resolve(strict=False)
+            if project_row is not None and project_row['root_path']
+            else None
+        )
+
+        packet: dict[str, Any] | None = None
+        packet_criteria: list[str] = []
+        file_ownership: dict[str, Any] | None = None
+        if packet_row is not None:
+            packet = dict(packet_row)
+            try:
+                raw_criteria = json.loads(packet.get('acceptance_criteria_json') or '[]')
+            except (TypeError, ValueError):
+                raw_criteria = []
+                contract_mismatches.append({'reason': 'invalid_task_packet_criteria'})
+            if isinstance(raw_criteria, list):
+                packet_criteria = [c for c in raw_criteria if isinstance(c, str) and c.strip()]
+            else:
+                contract_mismatches.append({'reason': 'invalid_task_packet_criteria'})
+            try:
+                raw_ownership = json.loads(packet.get('file_ownership_json') or '{}')
+            except (TypeError, ValueError):
+                raw_ownership = None
+                contract_mismatches.append({'reason': 'invalid_task_packet_ownership'})
+            file_ownership = raw_ownership if isinstance(raw_ownership, dict) else None
+
+        steps: list[dict[str, Any]] = []
+        for row in step_rows:
+            try:
+                steps.append(_decode(row))
+            except (TypeError, ValueError, KeyError) as exc:
+                contract_mismatches.append({
+                    'step_id': row['id'],
+                    'step_key': row['step_key'],
+                    'reason': 'corrupt_step_record',
+                    'detail': str(exc),
+                })
+
+        workspaces_by_id: dict[str, dict[str, Any]] = {}
+        for row in ws_rows:
+            ws_dict = dict(row)
+            try:
+                ws_dict['snapshot_manifest'] = json.loads(ws_dict.get('snapshot_manifest_json') or '{}')
+            except (TypeError, ValueError):
+                ws_dict['snapshot_manifest'] = {}
+            workspaces_by_id[ws_dict['id']] = ws_dict
+
+        steps_by_id = {step['id']: step for step in steps}
+        packet_criteria_set = set(packet_criteria)
+        covered: set[str] = set()
+
+        for step in steps:
+            step_criteria = step.get('criteria') if isinstance(step.get('criteria'), list) else []
+            if packet is None:
+                entry = {
+                    'step_id': step['id'],
+                    'step_key': step['step_key'],
+                    'reason': 'missing_task_packet',
+                    'step_packet_version': step['packet_version'],
+                    'current_packet_version': None,
+                }
+                stale_steps.append(entry)
+                contract_mismatches.append(dict(entry))
+            else:
+                if step['packet_version'] != packet['version']:
+                    entry = {
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'reason': 'packet_version_mismatch',
+                        'step_packet_version': step['packet_version'],
+                        'current_packet_version': packet['version'],
+                    }
+                    stale_steps.append(entry)
+                    contract_mismatches.append(dict(entry))
+                missing_criteria = sorted(set(step_criteria) - packet_criteria_set)
+                if missing_criteria:
+                    contract_mismatches.append({
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'reason': 'missing_criteria',
+                        'criteria': missing_criteria,
+                    })
+                covered.update(c for c in step_criteria if c in packet_criteria_set)
+                owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
+                if (
+                    not isinstance(owner_paths, list)
+                    or not owner_paths
+                    or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
+                ):
+                    contract_mismatches.append({
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'owner': step['owner'],
+                        'reason': 'missing_owner_ownership',
+                    })
+
+            if step.get('workspace_id') and step['workspace_id'] not in workspaces_by_id:
+                contract_mismatches.append({
+                    'step_id': step['id'],
+                    'step_key': step['step_key'],
+                    'workspace_id': step['workspace_id'],
+                    'reason': 'missing_workspace',
+                })
+
+            deps = step.get('dependencies') if isinstance(step.get('dependencies'), list) else []
+            for dep_id in deps:
+                if dep_id not in steps_by_id:
+                    contract_mismatches.append({
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'dependency_id': dep_id,
+                        'reason': 'missing_dependency',
+                    })
+
+        uncovered = sorted(packet_criteria_set - covered) if packet is not None else []
+        conflicts: list[dict[str, Any]] = []
+
+        if len(steps) > 1 and run['workflow_version'] in {4, 5}:
+            run_root_cache: list[Path | None] = []
+
+            def _snapshot_run_root() -> Path | None:
+                if run_root_cache:
+                    return run_root_cache[0]
+                if project_root is None:
+                    run_root_cache.append(None)
+                    return None
+                try:
+                    execution = Path(run['execution_root']).resolve(strict=False) if run.get('execution_root') else None
+                    if execution is not None:
+                        execution = Path(resolve_execution_root(str(execution), project_root))
+                    is_git, repo_root, _, has_head = self.workspaces._detect_git_repo(project_root)
+                    resolved = repo_root if (is_git and has_head) else (execution or project_root)
+                except (OSError, ValueError, WorkflowConflictError, NotFoundError):
+                    resolved = None
+                run_root_cache.append(resolved)
+                return resolved
+
+            def _snapshot_source_root(step: dict[str, Any]) -> Path | None:
+                cp = step['checkpoint'] if isinstance(step.get('checkpoint'), dict) else {}
+                admission = cp.get('admission') if isinstance(cp.get('admission'), dict) else None
+                frozen: Path | None = None
+                if 'source_root' in cp and cp['source_root']:
+                    frozen = Path(cp['source_root'])
+                elif admission is not None and admission.get('source_root'):
+                    frozen = Path(admission['source_root'])
+                elif not step.get('workspace_id') and (admission is not None or 'original_bindings' in cp):
+                    frozen = project_root
+
+                if step.get('workspace_id'):
+                    ws = workspaces_by_id.get(step['workspace_id'])
+                    if ws is None:
+                        return None
+                    manifest = ws.get('snapshot_manifest') or {}
+                    if isinstance(manifest, dict) and manifest.get('project_root'):
+                        source = Path(manifest['project_root']).resolve(strict=False)
+                    elif project_root is not None:
+                        source = project_root
+                        if ws.get('mode') == 'git_clone':
+                            try:
+                                is_git, repo_root, _, _ = self.workspaces._detect_git_repo(project_root)
+                                if is_git:
+                                    source = repo_root
+                            except OSError:
+                                pass
+                    else:
+                        contract_mismatches.append({
+                            'step_id': step['id'],
+                            'step_key': step['step_key'],
+                            'workspace_id': step['workspace_id'],
+                            'reason': 'missing_project_root',
+                        })
+                        return None
+                    if frozen is not None and source != frozen:
+                        contract_mismatches.append({
+                            'step_id': step['id'],
+                            'step_key': step['step_key'],
+                            'reason': 'workspace_source_root_mismatch',
+                            'workspace_source_root': str(source),
+                            'frozen_source_root': str(frozen),
+                        })
+                        return None
+                    return source
+
+                if frozen is not None:
+                    return frozen
+                resolved = _snapshot_run_root()
+                if resolved is None:
+                    contract_mismatches.append({
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'reason': 'missing_source_root',
+                    })
+                return resolved
+
+            def _snapshot_ancestors(step_id: str) -> set[str]:
+                result: set[str] = set()
+                pending = list(steps_by_id[step_id].get('dependencies') or [])
+                while pending:
+                    dep_id = pending.pop()
+                    if dep_id in result:
+                        continue
+                    result.add(dep_id)
+                    dep_step = steps_by_id.get(dep_id)
+                    if dep_step is not None:
+                        pending.extend(dep_step.get('dependencies') or [])
+                return result
+
+            roots: dict[str, Path | None] = {step['id']: _snapshot_source_root(step) for step in steps}
+            ancestors_map: dict[str, set[str]] = {step['id']: _snapshot_ancestors(step['id']) for step in steps}
+            scopes_map: dict[str, list[str] | None] = {}
+
+            for step in steps:
+                root = roots[step['id']]
+                owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
+                if (
+                    root is None
+                    or not isinstance(owner_paths, list)
+                    or not owner_paths
+                    or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
+                ):
+                    scopes_map[step['id']] = None
+                    continue
+                try:
+                    scopes_map[step['id']] = ownership_scopes(root, owner_paths)
+                except (OSError, ValueError) as exc:
+                    scopes_map[step['id']] = None
+                    contract_mismatches.append({
+                        'step_id': step['id'],
+                        'step_key': step['step_key'],
+                        'owner': step['owner'],
+                        'reason': 'invalid_ownership_scope',
+                        'detail': str(exc),
+                    })
+
             for index, step in enumerate(steps):
                 for other in steps[index + 1:]:
                     root, other_root = roots[step['id']], roots[other['id']]
+                    if root is None or other_root is None:
+                        continue
                     if root != other_root:
                         conflicts.append({'step_id': step['id'], 'other_step_id': other['id'],
                                           'paths': [str(root), str(other_root)], 'reason': 'different_source_roots'})
                         continue
-                    if other['id'] in self._ancestors(step) or step['id'] in self._ancestors(other):
+                    if other['id'] in ancestors_map[step['id']] or step['id'] in ancestors_map[other['id']]:
                         continue
-                    conflict = overlap(self._scopes(step), self._scopes(other))
+                    left_scopes = scopes_map[step['id']]
+                    right_scopes = scopes_map[other['id']]
+                    if left_scopes is None or right_scopes is None:
+                        continue
+                    conflict = overlap(left_scopes, right_scopes)
                     if conflict:
                         conflicts.append({'step_id': step['id'], 'other_step_id': other['id'], 'paths': list(conflict)})
-        return {'ready': bool(steps) and not uncovered and not conflicts,
-                'uncovered_criteria': uncovered, 'ownership_conflicts': conflicts}
+
+        ready = (
+            bool(steps)
+            and packet is not None
+            and not uncovered
+            and not conflicts
+            and not contract_mismatches
+            and not stale_steps
+        )
+        return {
+            'ready': ready,
+            'uncovered_criteria': uncovered,
+            'ownership_conflicts': conflicts,
+            'contract_mismatches': contract_mismatches,
+            'stale_steps': stale_steps,
+        }
 
     def _handoff_facts(self, run_id: str) -> dict:
         with self.db.read_connection() as conn:

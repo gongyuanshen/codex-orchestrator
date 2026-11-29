@@ -210,110 +210,128 @@ class StallWatchdog:
 
     def scan_once(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """Scan once for stalled workers, post board alert, mark alerted, and broadcast SSE."""
+        from orchestrator.db import NotFoundError
         from orchestrator.native_actions import NativeActionStore
         NativeActionStore(self.db).expire()
         ts = float(now) if now is not None else time.time()
         # Workflow0-3 keep their historical heartbeat alert contract.
-        stalled_workers = [w for w in self.db.find_stalled_workers(now=ts)
-                           if self.db.get_run(w['run_id'])['workflow_version'] not in {4, 5}]
+        stalled_workers: list[dict[str, Any]] = []
+        for w in self.db.find_stalled_workers(now=ts):
+            run = self.db.get_run(w['run_id'])
+            if run is None:
+                continue
+            if run['workflow_version'] not in {4, 5}:
+                stalled_workers.append(w)
         alerts: list[dict[str, Any]] = []
         with self.db.read_connection() as conn:
             run_ids = [row['id'] for row in conn.execute("SELECT id FROM runs WHERE status='active' AND workflow_version IN (4, 5)")]
         for run_id in run_ids:
-            facts = classify_run(self.db, run_id, now=ts)
-            if not facts['alert_required']:
-                continue
-            with self.db.transaction() as conn:
-                # A closed run or newly executable handoff must win the read/post race.
+            try:
                 facts = classify_run(self.db, run_id, now=ts)
                 if not facts['alert_required']:
                     continue
-                from orchestrator.native_actions import digest
-                signature = digest([facts['classification'], [{k: v for k, v in blocker.items() if k != 'revision'} for blocker in facts['blockers']]])[:16]
-                # Heartbeat expiry alone is not host evidence of a stall (long builds and test runs are
-                # normal), so without any native-state blocker it is posted as a hint, not an alert.
-                heartbeat_only = bool(facts['blockers']) and all(b['kind'] == 'observe_host' for b in facts['blockers'])
-                level = 'hint' if heartbeat_only else 'alert'
-                prefix = 'Heartbeat hint' if heartbeat_only else 'Coordination alert'
-                summary = f"{prefix}: {facts['classification']} [{signature}]"
-                if conn.execute("SELECT 1 FROM board_messages WHERE run_id=? AND sender='watchdog' AND msg_type IN ('alert','info') AND summary=?", (run_id, summary)).fetchone():
-                    continue
-                lead = ('Heartbeat expired without native-state evidence; observe the host (list_agents / wait_agent) '
-                        'before acting. This is a hint, not evidence that the agent stopped.' if heartbeat_only else
-                        'Waiting for coordinator handling. Events are hints; recover from the database.')
-                pointer = self.board.board_post(run_id, sender='watchdog', sender_role='system',
-                    mentions=['coordinator'], msg_type='info' if heartbeat_only else 'alert', summary=summary,
-                    body_md=lead + '\n\n' + '\n'.join('- ' + item['reason'] for item in facts['blockers']))
-            message = self.board.get_message(pointer['seq'])
-            self._emit('board_message', {'run_id': run_id, 'message': message}, run_id=run_id)
-            self._emit('stall_hint' if heartbeat_only else 'stall_alert',
-                       {'run_id': run_id, 'classification': facts, 'message': message}, run_id=run_id)
-            alerts.append(dict(classification=facts, message=message, level=level))
+                with self.db.transaction() as conn:
+                    # A closed run or newly executable handoff must win the read/post race.
+                    facts = classify_run(self.db, run_id, now=ts)
+                    if not facts['alert_required']:
+                        continue
+                    from orchestrator.native_actions import digest
+                    signature = digest([facts['classification'], [{k: v for k, v in blocker.items() if k != 'revision'} for blocker in facts['blockers']]])[:16]
+                    # Heartbeat expiry alone is not host evidence of a stall (long builds and test runs are
+                    # normal), so without any native-state blocker it is posted as a hint, not an alert.
+                    heartbeat_only = bool(facts['blockers']) and all(b['kind'] == 'observe_host' for b in facts['blockers'])
+                    level = 'hint' if heartbeat_only else 'alert'
+                    prefix = 'Heartbeat hint' if heartbeat_only else 'Coordination alert'
+                    summary = f"{prefix}: {facts['classification']} [{signature}]"
+                    if conn.execute("SELECT 1 FROM board_messages WHERE run_id=? AND sender='watchdog' AND msg_type IN ('alert','info') AND summary=?", (run_id, summary)).fetchone():
+                        continue
+                    lead = ('Heartbeat expired without native-state evidence; observe the host (list_agents / wait_agent) '
+                            'before acting. This is a hint, not evidence that the agent stopped.' if heartbeat_only else
+                            'Waiting for coordinator handling. Events are hints; recover from the database.')
+                    pointer = self.board.board_post(run_id, sender='watchdog', sender_role='system',
+                        mentions=['coordinator'], msg_type='info' if heartbeat_only else 'alert', summary=summary,
+                        body_md=lead + '\n\n' + '\n'.join('- ' + item['reason'] for item in facts['blockers']))
+                message = self.board.get_message(pointer['seq'])
+                self._emit('board_message', {'run_id': run_id, 'message': message}, run_id=run_id)
+                self._emit('stall_hint' if heartbeat_only else 'stall_alert',
+                           {'run_id': run_id, 'classification': facts, 'message': message}, run_id=run_id)
+                alerts.append(dict(classification=facts, message=message, level=level))
+            except NotFoundError:
+                logger.warning("Watchdog skipped missing run %s during scan", run_id)
+            except Exception:
+                logger.exception("Watchdog failed scanning workflow run %s", run_id)
 
         for worker in stalled_workers:
-            worker_id = worker["id"]
-            run_id = worker["run_id"]
-            age_sec = max(0.0, ts - float(worker["last_heartbeat_at"]))
-            threshold = int(worker["stall_threshold_sec"])
+            try:
+                worker_id = worker["id"]
+                run_id = worker["run_id"]
+                age_sec = max(0.0, ts - float(worker["last_heartbeat_at"]))
+                threshold = int(worker["stall_threshold_sec"])
 
-            summary = (
-                f"Stall alert: @{worker['name']} silent for {int(age_sec)}s "
-                f"(threshold {threshold}s)"
-            )
-            body_lines = [
-                f"**Watchdog Stall Alert** for `@{worker['name']}` (role: `{worker['role']}`)",
-                f"- **Heartbeat Age**: `{age_sec:.1f}s` (threshold `{threshold}s`)",
-                f"- **Current Task**: {worker.get('current_task') or '(unspecified)'}",
-                f"- **Workspace ID**: `{worker.get('workspace_id') or 'none'}`",
-                "",
-                f"@coordinator @{worker['name']} please inspect workspace_status or wake worker.",
-            ]
-            pointer = self.board.board_post(
-                run_id,
-                sender="watchdog",
-                sender_role="system",
-                channel="main",
-                mentions=["coordinator", worker["name"]],
-                msg_type="alert",
-                summary=summary,
-                body_md="\n".join(body_lines),
-            )
-            updated_worker = self.db.mark_worker_stalled_alerted(
-                worker_id, alerted=True
-            )
-            full_msg = self.board.get_message(int(pointer["seq"]))
+                summary = (
+                    f"Stall alert: @{worker['name']} silent for {int(age_sec)}s "
+                    f"(threshold {threshold}s)"
+                )
+                body_lines = [
+                    f"**Watchdog Stall Alert** for `@{worker['name']}` (role: `{worker['role']}`)",
+                    f"- **Heartbeat Age**: `{age_sec:.1f}s` (threshold `{threshold}s`)",
+                    f"- **Current Task**: {worker.get('current_task') or '(unspecified)'}",
+                    f"- **Workspace ID**: `{worker.get('workspace_id') or 'none'}`",
+                    "",
+                    f"@coordinator @{worker['name']} please inspect workspace_status or wake worker.",
+                ]
+                pointer = self.board.board_post(
+                    run_id,
+                    sender="watchdog",
+                    sender_role="system",
+                    channel="main",
+                    mentions=["coordinator", worker["name"]],
+                    msg_type="alert",
+                    summary=summary,
+                    body_md="\n".join(body_lines),
+                )
+                updated_worker = self.db.mark_worker_stalled_alerted(
+                    worker_id, alerted=True
+                )
+                full_msg = self.board.get_message(int(pointer["seq"]))
 
-            if full_msg is not None:
+                if full_msg is not None:
+                    self._emit(
+                        "board_message",
+                        {"run_id": run_id, "message": full_msg},
+                        run_id=run_id,
+                    )
                 self._emit(
-                    "board_message",
-                    {"run_id": run_id, "message": full_msg},
+                    "worker_updated",
+                    {"run_id": run_id, "worker": updated_worker},
                     run_id=run_id,
                 )
-            self._emit(
-                "worker_updated",
-                {"run_id": run_id, "worker": updated_worker},
-                run_id=run_id,
-            )
-            self._emit(
-                "stall_alert",
-                {
-                    "run_id": run_id,
-                    "worker_id": worker_id,
-                    "worker_name": updated_worker["name"],
-                    "worker": updated_worker,
-                    "message": full_msg,
-                    "heartbeat_age_sec": round(age_sec, 3),
-                    "threshold_sec": threshold,
-                },
-                run_id=run_id,
-            )
-            alerts.append(
-                {
-                    "worker": updated_worker,
-                    "message": full_msg,
-                    "heartbeat_age_sec": round(age_sec, 3),
-                }
-            )
+                self._emit(
+                    "stall_alert",
+                    {
+                        "run_id": run_id,
+                        "worker_id": worker_id,
+                        "worker_name": updated_worker["name"],
+                        "worker": updated_worker,
+                        "message": full_msg,
+                        "heartbeat_age_sec": round(age_sec, 3),
+                        "threshold_sec": threshold,
+                    },
+                    run_id=run_id,
+                )
+                alerts.append(
+                    {
+                        "worker": updated_worker,
+                        "message": full_msg,
+                        "heartbeat_age_sec": round(age_sec, 3),
+                    }
+                )
+            except Exception:
+                logger.exception(
+                    "Watchdog failed processing stalled worker %s (run %s)",
+                    worker.get("id"),
+                    worker.get("run_id"),
+                )
 
         return alerts
 

@@ -4,6 +4,7 @@
   const HEALTH_POLL_MS = 15000;
   const HEARTBEAT_TICK_MS = 1000;
   const GRAPH_PLAY_INTERVAL_MS = 700;
+  const EMPTY_ACTIVE_RUN_WARN_SEC = 300;
   const THEME_STORAGE_KEY = 'tri-orch-theme';
   const BASE_CHANNELS = ['all', 'main', 'human'];
   const ALL_PROJECTS = '__all__';
@@ -190,6 +191,21 @@
     storageGcResult: null,
     storageGcError: '',
     storageReturnFocus: null,
+
+    runStatusModalOpen: false,
+    runStatusTargetRunId: null,
+    runStatusLoading: false,
+    runStatusLoadError: '',
+    runStatusSubmitting: false,
+    runStatusSubmitError: '',
+    runStatusSnapshot: null,
+    runStatusNextStatus: 'archived',
+    runStatusReason: '',
+    runStatusForceResolveControls: false,
+    runStatusConfirmWorkersStopped: false,
+    runStatusDoubleConfirm: false,
+    runStatusReturnFocus: null,
+    runStatusRequestVersion: 0,
   };
 
   const el = {
@@ -243,6 +259,8 @@
     exportJsonBtn: document.getElementById('exportJsonBtn'),
 
     overviewContent: document.getElementById('overviewContent'),
+    runArchiveBtn: document.getElementById('runArchiveBtn'),
+    runAlertsBanner: document.getElementById('runAlertsBanner'),
     contextStatus: document.getElementById('contextStatus'),
     runTitleHeading: document.getElementById('runTitleHeading'),
     projectPathSubtitle: document.getElementById('projectPathSubtitle'),
@@ -310,6 +328,16 @@
     storageCloseBtn: document.getElementById('storageCloseBtn'),
     storageModalBody: document.getElementById('storageModalBody'),
     storageGcBtn: document.getElementById('storageGcBtn'),
+
+    runStatusModalBackdrop: document.getElementById('runStatusModalBackdrop'),
+    runStatusModalDialog: document.getElementById('runStatusModalDialog'),
+    runStatusModalTitle: document.getElementById('runStatusModalTitle'),
+    runStatusModalSubtitle: document.getElementById('runStatusModalSubtitle'),
+    runStatusCloseBtn: document.getElementById('runStatusCloseBtn'),
+    runStatusModalBody: document.getElementById('runStatusModalBody'),
+    runStatusFooterNote: document.getElementById('runStatusFooterNote'),
+    runStatusCancelBtn: document.getElementById('runStatusCancelBtn'),
+    runStatusConfirmBtn: document.getElementById('runStatusConfirmBtn'),
 
     toastContainer: document.getElementById('toastContainer'),
   };
@@ -1848,6 +1876,7 @@
     }
     if (projectsChanged || state.run) updateTopRunControls();
     renderProjectWriteRisk();
+    renderRunAlertsBanner();
     if (state.cmdPaletteOpen) renderCommandPalette();
     return true;
   }
@@ -1962,6 +1991,9 @@
         case 'session_updated':
           refreshSnapshot(runId, { silent: true });
           break;
+        case 'stall_hint':
+          handleStallHint(data, runId);
+          break;
         case 'stall_alert':
           handleStallAlert(data);
           break;
@@ -1980,6 +2012,7 @@
       'session_updated',
       'codex_catalog_updated',
       'task_packet_updated',
+      'stall_hint',
       'stall_alert',
       'workflow_updated',
       'inbox_updated',
@@ -2120,6 +2153,24 @@
     renderRunSelector();
     updateTopRunControls();
     renderOverview();
+  }
+
+  function handleStallHint(data, runId) {
+    if (data?.classification && typeof data.classification === 'object') {
+      state.progressStatus = data.classification;
+      renderOverview();
+    }
+    if (data?.worker) {
+      upsertWorker(data.worker);
+    }
+    if (data?.message) {
+      upsertBoardMessage(data.message);
+    }
+    if (runId) {
+      refreshSnapshot(runId, { silent: true });
+    }
+    const summary = data?.message?.summary || '检测到心跳过期提示，请观察宿主子代理状态。';
+    showToast('心跳观察提示', summary, 'info', 6000);
   }
 
   function handleStallAlert(data) {
@@ -2340,16 +2391,19 @@
           <span class="mono tabular">${escapeHtml(updated || shortId(r.id))}</span>
         </div>`;
     return `
-      <button type="button" class="run-sidebar-item ${selected ? 'is-selected' : ''}" aria-current="${selected}" data-select-run="${escapeHtml(r.id)}">
-        ${withSession ? metadata + title : title + metadata}
-        ${withSession && r.trigger_prompt ? `<span class="run-trigger-preview" title="${escapeHtml(r.trigger_prompt)}">触发：${escapeHtml(r.trigger_prompt)}</span>` : ''}
-      </button>
+      <div class="run-sidebar-card ${selected ? 'is-selected' : ''} ${status === 'active' ? 'is-active-run' : ''}">
+        <button type="button" class="run-sidebar-item ${selected ? 'is-selected' : ''}" aria-current="${selected}" data-select-run="${escapeHtml(r.id)}">
+          ${withSession ? metadata + title : title + metadata}
+          ${withSession && r.trigger_prompt ? `<span class="run-trigger-preview" title="${escapeHtml(r.trigger_prompt)}">触发：${escapeHtml(r.trigger_prompt)}</span>` : ''}
+        </button>
+        ${status === 'active' ? `<div class="run-sidebar-card-actions"><button type="button" class="btn btn-ghost btn-xs run-closeout-trigger" data-close-run="${escapeHtml(r.id)}" title="归档或标记失败结束该活跃任务">归档/结束</button></div>` : ''}
+      </div>
     `;
   }
 
   function renderCodexSidebar(q, filter) {
     const replace = (html) => replaceSelectorMarkup(
-      el.runSidebarList, html, ['data-select-run', 'data-select-thread'], el.runSearchInput
+      el.runSidebarList, html, ['data-select-run', 'data-close-run', 'data-select-thread'], el.runSearchInput
     );
     const targetProjects = projectsForSource().filter((p) =>
       state.selectedProjectId === ALL_PROJECTS || String(p.id) === String(state.selectedProjectId));
@@ -2527,7 +2581,7 @@
       return;
     }
 
-    const replace = (html) => replaceSelectorMarkup(el.runSidebarList, html, ['data-select-run'], el.runSearchInput);
+    const replace = (html) => replaceSelectorMarkup(el.runSidebarList, html, ['data-select-run', 'data-close-run'], el.runSearchInput);
     if (state.runSource === 'cli') {
       el.sidebarRunsCount.textContent = '0';
       replace('<div class="empty-state">暂无 CLI 对话或任务</div>');
@@ -2892,8 +2946,124 @@
     warning.classList.toggle('hidden', !risky);
   }
 
+  function collectKnownActiveRuns() {
+    const byId = new Map();
+    const sources = [
+      ...(Array.isArray(state.globalActiveRuns) ? state.globalActiveRuns : []),
+      ...(Array.isArray(state.runs) ? state.runs : []),
+      ...(state.codexCatalogAvailable ? collectCodexRuns(ALL_PROJECTS, null) : []),
+      ...(state.run ? [state.run] : []),
+    ];
+    for (const run of sources) {
+      if (!run || !run.id) continue;
+      if (String(run.status || '').toLowerCase() !== 'active') continue;
+      const key = String(run.id);
+      const prev = byId.get(key);
+      byId.set(key, prev ? { ...prev, ...run } : run);
+    }
+    return Array.from(byId.values());
+  }
+
+  function findKnownRunById(runId) {
+    if (!runId) return null;
+    const key = String(runId);
+    if (state.run && String(state.run.id) === key) return state.run;
+    const pools = [
+      ...(Array.isArray(state.runs) ? state.runs : []),
+      ...(Array.isArray(state.globalActiveRuns) ? state.globalActiveRuns : []),
+      ...(Array.isArray(state.globalSessions) ? state.globalSessions.flatMap((s) => s.runs || []) : []),
+      ...(state.codexCatalogAvailable ? collectCodexRuns(ALL_PROJECTS, null) : []),
+    ];
+    return pools.find((r) => r && String(r.id) === key) || null;
+  }
+
+  function renderRunAlertsBanner() {
+    if (!el.runAlertsBanner) return;
+    const alerts = [];
+    const activeRuns = collectKnownActiveRuns();
+    const bySession = new Map();
+    for (const run of activeRuns) {
+      if (!run.session_id) continue;
+      const sid = String(run.session_id);
+      if (!bySession.has(sid)) bySession.set(sid, []);
+      bySession.get(sid).push(run);
+    }
+
+    const currentSid = state.run?.session_id ? String(state.run.session_id) : null;
+    const multiSessions = Array.from(bySession.entries())
+      .filter(([, runs]) => runs.length >= 2)
+      .sort(([sidA], [sidB]) => Number(sidB === currentSid) - Number(sidA === currentSid));
+
+    for (const [sid, runs] of multiSessions) {
+      const ordered = [...runs].sort(
+        (a, b) => Number(b.session_seq || 0) - Number(a.session_seq || 0) || runUpdatedMs(b) - runUpdatedMs(a)
+      );
+      const head = ordered[0];
+      const label = sessionName(head) || shortId(sid);
+      const runChips = ordered.map((r) => {
+        const seqLabel = r.session_seq ? `#${r.session_seq} ` : '';
+        const isCurrent = String(r.id) === String(state.selectedRunId);
+        return `
+          <span class="run-alert-actions">
+            <button type="button" class="btn btn-ghost btn-xs" data-select-run="${escapeHtml(r.id)}" title="${escapeHtml(runTitle(r))}">
+              ${escapeHtml(seqLabel + runTitle(r))}${isCurrent ? '（当前）' : ''}
+            </button>
+            <button type="button" class="btn btn-warning btn-xs" data-close-run="${escapeHtml(r.id)}" title="归档或结束该活跃任务">
+              归档/结束
+            </button>
+          </span>
+        `;
+      }).join('');
+      alerts.push(`
+        <div class="run-alert-item is-danger" data-alert-kind="multi-active-session" data-session-id="${escapeHtml(sid)}">
+          <div class="run-alert-main">
+            <span class="run-alert-title">同会话多活跃任务告警：会话「${escapeHtml(label)}」同时存在 ${ordered.length} 个进行中任务</span>
+            <span>建议核对旧任务进度并归档/结束不再推进的运行，避免主会话路由或交接混淆。</span>
+            <div class="run-alert-runs">${runChips}</div>
+          </div>
+        </div>
+      `);
+    }
+
+    const currentRun = state.run;
+    if (
+      currentRun &&
+      String(currentRun.status || '').toLowerCase() === 'active' &&
+      state.loadState === 'ready' &&
+      Number(currentRun.workflow_version) !== 0 &&
+      state.workflow &&
+      Array.isArray(state.workflow.steps) &&
+      state.workflow.steps.length === 0
+    ) {
+      const createdMs = parseTimestampMs(currentRun.created_at ?? currentRun.updated_at);
+      const ageSec = createdMs !== null ? Math.max(0, Math.floor((Date.now() - createdMs) / 1000)) : 0;
+      if (ageSec >= EMPTY_ACTIVE_RUN_WARN_SEC) {
+        alerts.push(`
+          <div class="run-alert-item" data-alert-kind="empty-active-run" data-run-id="${escapeHtml(currentRun.id)}">
+            <div class="run-alert-main">
+              <span class="run-alert-title">长期无步骤空任务提醒</span>
+              <span>当前活跃任务「${escapeHtml(runTitle(currentRun))}」已持续 ${escapeHtml(formatStageSeconds(ageSec))} 且尚未创建任何工作流步骤。若任务已废弃或无需推进，建议立即归档结束。</span>
+            </div>
+            <div class="run-alert-actions">
+              <button type="button" class="btn btn-warning btn-xs" data-close-run="${escapeHtml(currentRun.id)}">归档 / 结束此任务</button>
+            </div>
+          </div>
+        `);
+      }
+    }
+
+    if (alerts.length > 0) {
+      el.runAlertsBanner.innerHTML = alerts.join('');
+      el.runAlertsBanner.classList.remove('hidden');
+    } else {
+      el.runAlertsBanner.innerHTML = '';
+      el.runAlertsBanner.classList.add('hidden');
+    }
+  }
+
   function updateTopRunControls() {
     renderProjectWriteRisk();
+    renderRunAlertsBanner();
     const run = state.run || state.runs.find((r) => String(r.id) === String(state.selectedRunId));
     const effectiveMode = String(run?.mode || PAGE_MODE || '').toLowerCase();
     if (effectiveMode && el.dashboardShell?.setAttribute) {
@@ -2902,6 +3072,16 @@
     el.contextStatus.textContent = state.loadState === 'error' ? `加载失败：${state.loadError}。可切换项目或入口，也可点击「立即同步」重试。` : state.loadState === 'loading' ? '正在加载所选任务…' : '';
     el.contextStatus.classList.toggle('hidden', !el.contextStatus.textContent);
     el.contextStatus.classList.toggle('is-error', state.loadState === 'error');
+    if (el.runArchiveBtn) {
+      const canClose = Boolean(run && String(run.status || '').toLowerCase() === 'active');
+      el.runArchiveBtn.classList.toggle('hidden', !canClose);
+      el.runArchiveBtn.disabled = !canClose || state.runStatusSubmitting;
+      if (canClose) {
+        el.runArchiveBtn.setAttribute('data-close-run', String(run.id));
+      } else {
+        el.runArchiveBtn.removeAttribute('data-close-run');
+      }
+    }
     if (!run) {
       const foundThread = state.codexCatalogAvailable && state.selectedSessionId
         ? findCodexThread(state.selectedSessionId)
@@ -5395,9 +5575,7 @@
           state.inspectorBannerByWorkspace.set(workspaceId, {
             variant: isConflict ? 'warning' : 'danger',
             title: isConflict ? '清理被安全守卫拦截（HTTP 409）' : `清理失败（HTTP ${err.status || '错误'}）`,
-            message: isConflict
-              ? `工作区尚未完成合入或存在未提交变更，服务端拒绝清理以保护代码：${err.message}`
-              : err.message,
+            message: err.message || '服务端拒绝清理该工作区。',
           });
           showToast(
             isConflict ? '安全守卫拦截清理（HTTP 409）' : '清理工作区失败',
@@ -5821,6 +5999,346 @@
     state.storageReturnFocus = null;
   }
 
+  // ---------- 活跃任务归档 / 结束确认弹窗 ----------
+
+  function renderRunStatusModal() {
+    if (!el.runStatusModalBody) return;
+    const snap = state.runStatusSnapshot || {};
+    const run = snap.run || findKnownRunById(state.runStatusTargetRunId) || { id: state.runStatusTargetRunId, status: 'active' };
+    const nextStatus = state.runStatusNextStatus === 'failed' ? 'failed' : 'archived';
+    const nextLabel = nextStatus === 'failed' ? '已失败' : '已归档';
+
+    if (el.runStatusModalTitle) {
+      el.runStatusModalTitle.textContent = nextStatus === 'failed' ? '标记任务为失败' : '归档 / 结束活跃任务';
+    }
+    if (el.runStatusConfirmBtn) {
+      el.runStatusConfirmBtn.textContent = state.runStatusSubmitting
+        ? '提交中...'
+        : nextStatus === 'failed'
+          ? '确认标记为失败'
+          : '确认归档任务';
+      el.runStatusConfirmBtn.className = `btn ${nextStatus === 'failed' ? 'btn-danger-outline' : 'btn-warning'}`;
+      el.runStatusConfirmBtn.disabled = Boolean(
+        state.runStatusLoading ||
+        state.runStatusSubmitting ||
+        !state.runStatusDoubleConfirm ||
+        !state.runStatusTargetRunId
+      );
+    }
+    if (el.runStatusCancelBtn) {
+      el.runStatusCancelBtn.disabled = Boolean(state.runStatusSubmitting);
+    }
+
+    if (state.runStatusLoading) {
+      el.runStatusModalBody.innerHTML = '<div class="empty-state">正在加载该任务的残留工作区、活跃成员与待处理控制请求…</div>';
+      return;
+    }
+
+    const banners = [];
+    if (state.runStatusLoadError) {
+      banners.push(`
+        <div class="banner banner-warning" role="alert">
+          <div class="banner-header"><span>加载任务详情失败（仍可核对后提交）</span></div>
+          <div>${escapeHtml(state.runStatusLoadError)}</div>
+        </div>
+      `);
+    }
+    if (state.runStatusSubmitError) {
+      banners.push(`
+        <div class="banner banner-danger" role="alert">
+          <div class="banner-header"><span>结束任务失败</span></div>
+          <div>${escapeHtml(state.runStatusSubmitError)}</div>
+        </div>
+      `);
+    }
+
+    const workers = Array.isArray(snap.workers) ? snap.workers : [];
+    const workingWorkers = workers.filter((w) => String(w.status || '').toLowerCase() === 'working');
+    const waitingWorkers = workers.filter((w) => String(w.status || '').toLowerCase() === 'waiting');
+    const workspaces = Array.isArray(snap.workspaces) ? snap.workspaces : [];
+    const residualWorkspaces = workspaces.filter((ws) => String(ws.status || '').toLowerCase() !== 'cleaned');
+    const controls = Array.isArray(snap.control_requests) ? snap.control_requests : [];
+    const pendingControls = controls.filter((c) => String(c.status || '').toLowerCase() === 'pending');
+    const showForceControls =
+      pendingControls.length > 0 ||
+      state.runStatusForceResolveControls ||
+      /control|控制/i.test(state.runStatusSubmitError || '');
+
+    const summaryHtml = `
+      <div class="run-status-summary">
+        <div class="run-status-summary-top">
+          <strong>${escapeHtml(runTitle(run))}</strong>
+          <span class="chip-tag ${getModeTone(run.mode)}">${escapeHtml(labelMode(run.mode))}</span>
+          <span class="chip-tag ${getRunStatusTone(run.status)}">${escapeHtml(labelRunStatus(run.status))}</span>
+          ${run.session_seq ? `<span class="chip-tag tint-muted mono tabular">#${escapeHtml(run.session_seq)}</span>` : ''}
+        </div>
+        <div class="muted-caption mono">Run ID: ${escapeHtml(run.id || state.runStatusTargetRunId || '')}${run.session_id ? ` · Session: ${escapeHtml(run.session_id)}` : ''}</div>
+      </div>
+    `;
+
+    const choiceHtml = `
+      <section class="storage-section" aria-label="选择目标终态">
+        <h3 class="storage-section-title">目标状态</h3>
+        <div class="run-status-choice-group" role="radiogroup" aria-label="目标结束状态">
+          <button type="button" class="run-status-choice ${nextStatus === 'archived' ? 'is-selected' : ''}" data-run-status-choice="archived" role="radio" aria-checked="${nextStatus === 'archived'}">
+            <span class="run-status-choice-title">归档任务（archived）</span>
+            <span class="run-status-choice-desc">解除主会话绑定并收尾待命成员，保留全部历史与未合入工作区。</span>
+          </button>
+          <button type="button" class="run-status-choice ${nextStatus === 'failed' ? 'is-selected' : ''}" data-run-status-choice="failed" role="radio" aria-checked="${nextStatus === 'failed'}">
+            <span class="run-status-choice-title">标记失败（failed）</span>
+            <span class="run-status-choice-desc">记录任务失败终止，解除主会话绑定并保留未合入工作区待复盘。</span>
+          </button>
+        </div>
+      </section>
+    `;
+
+    const workersHtml = `
+      <section class="storage-section" aria-label="仍在执行中的成员">
+        <div class="storage-section-head">
+          <h3 class="storage-section-title">仍在执行中的成员（working）</h3>
+          <span class="pill-badge ${workingWorkers.length > 0 ? 'tint-warning' : 'tint-muted'} tabular">${workingWorkers.length} 名执行中 · ${waitingWorkers.length} 名待命</span>
+        </div>
+        ${
+          workingWorkers.length > 0
+            ? `<ul class="run-status-list">
+                ${workingWorkers.map((w) => `
+                  <li class="run-status-list-item">
+                    <div class="run-status-list-item-head">
+                      <span class="mono"><strong>@${escapeHtml(normalizeHandle(w.name))}</strong></span>
+                      <span class="chip-tag tint-muted">${escapeHtml(labelRole(w.role))}</span>
+                      <span class="chip-tag tint-warning">执行中</span>
+                      ${w.workspace_id ? `<span class="chip-tag tint-muted mono">${escapeHtml(shortId(w.workspace_id))}</span>` : ''}
+                    </div>
+                    <div class="muted-caption">${escapeHtml(w.current_task || '未登记当前任务')} · 心跳 ${escapeHtml(formatAge(getHeartbeatAgeSec(w.last_heartbeat_at)))}</div>
+                  </li>
+                `).join('')}
+              </ul>
+              <label class="run-status-checkbox is-warning">
+                <input type="checkbox" id="runStatusConfirmWorkersStopped" ${state.runStatusConfirmWorkersStopped ? 'checked' : ''} ${state.runStatusSubmitting ? 'disabled' : ''}>
+                <span><strong>confirm_workers_stopped</strong>：我已确认宿主中的上述子代理线程已全部停止，允许将其状态一并置为「已暂停（stopped）」。不勾选则保留其 working 状态以防止误删工作区。</span>
+              </label>`
+            : '<p class="muted-caption">当前无执行中成员；所有待命（waiting）成员将自动置为已暂停（stopped）。</p>'
+        }
+      </section>
+    `;
+
+    const controlsHtml = showForceControls
+      ? `
+        <section class="storage-section" aria-label="待处理控制请求">
+          <div class="storage-section-head">
+            <h3 class="storage-section-title">悬空的待处理控制请求（pending worker_controls）</h3>
+            <span class="pill-badge tint-warning tabular">${pendingControls.length} 项待处理</span>
+          </div>
+          ${
+            pendingControls.length > 0
+              ? `<ul class="run-status-list">
+                  ${pendingControls.map((c) => `
+                    <li class="run-status-list-item">
+                      <div class="run-status-list-item-head">
+                        <span class="mono">${escapeHtml(c.id || '')}</span>
+                        <span class="chip-tag tint-warning">请求：${escapeHtml(labelWorkerStatus(c.requested_status))}</span>
+                        <span class="muted-caption mono">worker ${escapeHtml(c.worker_id || '')}</span>
+                      </div>
+                    </li>
+                  `).join('')}
+                </ul>`
+              : ''
+          }
+          <label class="run-status-checkbox is-warning">
+            <input type="checkbox" id="runStatusForceResolveControls" ${state.runStatusForceResolveControls ? 'checked' : ''} ${state.runStatusSubmitting ? 'disabled' : ''}>
+            <span><strong>force_resolve_controls</strong>：强制将上述待处理控制请求标记为失败并记录审计说明，解除归档/标记失败的阻塞。</span>
+          </label>
+        </section>
+      `
+      : '';
+
+    const workspacesHtml = `
+      <section class="storage-section" aria-label="残留隔离工作区">
+        <div class="storage-section-head">
+          <h3 class="storage-section-title">残留隔离工作区</h3>
+          <span class="pill-badge ${residualWorkspaces.length > 0 ? 'tint-warning' : 'tint-muted'} tabular">${residualWorkspaces.length} 个未清理</span>
+        </div>
+        ${
+          residualWorkspaces.length > 0
+            ? `<ul class="run-status-list">
+                ${residualWorkspaces.map((ws) => `
+                  <li class="run-status-list-item">
+                    <div class="run-status-list-item-head">
+                      <span class="mono"><strong>@${escapeHtml(normalizeHandle(ws.worker_name || ''))}</strong></span>
+                      <span class="chip-tag tint-muted">${escapeHtml(labelWsMode(ws.mode))}</span>
+                      <span class="chip-tag ${getWsStatusTone(ws.status)}">${escapeHtml(labelWsStatus(ws.status))}</span>
+                      <span class="muted-caption mono">${escapeHtml(ws.id || '')}</span>
+                    </div>
+                    <div class="storage-ws-path mono">${escapeHtml(ws.path || '')}</div>
+                  </li>
+                `).join('')}
+              </ul>
+              <p class="muted-caption">安全承诺：归档或标记失败绝不会自动删除任何未合入的工作区目录；结束任务后可在「存储与清理」面板中人工核查或安全清理。</p>`
+            : '<p class="muted-caption">当前无残留隔离工作区。</p>'
+        }
+      </section>
+    `;
+
+    const reasonAndConfirmHtml = `
+      <section class="storage-section" aria-label="结束原因与二次确认">
+        <label class="storage-section-title" for="runStatusReasonInput">结束原因（可选）</label>
+        <textarea id="runStatusReasonInput" class="run-status-reason" rows="2" placeholder="可选：说明为何归档或终止该任务（如：已另开新轮次 / 仅局部未完成）" ${state.runStatusSubmitting ? 'disabled' : ''}>${escapeHtml(state.runStatusReason)}</textarea>
+        <label class="run-status-checkbox is-confirm">
+          <input type="checkbox" id="runStatusDoubleConfirm" ${state.runStatusDoubleConfirm ? 'checked' : ''} ${state.runStatusSubmitting ? 'disabled' : ''}>
+          <span>我已核对上述残留工作区与成员状态，二次确认将任务「${escapeHtml(runTitle(run))}」设为「${escapeHtml(nextLabel)}」。</span>
+        </label>
+      </section>
+    `;
+
+    el.runStatusModalBody.innerHTML = `${banners.join('')}${summaryHtml}${choiceHtml}${workersHtml}${controlsHtml}${workspacesHtml}${reasonAndConfirmHtml}`;
+  }
+
+  async function openRunStatusModal(runId) {
+    if (!runId) return;
+    setProjectPopoverOpen(false);
+    closeExportMenu(false);
+    if (state.cmdPaletteOpen) closeCommandPalette(false);
+    if (state.storageModalOpen) closeStorageModal(false);
+
+    if (!state.runStatusModalOpen) {
+      state.runStatusReturnFocus = document.activeElement;
+    }
+    const reqVersion = ++state.runStatusRequestVersion;
+    state.runStatusModalOpen = true;
+    state.runStatusTargetRunId = String(runId);
+    state.runStatusNextStatus = 'archived';
+    state.runStatusReason = '';
+    state.runStatusForceResolveControls = false;
+    state.runStatusConfirmWorkersStopped = false;
+    state.runStatusDoubleConfirm = false;
+    state.runStatusLoadError = '';
+    state.runStatusSubmitError = '';
+    state.runStatusSubmitting = false;
+
+    el.runArchiveBtn?.setAttribute('aria-expanded', 'true');
+    el.runStatusModalBackdrop?.setAttribute('aria-hidden', 'false');
+    el.runStatusModalBackdrop?.classList.remove('hidden');
+
+    const sameCurrentRun =
+      state.run &&
+      String(state.run.id) === String(runId) &&
+      state.loadState === 'ready';
+
+    if (sameCurrentRun) {
+      state.runStatusLoading = false;
+      state.runStatusSnapshot = {
+        run: state.run,
+        workers: state.workers,
+        workspaces: state.workspaces,
+        control_requests: state.controlRequests,
+        native_actions: state.nativeActions,
+        workflow: state.workflow,
+      };
+      renderRunStatusModal();
+      el.runStatusModalTitle?.focus();
+      return;
+    }
+
+    state.runStatusLoading = true;
+    state.runStatusSnapshot = {
+      run: findKnownRunById(runId) || { id: String(runId), status: 'active' },
+      workers: [],
+      workspaces: [],
+      control_requests: [],
+    };
+    renderRunStatusModal();
+    el.runStatusModalTitle?.focus();
+
+    try {
+      const snap = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/snapshot`);
+      if (reqVersion !== state.runStatusRequestVersion || !state.runStatusModalOpen) return;
+      state.runStatusSnapshot = snap;
+      state.runStatusLoadError = '';
+    } catch (err) {
+      if (reqVersion !== state.runStatusRequestVersion || !state.runStatusModalOpen) return;
+      state.runStatusLoadError = err.message || '无法加载任务快照';
+    } finally {
+      if (reqVersion === state.runStatusRequestVersion && state.runStatusModalOpen) {
+        state.runStatusLoading = false;
+        renderRunStatusModal();
+      }
+    }
+  }
+
+  function closeRunStatusModal(returnFocus = true) {
+    if (!state.runStatusModalOpen) return;
+    state.runStatusModalOpen = false;
+    state.runStatusSubmitting = false;
+    state.runStatusRequestVersion += 1;
+    el.runArchiveBtn?.setAttribute('aria-expanded', 'false');
+    el.runStatusModalBackdrop?.setAttribute('aria-hidden', 'true');
+    el.runStatusModalBackdrop?.classList.add('hidden');
+    if (returnFocus) {
+      const target = state.runStatusReturnFocus?.isConnected ? state.runStatusReturnFocus : el.runArchiveBtn;
+      if (target && !target.classList?.contains('hidden')) target.focus();
+    }
+    state.runStatusReturnFocus = null;
+  }
+
+  async function submitRunStatusChange() {
+    const runId = state.runStatusTargetRunId;
+    if (!runId || state.runStatusSubmitting || state.runStatusLoading || !state.runStatusDoubleConfirm) return;
+    state.runStatusSubmitting = true;
+    state.runStatusSubmitError = '';
+    renderRunStatusModal();
+    updateTopRunControls();
+
+    const targetStatus = state.runStatusNextStatus === 'failed' ? 'failed' : 'archived';
+    const body = {
+      status: targetStatus,
+      confirm: true,
+      force_resolve_controls: Boolean(state.runStatusForceResolveControls),
+      confirm_workers_stopped: Boolean(state.runStatusConfirmWorkersStopped),
+    };
+    const trimmedReason = String(state.runStatusReason || '').trim();
+    if (trimmedReason) {
+      body.reason = trimmedReason;
+    }
+
+    try {
+      const resp = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/status`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const updatedRun = resp?.run || { id: runId, status: targetStatus };
+      const idx = state.runs.findIndex((r) => String(r.id) === String(runId));
+      if (idx >= 0) {
+        state.runs[idx] = { ...state.runs[idx], ...updatedRun };
+      }
+      state.globalActiveRuns = state.globalActiveRuns.filter((r) => String(r.id) !== String(runId));
+      if (String(state.selectedRunId) === String(runId) && state.run) {
+        applyRunUpdate(updatedRun);
+        void refreshSnapshot(runId, { silent: true });
+      } else {
+        renderRunSelector();
+        updateTopRunControls();
+      }
+      void refreshGlobalSessions();
+      closeRunStatusModal(false);
+
+      const residuals = resp?.residuals || {};
+      const wsCount = Array.isArray(residuals.workspaces) ? residuals.workspaces.length : 0;
+      const workingCount = Array.isArray(residuals.working_workers) ? residuals.working_workers.length : 0;
+      const summaryParts = [
+        `任务已更新为「${labelRunStatus(updatedRun.status || targetStatus)}」`,
+        wsCount > 0 ? `保留 ${wsCount} 个残留工作区` : '',
+        workingCount > 0 ? `仍有 ${workingCount} 名成员保持 working 状态` : '',
+      ].filter(Boolean);
+      showToast('任务状态已更新', summaryParts.join(' · '), workingCount > 0 ? 'warning' : 'success', 5500);
+    } catch (err) {
+      state.runStatusSubmitting = false;
+      state.runStatusSubmitError = err.message || '提交失败';
+      renderRunStatusModal();
+      updateTopRunControls();
+      showToast('结束任务失败', state.runStatusSubmitError, err.status === 409 ? 'warning' : 'error', 6500);
+    }
+  }
+
   // ---------- 事件绑定 ----------
 
   function bindEvents() {
@@ -5968,6 +6486,13 @@
     }
 
     el.runSidebarList.addEventListener('click', async (evt) => {
+      const closeBtn = evt.target.closest('[data-close-run]');
+      if (closeBtn) {
+        evt.stopPropagation();
+        const closeRunId = closeBtn.getAttribute('data-close-run');
+        if (closeRunId) await openRunStatusModal(closeRunId);
+        return;
+      }
       const codexGroup = evt.target.closest('summary')?.closest('[data-codex-project]');
       if (codexGroup) state.codexProjectOpenOverrides.set(codexGroup.dataset.codexProject, !codexGroup.open);
       const group = evt.target.closest('summary')?.closest('[data-session-group]');
@@ -5986,6 +6511,66 @@
       const nextRunId = item.getAttribute('data-select-run');
       if (window.innerWidth <= 1080) setSidebarOpen(false);
       if (nextRunId) await selectRun(nextRunId);
+    });
+
+    el.runArchiveBtn?.addEventListener('click', async () => {
+      const targetId = el.runArchiveBtn.getAttribute('data-close-run') || state.selectedRunId || state.run?.id;
+      if (targetId) await openRunStatusModal(targetId);
+    });
+
+    el.runAlertsBanner?.addEventListener('click', async (evt) => {
+      const closeBtn = evt.target.closest('[data-close-run]');
+      if (closeBtn) {
+        const closeRunId = closeBtn.getAttribute('data-close-run');
+        if (closeRunId) await openRunStatusModal(closeRunId);
+        return;
+      }
+      const selectBtn = evt.target.closest('[data-select-run]');
+      if (selectBtn) {
+        const nextRunId = selectBtn.getAttribute('data-select-run');
+        if (nextRunId) await executeCommandEntry('run', nextRunId);
+      }
+    });
+
+    el.runStatusCloseBtn?.addEventListener('click', () => closeRunStatusModal(true));
+    el.runStatusCancelBtn?.addEventListener('click', () => closeRunStatusModal(true));
+    el.runStatusModalBackdrop?.addEventListener('click', (evt) => {
+      if (evt.target === el.runStatusModalBackdrop) closeRunStatusModal(true);
+    });
+    el.runStatusConfirmBtn?.addEventListener('click', async () => {
+      await submitRunStatusChange();
+    });
+    el.runStatusModalBody?.addEventListener('click', (evt) => {
+      const choiceBtn = evt.target.closest('[data-run-status-choice]');
+      if (!choiceBtn || state.runStatusSubmitting) return;
+      const choice = choiceBtn.getAttribute('data-run-status-choice');
+      if (choice === 'archived' || choice === 'failed') {
+        state.runStatusNextStatus = choice;
+        renderRunStatusModal();
+      }
+    });
+    el.runStatusModalBody?.addEventListener('input', (evt) => {
+      if (evt.target?.id === 'runStatusReasonInput') {
+        state.runStatusReason = evt.target.value || '';
+      }
+    });
+    el.runStatusModalBody?.addEventListener('change', (evt) => {
+      const targetId = evt.target?.id;
+      if (targetId === 'runStatusConfirmWorkersStopped') {
+        state.runStatusConfirmWorkersStopped = Boolean(evt.target.checked);
+      } else if (targetId === 'runStatusForceResolveControls') {
+        state.runStatusForceResolveControls = Boolean(evt.target.checked);
+      } else if (targetId === 'runStatusDoubleConfirm') {
+        state.runStatusDoubleConfirm = Boolean(evt.target.checked);
+        if (el.runStatusConfirmBtn) {
+          el.runStatusConfirmBtn.disabled = Boolean(
+            state.runStatusLoading ||
+            state.runStatusSubmitting ||
+            !state.runStatusDoubleConfirm ||
+            !state.runStatusTargetRunId
+          );
+        }
+      }
     });
 
     el.cmdPaletteTrigger.addEventListener('click', () => {
@@ -6120,6 +6705,9 @@
         if (state.cmdPaletteOpen) {
           evt.preventDefault();
           closeCommandPalette(true);
+        } else if (state.runStatusModalOpen) {
+          evt.preventDefault();
+          closeRunStatusModal(true);
         } else if (state.storageModalOpen) {
           evt.preventDefault();
           closeStorageModal(true);
@@ -6133,6 +6721,14 @@
         } else if (state.inspectorOpen) {
           evt.preventDefault();
           setInspectorOpen(false);
+        }
+      } else if (evt.key === 'Tab' && state.runStatusModalOpen && el.runStatusModalDialog) {
+        const items = Array.from(el.runStatusModalDialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'))
+          .filter((item) => !item.closest('.hidden') && item.getClientRects().length > 0);
+        if (items.length > 0) {
+          const index = items.indexOf(document.activeElement);
+          evt.preventDefault();
+          items[index < 0 ? (evt.shiftKey ? items.length - 1 : 0) : (index + (evt.shiftKey ? -1 : 1) + items.length) % items.length].focus();
         }
       } else if (evt.key === 'Tab' && state.storageModalOpen && el.storageModalDialog) {
         const items = Array.from(el.storageModalDialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'))
@@ -6374,6 +6970,7 @@
     void loadStorageReport({ silent: true });
 
     setInterval(checkHealth, HEALTH_POLL_MS);
+    setInterval(renderRunAlertsBanner, HEALTH_POLL_MS);
     setInterval(tickHeartbeats, HEARTBEAT_TICK_MS);
     setInterval(tickHostObservations, HEARTBEAT_TICK_MS);
   }

@@ -1,10 +1,10 @@
-# Route A · workflow5 · 0.6.14/schema10
+# Route A · workflow5 · 1.0.0/schema10
 
 Read references on demand:
 
 | Trigger | Contract |
 |---|---|
-| Timeout, interrupted merge, grouped/manual transfer | [recovery](reference/transfers-and-recovery.md) |
+| Timeout, merge/archive recovery, manual transfer | [recovery](reference/transfers-and-recovery.md) |
 | Collector commands, evidence, challenge | [verification](reference/verification.md) |
 | Dependencies, overlap, handoff | [admission](reference/admission-and-handoff.md) |
 | Solo or local revision | [local steps](reference/local-steps.md) |
@@ -18,25 +18,25 @@ Read references on demand:
 
 - PASS requires independent per-criterion checks and real `tri-orchestrator-verify` SHA-256 receipts. A receipt is not independent acceptance; board notes, SQL and worker status cannot waive a gate.
 - Distinct native identities: freeze `original_bindings`; same original author and original verifier for up to 3 automatic rework rounds, then `needs_decision`. Concurrent `file_ownership` must not overlap.
-- Check `isError`; no automatic retries on writes. Reconcile unknown outcomes first. Never delete dirty/unmerged work. Discard is explicit and limited to provably unchanged abandoned workspaces of finished runs. Never automatically resume stopped/killed workers.
+- Check `isError`; no automatic retries on writes. Reconcile unknown outcomes first. Never delete dirty/unmerged work. Discard only provably unchanged abandoned workspaces of finished runs; never auto-resume stopped/killed workers.
 
 ## Subagent rules
 
-- On EVERY `spawn_agent` (both `fork_turns="none"` and `fork_turns="all"`, across all roles/helpers), ALWAYS omit both `model` and `reasoning_effort`. Coordinator and helpers MUST NOT choose, override, or adjust a subagent's model or reasoning effort; every subagent inherits the parent session's model and reasoning effort via Codex session settings ([effort](reference/reasoning-effort.md)).
-- Check the live `spawn_agent` schema and active `CODEX_HOME` (default `~/.codex`) agents directory. If absent, omit `agent_type` and inline the linked role contract; keep the logical role.
+- On EVERY `spawn_agent` (both `fork_turns="none"` and `fork_turns="all"`), ALWAYS omit both `model` and `reasoning_effort`. Coordinator/helpers MUST NOT choose, override, or adjust them; every subagent inherits the parent session's model and reasoning effort ([effort](reference/reasoning-effort.md)).
+- Check the live `spawn_agent` schema and `CODEX_HOME` agents dir; if absent, omit `agent_type`, inline the role contract, keep the logical role.
 - A custom `agent_type` applies regardless of `fork_turns`. Use `fork_turns: "none"` for verifier/challenger unbiased blind review; `fork_turns: "all"` allows warm KV cache for coders and scoped investigators.
-- `max_depth = 2`: interviewer, investigator and challenger never spawn. Depth-1 planner/coder/swarm_worker/verifier may delegate only read-only cross-module lookup to investigators; helpers never edit, register on 18790 or submit receipts.
+- `max_depth = 2`: interviewer, investigator, challenger never spawn. Depth-1 roles delegate only read-only cross-module lookup to investigators; helpers never edit, register on 18790 or submit receipts.
 
 ## Normal path
 
-1. Resume `run_list(status="active")` + `task_packet_get`, or `run_create(mode, title, project_root, session_id=$env:CODEX_THREAD_ID)` with the actual root ID (hook-reported if unset). Use `execution_root` for a slice, never project_name. Read returned source_root and cli_executables.
+1. Resume `run_list(status="active")` + `task_packet_get`, or close/archive any existing same-root active run first (`workflow_closeout_run`, `run_create(..., on_active_session_run="archive_previous")`, or [recovery](reference/transfers-and-recovery.md)). Create with `run_create(mode, title, project_root, session_id=$env:CODEX_THREAD_ID)` (hook-reported if unset), `execution_root` for a slice; read `source_root` and `cli_executables`.
 2. `task_packet_save`: verbatim goal, owner paths, unique criteria.
-3. Delegated: choose a unique message_key BEFORE `workflow_prepare_dispatch(run_id, step_key, owner, verifier, verifier_task_name, task_name, criteria, message_key, session_id, create_workspace=True)`. Pass uncommon options inside `options`. Follow its `spawn_agent` hint with workspace, step and message IDs (zero waiting-only bootstrap empty turns); immediately `native_action_record_call(run_id, action_id, claim_token, expected_revision, outcome, raw_response, agent_id)`. For timeout/needs_reconciliation inspect `inbox_get` by key and `list_agents(path_prefix="/root/<task_name>")`, never replay.
-4. Worker: `workflow_author_turn(phase="accept"|"submit")`; submit after real tests with summary/body and post_board_note. At most one inbox_wait per turn (default 20000ms / max 25000ms).
-5. `workflow_prepare_dispatch(dispatch_action="request_verify", step_id, task_name)` → spawn independent verifier on first review, later `followup_task` → record native call. Pass packet criteria and workspace_diff summary. Verifier: `workflow_verifier_turn(phase="prepare", scope, verification_commands, env_profile)` → execute returned verify_argv_template in its terminal → `workflow_verifier_turn(phase="record", verdict, receipt_files, ...)`.
-6. FAIL: start_rework for original author; repair, test, submit, prepare a new review ticket.
-7. Preview then merge verified workspaces sequentially; same verifier checks the integrated tree. Without a workspace, current candidate PASS can be reused; stale content requires real integrated review. Explicit reverify always needs fresh evidence.
-8. `workflow_closeout_run(run_id)` validates gates, completes steps, cleans merged workspaces and stops workers in one call. Report any dirty/unmerged leftovers and unresolved native actions, including on archive/failure.
+3. Delegated: pick unique `message_key` BEFORE `workflow_prepare_dispatch(run_id, step_key, owner, verifier, verifier_task_name, task_name, criteria, message_key, session_id, create_workspace=True)`; fold uncommon fields in `options`. Follow `spawn_agent` hint (zero waiting-only bootstrap empty turns); immediately `native_action_record_call`. On timeout/needs_reconciliation inspect `inbox_get` and `list_agents(path_prefix="/root/<task_name>")`, never replay.
+4. Worker: `workflow_author_turn(phase="accept"|"submit")`; submit after tests with summary/body + `post_board_note`. Max one `inbox_wait`/turn (20000ms default, 25000ms max).
+5. `workflow_prepare_dispatch(dispatch_action="request_verify", step_id, task_name)` → spawn verifier once, later `followup_task` → record call. Verifier: `workflow_verifier_turn(phase="prepare", scope, verification_commands, env_profile)` → run `verify_argv_template` → `workflow_verifier_turn(phase="record", verdict, receipt_files, ...)`.
+6. FAIL: `start_rework` for original author; repair, test, submit, re-verify.
+7. Preview & merge verified workspaces sequentially; same verifier checks integrated tree. Workspace-less current candidate PASS can be reused; stale/reverify needs fresh evidence.
+8. `workflow_closeout_run(run_id)` validates gates, completes steps, stops workers and cleans merged workspaces. Report dirty/unmerged leftovers and unresolved actions, including on archive/failure.
 
 ## Polling, board & MCP discipline
 

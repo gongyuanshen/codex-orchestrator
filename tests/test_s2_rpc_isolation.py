@@ -491,7 +491,10 @@ def test_t4_concurrent_sessions_have_independent_runs_and_agents(env):
 
 def test_t5_stop_walks_only_matching_active_runs_and_dedupes_per_binding(env, monkeypatch):
     root, db, rpc = env
-    a1, a2, b1, b2 = [_run(rpc, root, session)["id"] for session in ("a", "a", "b", "b")]
+    a1 = _run(rpc, root, "a")["id"]
+    a2 = _run(rpc, root, "a", on_active_session_run="allow_parallel")["id"]
+    b1 = _run(rpc, root, "b")["id"]
+    b2 = _run(rpc, root, "b", on_active_session_run="allow_parallel")["id"]
     # Seed a completed legacy Run without constructing an unrelated workflow's verification gates.
     db.connect().execute("UPDATE runs SET workflow_version=0 WHERE id=?", (a1,))
     db.update_run(a1, status="completed")

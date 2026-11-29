@@ -221,11 +221,11 @@ def _storage_report(
                 counts = discard if safety is None else safety
             else:
                 assert safety is not None  # a merged workspace always gets the GC verdict
-                finished = run_status in {"completed", "archived"}
+                finished = run_status in {"completed", "archived", "failed"}
                 category = "cleanable" if finished and safety["safe_to_clean"] else "dirty_review"
                 reason = str(safety["reason"])
                 if not finished:
-                    reason = f"Run status is {run_status!r} (must be 'completed' or 'archived'); {reason}"
+                    reason = f"Run status is {run_status!r} (must be 'completed', 'archived', or 'failed'); {reason}"
                 counts = safety
             added_count = counts["added_count"]
             modified_count = counts["modified_count"]
@@ -395,10 +395,13 @@ def run_gc(
                 preview_checks[ws["id"]] = safety, discard
             else:
                 safety = workspace_mgr.workspace_gc_safety(ws["id"])
-            if run_status not in {"completed", "archived"} or not safety["safe_to_clean"]:
+            eligible_run = run_status in {"completed", "archived"} or (
+                run_status == "failed" and ws["status"] == "merged"
+            )
+            if not eligible_run or not safety["safe_to_clean"]:
                 reason = (
                     f"Run status is {run_status!r} (must be 'completed' or 'archived'); {safety['reason']}"
-                    if run_status not in {"completed", "archived"}
+                    if not eligible_run
                     else str(safety["reason"])
                 )
                 skipped_dirty_workspaces.append(

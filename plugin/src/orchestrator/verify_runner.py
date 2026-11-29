@@ -278,8 +278,10 @@ class _HeartbeatKeepalive:
             headers={'Content-Type': 'application/json'},
             method='POST',
         )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            urllib.request.urlopen(req, timeout=5.0).close()
+            with opener.open(req, timeout=5.0):
+                pass
         except Exception as exc:
             logger.warning('verify keepalive heartbeat failed (%s): %s', self._url, exc)
 
