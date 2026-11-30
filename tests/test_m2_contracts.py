@@ -53,7 +53,7 @@ def test_modes_and_inline_roles_inherit_verification_collector(mode):
     assert "workflow5" in skill and "workflow_verifier_turn" in skill
     for term in (
         "workflow5",
-        "1.0.0/schema10",
+        "1.0.1/schema10",
         "workflow_verifier_turn",
         "tri-orchestrator-verify",
         "tri-orchestrator-challenge",

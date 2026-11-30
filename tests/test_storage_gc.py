@@ -312,6 +312,8 @@ def test_exclusive_git_refs_block_unmerged_and_merged_deletion(tmp_path: Path, s
             _git(path, "checkout", ws["branch_name"])
             ref, label = "refs/heads/side", "refs/heads/side"
 
+        # The object exists in the source, but a disposable preview ref is not a saved copy.
+        _git(project, "fetch", str(path), f"{ref}:refs/swarm-preview/only-copy")
         db.connect().execute("UPDATE runs SET status='archived' WHERE id=?", (run_id,))
         discard = mgr.workspace_discard_check(ws["id"])
         assert not discard["discardable"] and label in discard["reason"]

@@ -13,6 +13,7 @@ from orchestrator.artifacts import capture_content, capture_evidence, digest, ev
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.admission import ownership_scopes, overlap, contains
 from orchestrator.workspace_mgr import WorkspaceManager
+from orchestrator.native_actions import PENDING_HUMAN_SQL
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
 
@@ -1869,6 +1870,14 @@ class WorkflowService:
 
     require_cleanup = require_integrated
 
+    @staticmethod
+    def require_handled_human_messages(conn: sqlite3.Connection, run_id: str) -> None:
+        msg = conn.execute(PENDING_HUMAN_SQL + " LIMIT 1", (run_id,)).fetchone()
+        if msg:
+            raise WorkflowConflictError(
+                f"Unresolved human message #{msg['source_id']}; check its delivery record and handle it before completion"
+            )
+
     def require_settled_work(self, run_id: str) -> None:
         with self.db.read_connection() as conn:
             native = conn.execute('''SELECT action_id,status FROM native_actions WHERE run_id=?
@@ -1882,6 +1891,7 @@ class WorkflowService:
                 raise WorkflowConflictError('Missing workflow steps or unresolved inbox work')
             if conn.execute("SELECT 1 FROM worker_controls WHERE run_id=? AND status='pending' LIMIT 1", (run_id,)).fetchone():
                 raise WorkflowConflictError('Acknowledge pending controls before completion')
+            self.require_handled_human_messages(conn, run_id)
 
     def completion_steps(self, run_id: str) -> list[dict]:
         self.require_settled_work(run_id)

@@ -6020,6 +6020,7 @@
       el.runStatusConfirmBtn.className = `btn ${nextStatus === 'failed' ? 'btn-danger-outline' : 'btn-warning'}`;
       el.runStatusConfirmBtn.disabled = Boolean(
         state.runStatusLoading ||
+        state.runStatusLoadError ||
         state.runStatusSubmitting ||
         !state.runStatusDoubleConfirm ||
         !state.runStatusTargetRunId
@@ -6034,15 +6035,11 @@
       return;
     }
 
-    const banners = [];
     if (state.runStatusLoadError) {
-      banners.push(`
-        <div class="banner banner-warning" role="alert">
-          <div class="banner-header"><span>加载任务详情失败（仍可核对后提交）</span></div>
-          <div>${escapeHtml(state.runStatusLoadError)}</div>
-        </div>
-      `);
+      el.runStatusModalBody.innerHTML = `<div role="alert">任务详情未知，请关闭后重新打开核对：${escapeHtml(state.runStatusLoadError)}</div>`;
+      return;
     }
+    const banners = [];
     if (state.runStatusSubmitError) {
       banners.push(`
         <div class="banner banner-danger" role="alert">
@@ -6193,7 +6190,7 @@
     el.runStatusModalBody.innerHTML = `${banners.join('')}${summaryHtml}${choiceHtml}${workersHtml}${controlsHtml}${workspacesHtml}${reasonAndConfirmHtml}`;
   }
 
-  async function openRunStatusModal(runId) {
+  async function openRunStatusModal(runId, refresh = false) {
     if (!runId) return;
     setProjectPopoverOpen(false);
     closeExportMenu(false);
@@ -6224,13 +6221,13 @@
       String(state.run.id) === String(runId) &&
       state.loadState === 'ready';
 
-    if (sameCurrentRun) {
+    if (sameCurrentRun && !refresh) {
       state.runStatusLoading = false;
       state.runStatusSnapshot = {
         run: state.run,
-        workers: state.workers,
-        workspaces: state.workspaces,
-        control_requests: state.controlRequests,
+        workers: state.workers.map((w) => ({ ...w })),
+        workspaces: state.workspaces.map((ws) => ({ ...ws })),
+        control_requests: state.controlRequests.map((c) => ({ ...c })),
         native_actions: state.nativeActions,
         workflow: state.workflow,
       };
@@ -6282,7 +6279,7 @@
 
   async function submitRunStatusChange() {
     const runId = state.runStatusTargetRunId;
-    if (!runId || state.runStatusSubmitting || state.runStatusLoading || !state.runStatusDoubleConfirm) return;
+    if (!runId || state.runStatusSubmitting || state.runStatusLoading || state.runStatusLoadError || !state.runStatusDoubleConfirm) return;
     state.runStatusSubmitting = true;
     state.runStatusSubmitError = '';
     renderRunStatusModal();
@@ -6295,6 +6292,14 @@
       force_resolve_controls: Boolean(state.runStatusForceResolveControls),
       confirm_workers_stopped: Boolean(state.runStatusConfirmWorkersStopped),
     };
+    const snapshot = state.runStatusSnapshot;
+    if (body.confirm_workers_stopped) {
+      body.expected_working_workers = Object.fromEntries(snapshot.workers
+        .filter((w) => w.status === 'working').map((w) => [w.id, w.updated_at]));
+    }
+    if (body.force_resolve_controls) {
+      body.expected_pending_control_ids = snapshot.control_requests.filter((c) => c.status === 'pending').map((c) => c.id);
+    }
     const trimmedReason = String(state.runStatusReason || '').trim();
     if (trimmedReason) {
       body.reason = trimmedReason;
@@ -6331,6 +6336,13 @@
       ].filter(Boolean);
       showToast('任务状态已更新', summaryParts.join(' · '), workingCount > 0 ? 'warning' : 'success', 5500);
     } catch (err) {
+      if (!state.runStatusModalOpen || state.runStatusTargetRunId !== runId) return;
+      if (err.status === 409) {
+        await openRunStatusModal(runId, true);
+        if (!state.runStatusModalOpen || state.runStatusTargetRunId !== runId) return;
+        state.runStatusNextStatus = targetStatus;
+        state.runStatusReason = trimmedReason;
+      }
       state.runStatusSubmitting = false;
       state.runStatusSubmitError = err.message || '提交失败';
       renderRunStatusModal();
@@ -6565,6 +6577,7 @@
         if (el.runStatusConfirmBtn) {
           el.runStatusConfirmBtn.disabled = Boolean(
             state.runStatusLoading ||
+            state.runStatusLoadError ||
             state.runStatusSubmitting ||
             !state.runStatusDoubleConfirm ||
             !state.runStatusTargetRunId

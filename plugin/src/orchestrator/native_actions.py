@@ -7,6 +7,15 @@ import uuid
 from orchestrator.db import Database, NotFoundError
 from orchestrator.inbox import InboxStore, InboxConflictError
 
+# In-flight messages are suppressed separately by the projection; they still block completion.
+PENDING_HUMAN_SQL = """SELECT seq AS source_id, mentions_json, summary, body_md
+    FROM board_messages WHERE run_id=?1 AND msg_type='human' AND sender='human'
+    AND CAST(seq AS TEXT) NOT IN (
+        SELECT source_id FROM native_actions WHERE run_id=?1 AND source_type='human'
+        AND status IN ('confirmed', 'cancelled'))
+    ORDER BY seq"""
+
+
 class NativeActionConflictError(InboxConflictError):
     """The frozen source or native claim no longer permits this operation."""
 
@@ -705,7 +714,7 @@ class NativeActionStore:
             if run is None:
                 raise NotFoundError(f'Run not found: {run_id}')
             group_keys, groups = set(), {}
-            queries = (('control', "SELECT c.id AS source_id,w.name AS recipient FROM worker_controls c JOIN workers w ON w.id=c.worker_id WHERE c.run_id=? AND c.status='pending' ORDER BY c.created_at", 'interrupt_agent'), ('inbox', "SELECT id AS source_id,recipient,kind FROM inbox_messages WHERE run_id=? AND status='pending' ORDER BY board_seq", 'followup_task'), ('human', "SELECT seq AS source_id,mentions_json,summary,body_md FROM board_messages WHERE run_id=? AND msg_type='human' AND sender='human' ORDER BY seq", 'send_message'))
+            queries = (('control', "SELECT c.id AS source_id,w.name AS recipient FROM worker_controls c JOIN workers w ON w.id=c.worker_id WHERE c.run_id=? AND c.status='pending' ORDER BY c.created_at", 'interrupt_agent'), ('inbox', "SELECT id AS source_id,recipient,kind FROM inbox_messages WHERE run_id=? AND status='pending' ORDER BY board_seq", 'followup_task'), ('human', PENDING_HUMAN_SQL, 'send_message'))
             for typ, query, act in queries:
                 for source_row in conn.execute(query, (run_id,)):
                     if run['workflow_version'] in {4, 5} and typ == 'inbox' and source_row['kind'] == 'notice':

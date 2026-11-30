@@ -124,6 +124,7 @@ def test_api_run_status_delegates_parameters_and_returns_run_and_residuals(
                 "status": "archived",
                 "confirm": True,
                 "reason": "  Replaced by next round  ",
+                "expected_working_workers": {"w_1": 2.0}, "expected_pending_control_ids": ["ctrl_1"],
                 "force_resolve_controls": True,
                 "confirm_workers_stopped": True,
             },
@@ -144,6 +145,7 @@ def test_api_run_status_delegates_parameters_and_returns_run_and_residuals(
                     "run_id": run["id"],
                     "status": "archived",
                     "reason": "Replaced by next round",
+                    "expected_working_workers": {"w_1": 2.0}, "expected_pending_control_ids": ["ctrl_1"],
                     "force_resolve_controls": True,
                     "confirm_workers_stopped": True,
                 },
@@ -235,6 +237,8 @@ def test_api_run_status_end_to_end_real_run_update(tmp_path: Path) -> None:
                 "status": "failed",
                 "confirm": True,
                 "reason": "Host agent disconnected",
+                "expected_working_workers": {w2["id"]: db.get_worker(w2["id"])["updated_at"]},
+                "expected_pending_control_ids": [ctrl["id"]],
                 "force_resolve_controls": True,
                 "confirm_workers_stopped": True,
             },
@@ -252,6 +256,46 @@ def test_api_run_status_end_to_end_real_run_update(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # B12: api_sessions sorts group["runs"] BEFORE sorting sessions
 # ---------------------------------------------------------------------------
+
+
+
+@pytest.mark.parametrize("change", ["new_worker", "same_worker_new_turn", "new_control"])
+def test_manual_closeout_confirmation_is_bound_to_reviewed_snapshot(tmp_path, change):
+    _, app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        db = app.state.db
+        run = db.create_run(mode="swarm", title="Confirm", project_root=tmp_path)
+        rid = run["id"]
+        a = db.upsert_worker(rid, "a", role="coder", status="working", agent_id="/root/a")
+        b = db.upsert_worker(rid, "b", role="coder", status="waiting", agent_id="/root/b")
+        control_target = b if change == "same_worker_new_turn" else a
+        c = db.request_worker_control(control_target["id"], "stopped")
+
+        def confirmation():
+            snap = client.get(f"/api/runs/{rid}/snapshot").json()
+            return dict(status="archived", confirm=True, confirm_workers_stopped=True, force_resolve_controls=True,
+                        expected_working_workers={w["id"]: w["updated_at"] for w in snap["workers"] if w["status"] == "working"},
+                        expected_pending_control_ids=[ctrl["id"] for ctrl in snap["control_requests"] if ctrl["status"] == "pending"])
+        before = confirmation()
+        if change == "new_worker":
+            db.update_worker_status(worker_id=b["id"], status="working")
+        elif change == "same_worker_new_turn":
+            db.update_worker_status(worker_id=a["id"], status="waiting")
+            db.update_worker_status(worker_id=a["id"], status="working", current_task="new turn")
+        else:
+            db.request_worker_control(b["id"], "killed")
+        url = f"/api/runs/{rid}/status"
+        blocked = client.post(url, json=before)
+        assert blocked.status_code == 409, blocked.text
+        assert db.get_run(rid)["status"] == "active"
+        assert db.get_worker(a["id"])["status"] == "working"
+        assert all(ctrl["status"] == "pending" for ctrl in db.list_worker_controls(rid))
+        refreshed = confirmation()
+        assert refreshed != before
+        result = client.post(url, json=refreshed)
+        assert result.status_code == 200, result.text
+        assert db.get_worker(a["id"])["status"] == "stopped"
+        assert c["id"] in [ctrl["id"] for ctrl in result.json()["resolved_controls"]]
 
 
 def test_api_sessions_sorts_runs_before_sorting_sessions(
@@ -592,7 +636,7 @@ def test_p0_6_ui_sidebar_topbar_buttons_modal_and_alerts_banner() -> None:
       state.run = runActive1;
       state.workflow = { steps: [], verifications: [], artifacts: [], blockers: [] };
       state.workers = [
-        { id: 'w-live', name: 'coder-1', role: 'coder', status: 'working', current_task: 'Compiling', last_heartbeat_at: Date.now() / 1000 },
+        { id: 'w-live', name: 'coder-1', role: 'coder', status: 'working', updated_at: 22, current_task: 'Compiling', last_heartbeat_at: Date.now() / 1000 },
         { id: 'w-wait', name: 'ver-1', role: 'verifier', status: 'waiting' },
       ];
       state.workspaces = [
@@ -656,6 +700,8 @@ def test_p0_6_ui_sidebar_topbar_buttons_modal_and_alerts_banner() -> None:
       el.runStatusModalBody.dispatchEvent({ type: 'change', target: { id: 'runStatusDoubleConfirm', checked: true } });
       assert.equal(el.runStatusConfirmBtn.disabled, false);
 
+      // A live event arrives after the operator has read the modal.
+      upsertWorker({ id: 'new', name: 'late-worker', status: 'working', updated_at: 30, run_id: 'run-a1' });
       const submitting = submitRunStatusChange();
       assert.equal(calls.length, 1);
       assert.equal(calls[0].url, '/api/runs/run-a1/status');
@@ -666,14 +712,29 @@ def test_p0_6_ui_sidebar_topbar_buttons_modal_and_alerts_banner() -> None:
         reason: 'Stuck worker',
         force_resolve_controls: true,
         confirm_workers_stopped: true,
+        expected_working_workers: { 'w-live': 22 },
+        expected_pending_control_ids: ['ctrl-1'],
       });
 
-      queue[0].resolve({
+      queue[0].resolve({detail: 'Working workers changed'}, 409);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(calls.at(-1).url, '/api/runs/run-a1/snapshot');
+      queue.at(-1).resolve({run: runActive1, workers: state.workers, workspaces: [], control_requests: []});
+      await submitting;
+      assert.equal(state.runStatusDoubleConfirm, false);
+      assert.equal(state.runStatusConfirmWorkersStopped, false);
+      assert.equal(state.runStatusForceResolveControls, false);
+      assert.ok(el.runStatusModalBody.innerHTML.includes('@late-worker'));
+      assert.equal(state.runStatusNextStatus, 'failed');
+      assert.equal(state.runStatusReason, 'Stuck worker');
+      el.runStatusModalBody.dispatchEvent({ type: 'change', target: { id: 'runStatusDoubleConfirm', checked: true } });
+      const retry = submitRunStatusChange();
+      queue.at(-1).resolve({
         ok: true,
         run: { ...runActive1, status: 'failed' },
         residuals: { workspaces: [{ workspace_id: 'ws-res' }], working_workers: [] },
       });
-      await submitting;
+      await retry;
 
       assert.equal(state.runStatusModalOpen, false);
       assert.equal(state.run.status, 'failed');

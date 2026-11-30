@@ -1180,6 +1180,8 @@ class Database:
         metadata: dict[str, Any] | str | None = None,
         confirm_workers_stopped: bool = False,
         force_resolve_controls: bool = False,
+        expected_working_workers: dict[str, float] | None = None,
+        expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if status is not None and status not in VALID_RUN_STATUSES:
@@ -1206,8 +1208,22 @@ class Database:
             raise ValueError(
                 "force_resolve_controls is only allowed when transitioning a run to 'archived' or 'failed'"
             )
+        from orchestrator.workflow import WorkflowConflictError
+        if confirm_workers_stopped or expected_working_workers is not None:
+            if (not confirm_workers_stopped or new_status not in {"archived", "failed"}
+                    or not isinstance(expected_working_workers, dict)
+                    or any(not isinstance(k, str) or type(v) not in (int, float)
+                           for k, v in expected_working_workers.items())):
+                raise ValueError("confirm_workers_stopped requires archived/failed and expected_working_workers {id: updated_at}")
+            actual = dict(conn.execute("SELECT id, updated_at FROM workers WHERE run_id=? AND status='working'", (run_id,)))
+            if actual != expected_working_workers:
+                raise WorkflowConflictError("Working workers changed; refresh the snapshot and confirm again")
+        if force_resolve_controls or expected_pending_control_ids is not None:
+            if (not force_resolve_controls or not isinstance(expected_pending_control_ids, list)
+                    or not all(isinstance(i, str) for i in expected_pending_control_ids)
+                    or len(set(expected_pending_control_ids)) != len(expected_pending_control_ids)):
+                raise ValueError("force_resolve_controls requires expected_pending_control_ids listing confirmed control IDs")
         if existing["workflow_version"] not in {0, 1, 2, 3, 4, 5}:
-            from orchestrator.workflow import WorkflowConflictError
             raise WorkflowConflictError("Unsupported workflow version")
         if existing["workflow_version"] in {1, 2, 3, 4, 5}:
             from orchestrator.workflow import WorkflowConflictError, WorkflowService
@@ -1215,6 +1231,9 @@ class Database:
                 raise WorkflowConflictError("Create a new continuation run instead of reopening a terminal workflow")
             if new_status == "completed":
                 WorkflowService(self).require_completion(run_id)
+        elif new_status == "completed":
+            from orchestrator.workflow import WorkflowService
+            WorkflowService.require_handled_human_messages(conn, run_id)
         new_title = title if title is not None else existing["title"]
         new_meta = (
             _json_dumps(metadata, "{}")
@@ -1234,6 +1253,8 @@ class Database:
                 "SELECT id FROM worker_controls WHERE run_id = ? AND status = 'pending' ORDER BY created_at, id;",
                 (run_id,),
             ).fetchall()
+            if force_resolve_controls and set(expected_pending_control_ids) != {r["id"] for r in pending_rows}:
+                raise WorkflowConflictError("Pending controls changed; refresh the snapshot and confirm again")
             if pending_rows:
                 if force_resolve_controls and new_status in {"archived", "failed"}:
                     audit_note = (
@@ -1347,6 +1368,8 @@ class Database:
         metadata: dict[str, Any] | str | None = None,
         confirm_workers_stopped: bool = False,
         force_resolve_controls: bool = False,
+        expected_working_workers: dict[str, float] | None = None,
+        expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         with self.transaction() as conn:
@@ -1358,6 +1381,8 @@ class Database:
                 metadata=metadata,
                 confirm_workers_stopped=confirm_workers_stopped,
                 force_resolve_controls=force_resolve_controls,
+                expected_working_workers=expected_working_workers,
+                expected_pending_control_ids=expected_pending_control_ids,
                 reason=reason,
             )
 
@@ -1370,6 +1395,8 @@ class Database:
         metadata: dict[str, Any] | str | None = None,
         confirm_workers_stopped: bool = False,
         force_resolve_controls: bool = False,
+        expected_working_workers: dict[str, float] | None = None,
+        expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
     ) -> dict[str, Any]:
         run, _effects = self.update_run_with_effects(
@@ -1379,6 +1406,8 @@ class Database:
             metadata=metadata,
             confirm_workers_stopped=confirm_workers_stopped,
             force_resolve_controls=force_resolve_controls,
+            expected_working_workers=expected_working_workers,
+            expected_pending_control_ids=expected_pending_control_ids,
             reason=reason,
         )
         return run
@@ -2534,10 +2563,13 @@ class Database:
 
         with self.transaction() as conn:
             run_row = conn.execute(
-                "SELECT 1 FROM runs WHERE id = ?;", (run_id,)
+                "SELECT status FROM runs WHERE id = ?;", (run_id,)
             ).fetchone()
             if run_row is None:
                 raise NotFoundError(f"Run not found: {run_id}")
+            if msg_type == "human" and sender == "human" and run_row["status"] != "active":
+                from orchestrator.workflow import WorkflowConflictError
+                raise WorkflowConflictError("Run is not active; this human message cannot be delivered")
 
             cur = conn.execute(
                 """

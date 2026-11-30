@@ -35,13 +35,13 @@ Never replay uncertain writes blindly: an interrupted merge enters `reconciliati
 ## Closing, archiving & superseding active runs
 
 - **Same-root active run guard**: `run_create` rejects (HTTP 409) creating a second active run for the same `(session_id, canonical_project_id, normalized_source_root)` by default (`on_active_session_run="reject"`).
-  - Close a ready run with `workflow_closeout_run(run_id=...)`.
+  - Close a ready run with `workflow_closeout_run(run_id=...)`. Completion stops only waiting members. It reports still-working members in residuals and preserves their workspaces until their host confirms they ended. Unresolved human messages block completion: deliver guidance, or explicitly dismiss an already handled clarification, then retry.
   - Archive and supersede an unfinished same-root run in one call with `run_create(..., on_active_session_run="archive_previous")`: it atomically archives the previous same-root run(s), demotes `is_primary=0`, stops only `waiting` workers (never auto-stopping `working` workers), keeps all unmerged workspaces intact, and returns `superseded_runs[].residuals`.
   - Only pass `on_active_session_run="allow_parallel"` when intentional parallel active runs on the same root are required (returns `other_active_session_runs`). Runs in different projects or distinct `execution_root` directories are never blocked.
 - **Explicit archive / fail via `tool_advanced`**: call `tool_advanced(tool="run_update", arguments={"run_id": "...", "status": "archived"|"failed", "reason": "...", "confirm_workers_stopped": False, "force_resolve_controls": False})`.
   - `status="archived"|"failed"` demotes `is_primary=0`, stops only `waiting` workers, and reports `residuals` (`workspaces`, `native_actions`, `working_workers`).
-  - Set `confirm_workers_stopped=True` **only** after verifying in the native host that still-`working` subagents have ended; never discard a workspace while its author is `working`.
-  - Set `force_resolve_controls=True` **only** for `archived` or `failed` (forbidden for `completed`) when dangling pending `worker_controls` belong to lost subagents; they are marked `failed` with an audit note.
+  - Set `confirm_workers_stopped=True` **only** after verifying in the native host that still-`working` subagents have ended. Include `expected_working_workers` mapping every reviewed working worker ID to its `updated_at` in the run snapshot. On 409 refresh and reconfirm (a heartbeat can change this timestamp); never discard a workspace while its author is `working`.
+  - Set `force_resolve_controls=True` **only** for `archived` or `failed` (forbidden for `completed`) when dangling pending `worker_controls` belong to lost subagents; include their reviewed IDs in `expected_pending_control_ids`. Only an unchanged list is marked `failed` with an audit note.
 - **Resolving `needs_clarification` & coordinator board posts**:
   - Coordinator notes MUST use `msg_type="info"` (never `msg_type="human"`, which is reserved for real human messages).
   - To clear an ambiguous human message in `needs_clarification` after handling it, call `tool_advanced(tool="native_action_update", arguments={"action": "dismiss_clarification", "run_id": "...", "source_id": "<seq>", "reason": "..."})`.

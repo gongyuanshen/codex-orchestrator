@@ -503,7 +503,11 @@ def test_p0_3_update_run_protects_working_workers_and_supports_confirm(env):
         assert "session_updated" in evt_names
 
         # After confirming host subagent ended, confirm_workers_stopped=True stops w_work too.
-        confirmed = rpc("run_update", run_id=run["id"], status="archived", confirm_workers_stopped=True)
+        with pytest.raises(ValueError, match="expected_working_workers"):
+            rpc("run_update", run_id=run["id"], status="archived", confirm_workers_stopped=True)
+        w = db.get_worker_by_name(run["id"], "w_work")
+        confirmed = rpc("run_update", run_id=run["id"], status="archived", confirm_workers_stopped=True,
+                        expected_working_workers={w["id"]: w["updated_at"]})
         await asyncio.sleep(0)
         events2 = _drain_events(queue)
         assert confirmed["stopped_workers"] == ["w_work"]
@@ -542,7 +546,7 @@ def test_p0_3_force_resolve_controls_guard_and_audit(env):
             run_id=run["id"],
             status="archived",
             force_resolve_controls=True,
-            reason="subagent host crashed",
+            reason="subagent host crashed", expected_pending_control_ids=[ctl["id"]],
         )
         await asyncio.sleep(0)
         events = _drain_events(queue)
@@ -560,8 +564,9 @@ def test_p0_3_force_resolve_controls_guard_and_audit(env):
         # Also verify force_resolve_controls works for status="failed".
         run2 = rpc("run_create", mode="boost", title="Fail Ctrl", project_root=str(project), session_id="sess-ctl2")
         w2 = rpc("worker_register", run_id=run2["id"], name="coder_2", role="coder", status="working", agent_id="/root/c2")
-        db.request_worker_control(w2["id"], "killed")
-        res2 = rpc("run_update", run_id=run2["id"], status="failed", force_resolve_controls=True)
+        ctl2 = db.request_worker_control(w2["id"], "killed")
+        res2 = rpc("run_update", run_id=run2["id"], status="failed", force_resolve_controls=True,
+                   expected_pending_control_ids=[ctl2["id"]])
         assert res2["status"] == "failed"
         assert db.list_worker_controls(run2["id"])[0]["status"] == "failed"
 
@@ -644,6 +649,64 @@ def test_p0_5_closeout_requires_task_packet(env):
     run = rpc("run_create", mode="boost", title="No Packet", project_root=str(project))
     with pytest.raises(WorkflowConflictError, match="Task packet is required before closeout"):
         rpc("workflow_closeout_run", run_id=run["id"])
+
+
+
+@pytest.fixture
+def ready_to_close(env, tmp_path):
+    project, db, mgr, _, _, rpc = env
+    run = rpc("run_create", mode="boost", title="Closeout", project_root=str(project), session_id="session")
+    rid = run["id"]
+    rpc("task_packet_save", run_id=rid, title="P", goal="G",
+        file_ownership={"coder_1": ["app.py"]}, acceptance_criteria=["AC-1"])
+    step, ws = _complete_step_through_integrated_pass(rpc, project, tmp_path, rid)
+    return rid, step, ws
+
+
+def test_normal_closeout_preserves_live_workers_and_their_workspaces(env, ready_to_close):
+    from orchestrator.workspace_mgr import WorkspaceCleanupGuardError
+    _, db, mgr, _, _, rpc = env
+    rid, _, merged = ready_to_close
+    extra = mgr.workspace_create(rid, "extra")
+    workers = [("extra", extra), ("inspector", merged)]
+    for name, workspace in workers:
+        rpc("worker_register", run_id=rid, name=name, role="coder", status="working", agent_id=f"/root/{name}",
+            workspace_id=workspace["id"])
+    result = rpc("workflow_closeout_run", run_id=rid)
+    assert result["run"]["status"] == "completed"
+    assert set(result["stopped_workers"]) == {"coder_1", "verifier_1"}
+    assert {w["name"] for w in result["residuals"]["working_workers"]} == {"extra", "inspector"}
+    assert not result["residuals"]["clean"]
+    assert not mgr.workspace_discard_check(extra["id"])["discardable"]
+    assert not mgr.workspace_gc_safety(merged["id"])["safe_to_clean"]
+    with pytest.raises(WorkspaceCleanupGuardError, match="inspector"):
+        mgr.workspace_gc_cleanup(merged["id"])
+    for name, workspace in workers:
+        assert Path(workspace["path"]).is_dir()
+        assert db.get_worker_by_name(rid, name)["status"] == "working"
+        rpc("worker_status_update", run_id=rid, worker_name=name, status="stopped")
+    assert mgr.workspace_discard_check(extra["id"])["discardable"]
+    assert mgr.workspace_gc_cleanup(merged["id"])["cleaned"]
+
+
+def test_unhandled_human_message_blocks_both_completion_paths(env, ready_to_close):
+    _, db, _, _, _, rpc = env
+    rid, step, ws = ready_to_close
+    msg = rpc("board_post", run_id=rid, sender="human", msg_type="human", summary="Hold: new failing case")
+    for tool, args in (("workflow_closeout_run", {}), ("run_update", {"status": "completed"})):
+        with pytest.raises(WorkflowConflictError, match=f"human message #{msg['seq']}"):
+            rpc(tool, run_id=rid, **args)
+        assert db.get_run(rid)["status"] == "active"
+        assert db.get_session_binding("session", rid)["is_primary"]
+        assert WorkflowService(db).get_step(step["id"])["state"] == "integrated_review"
+        assert Path(ws["path"]).is_dir()
+    rpc("native_action_update", action="dismiss_clarification", run_id=rid,
+        source_id=str(msg["seq"]), reason="Checked the failing case with the operator")
+    result = rpc("workflow_closeout_run", run_id=rid)
+    assert result["run"]["status"] == "completed"
+    assert ws["id"] in result["cleaned_workspaces"]
+    with pytest.raises(WorkflowConflictError, match="not active"):
+        rpc("board_post", run_id=rid, sender="human", msg_type="human", summary="Too late")
 
 
 def test_p0_5_closeout_atomic_commit_survives_workspace_cleanup_permission_error(env, tmp_path, monkeypatch):

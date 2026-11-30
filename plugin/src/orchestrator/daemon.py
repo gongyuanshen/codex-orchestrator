@@ -1903,6 +1903,9 @@ def create_app(
                 "force_resolve_controls": force_resolve_controls,
                 "confirm_workers_stopped": confirm_workers_stopped,
             }
+            for field in ("expected_working_workers", "expected_pending_control_ids"):
+                if field in body:
+                    rpc_args[field] = body[field]
             if clean_reason:
                 rpc_args["reason"] = clean_reason
 

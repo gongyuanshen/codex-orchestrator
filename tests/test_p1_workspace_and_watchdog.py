@@ -155,6 +155,60 @@ def _create_approved_workflow5_merged_workspace(
 # ---------------------------------------------------------------------------
 
 
+
+def test_snapshot_baseline_uses_the_bytes_actually_copied(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    source = project / "value.txt"
+    source.write_text("old")
+    _, db, _, mgr, _, run = _make_env(tmp_path, project, workflow_version=0)
+    try:
+        a = mgr.workspace_create(run["id"], "alpha")
+        (Path(a["path"]) / source.name).write_text("new")
+        copy = wm_mod.shutil.copy2
+
+        def copy_then_merge(src, dst, *args, **kwargs):
+            result = copy(src, dst, *args, **kwargs)
+            if src == source:
+                assert mgr.workspace_merge(a["id"])["merged"]
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(wm_mod.shutil, "copy2", copy_then_merge)
+            b = mgr.workspace_create(run["id"], "beta")
+        assert (Path(b["path"]) / source.name).read_text() == "old"
+        assert source.read_text() == "new"
+        assert not mgr.workspace_status(b["id"])["modified_files"]
+        assert mgr.workspace_merge(b["id"])["merged"]
+        assert source.read_text() == "new"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("backend,anchor", [("clone", "branch"), ("worktree", "tag")])
+def test_cleanup_requires_merge_reachable_from_retained_ref(tmp_path, backend, anchor):
+    project = _init_git_repo(tmp_path / "repo")
+    base = _git(project, "rev-parse", "HEAD")
+    _, db, mgr, _, _, _, ws = _create_approved_workflow5_merged_workspace(
+        tmp_path, project, is_git=True, git_backend=backend, run_status_after="failed"
+    )
+    try:
+        commit = ws["merged_target_commit"]
+        _git(project, "branch", "swarm/disposable", commit)
+        _git(project, "update-ref", "refs/swarm-merge/transient", commit)
+        _git(project, "reset", "--hard", base)
+        assert not mgr.workspace_gc_safety(ws["id"])["safe_to_clean"]
+        for cleanup in (mgr.workspace_cleanup, mgr.workspace_gc_cleanup):
+            with pytest.raises(WorkspaceCleanupGuardError, match="retained"):
+                cleanup(ws["id"])
+            assert Path(ws["path"]).is_dir()
+            assert db.get_workspace(ws["id"])["status"] == "merged"
+        _git(project, anchor, "release-anchor", commit)
+        assert mgr.workspace_gc_cleanup(ws["id"])["cleaned"]
+    finally:
+        db.close()
+
+
 def test_b1_plan_readiness_never_raises_on_missing_run(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     project.mkdir()

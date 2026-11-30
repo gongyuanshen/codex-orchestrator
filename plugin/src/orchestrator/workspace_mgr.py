@@ -918,6 +918,15 @@ class WorkspaceManager:
             raise WorkspaceCleanupGuardError(f"Linked worktree at {ws['path']} has missing or invalid backend metadata")
         return False
 
+    @staticmethod
+    def _require_retained_commit(root: Path, commit: str, label: str) -> None:
+        refs = _run_git(root, "for-each-ref", "--format=%(refname)", f"--contains={commit}",
+                        "refs/heads", "refs/tags")
+        # Other managed worktree branches may disappear in the same GC pass.
+        if refs.returncode or not any(not r.startswith("refs/heads/swarm/") for r in refs.stdout.splitlines()):
+            detail = refs.stderr.strip() or "no retained local branch or tag contains it"
+            raise WorkspaceCleanupGuardError(f"{label} ({commit}) is not intact on a retained ref: {detail}")
+
     def _require_preserved_clone_refs(self, ws: dict[str, Any]) -> None:
         if self._uses_git_worktree(ws):
             return  # Its branches and stash already live in the source repository.
@@ -931,10 +940,7 @@ class WorkspaceManager:
             ref, commit = entry.split("\t", 1)
             if ref == f"refs/heads/{ws['branch_name']}" or commit in source_stashes:
                 continue  # HEAD has a separate base/merge proof (including cherry-picks).
-            saved = _run_git(root, "for-each-ref", "--count=1", "--format=%(refname)", f"--contains={commit}")
-            if saved.returncode or not saved.stdout.strip():
-                detail = saved.stderr.strip() or "no source ref contains this commit"
-                raise WorkspaceCleanupGuardError(f"Cannot prove clone {ref} ({commit}) is preserved: {detail}")
+            self._require_retained_commit(root, commit, f"Cannot prove clone {ref} is preserved")
 
     def _fetch_workspace_branch_to_ref(
         self,
@@ -1189,7 +1195,7 @@ class WorkspaceManager:
                     copied_bytes += src_size
                     file_count += 1
                     if not (is_root and fname in ENV_FILENAMES):
-                        baseline_files[rel_posix] = _sha256_file(src_file)
+                        baseline_files[rel_posix] = _sha256_file(dst_file)
 
             self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=False)
 
@@ -2344,6 +2350,8 @@ class WorkspaceManager:
                 raise NotFoundError(f"Run not found: {ws['run_id']}")
 
             if run["status"] == "active":
+                if working := self._working_workspace_guard(ws):
+                    raise WorkspaceCleanupGuardError(working)
                 if run["workflow_version"] != 0:
                     from orchestrator.workflow import WorkflowService
                     WorkflowService(self.db).require_integrated(workspace_id)
@@ -2366,6 +2374,7 @@ class WorkspaceManager:
                         raise WorkspaceCleanupGuardError(
                             f"Refusing cleanup for workspace {workspace_id}: missing merged commit proof; merge again"
                         )
+                    self._require_retained_commit(self.workspace_source_root(ws), ws["merged_target_commit"], "Merged target commit")
                     if ws_path.exists():
                         if (ws_path / ".git").exists():
                             actual_branch = self._current_branch_or_head(ws_path)
@@ -2435,6 +2444,16 @@ class WorkspaceManager:
             return None, discard
         return self._workspace_gc_safety(ws, read_status), discard
 
+    def _working_workspace_guard(self, ws: dict[str, Any]) -> str | None:
+        with self.db.read_connection() as conn:
+            worker = conn.execute("""SELECT name FROM workers WHERE run_id=? AND status='working'
+                AND (name=? OR workspace_id=?) ORDER BY name LIMIT 1""",
+                (ws["run_id"], ws["worker_name"], ws["id"])).fetchone()
+        if worker:
+            return (f"Worker {worker['name']} is still recorded as working; confirm it ended "
+                    "and record worker_status_update(status='stopped') before cleanup")
+        return None
+
     def _workspace_gc_safety(
         self, ws: dict[str, Any], read_status: Callable[[str], dict[str, Any]],
     ) -> dict[str, Any]:
@@ -2474,11 +2493,14 @@ class WorkspaceManager:
                 "deleted_files": [],
             }
 
-        unsafe_reason = None
+        unsafe_reason = self._working_workspace_guard(ws) if ws["status"] == "merged" else None
         if is_reparse:
             unsafe_reason = "Workspace path is a symlink or junction; refusing automatic cleanup"
-        elif ws["status"] == "merged" and ws["merged_commit"]:
+        elif unsafe_reason is None and ws["status"] == "merged" and ws["mode"] == "git_clone":
             try:
+                if not ws["merged_commit"] or not ws["merged_target_commit"]:
+                    raise WorkspaceCleanupGuardError("Missing merged commit proof; merge again")
+                self._require_retained_commit(self.workspace_source_root(ws), ws["merged_target_commit"], "Merged target commit")
                 if self._uses_git_worktree(ws):
                     self._worktree_cleanup_preflight(
                         self.workspace_source_root(ws), ws_path, ws["branch_name"], ws["merged_commit"]
@@ -2726,18 +2748,9 @@ class WorkspaceManager:
                     f"~M:{len(modified_files)}, -D:{len(deleted_files)})"
                 )
             else:
-                source_root = self.workspace_source_root(ws)
-                target_check = _run_git(source_root, "cat-file", "-e", f"{ws['merged_target_commit']}^{{commit}}")
-                if target_check.returncode != 0:
-                    safe = False
-                    reason = (
-                        f"Merged target commit {ws['merged_target_commit']} "
-                        "is not intact in source repository"
-                    )
-                else:
-                    self._require_preserved_clone_refs(ws)
-                    safe = True
-                    reason = "Merged git_clone workspace is clean (+A:0, ~M:0)"
+                self._require_preserved_clone_refs(ws)
+                safe = True
+                reason = "Merged git_clone workspace is clean (+A:0, ~M:0)"
 
             return {
                 "workspace_id": workspace_id,
@@ -2903,13 +2916,8 @@ class WorkspaceManager:
                 "(list_agents observation, then native_action_update(action='reconcile'))",
                 unresolved_actions=unresolved,
             )
-        worker = self.db.get_worker_by_name(ws["run_id"], ws["worker_name"])
-        if worker is not None and worker.get("agent_id") and worker.get("status") == "working":
-            return verdict(
-                False,
-                "The bound author is still recorded as working; confirm it ended (list_agents) and record "
-                "worker_status_update(status='stopped') before discarding",
-            )
+        if working := self._working_workspace_guard(ws):
+            return verdict(False, working)
 
         try:
             if self._uses_git_worktree(ws):

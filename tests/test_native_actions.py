@@ -35,6 +35,32 @@ def test_claim_begin_record_and_no_business_ack(setup):
     assert result['status']=='confirmed'
     assert InboxStore(db,board).get(message['id'])['status']=='pending'
 
+
+def test_human_delivery_blocks_legacy_completion_until_confirmed_even_after_rejection(setup):
+    from orchestrator.workflow import WorkflowConflictError
+    db, board, run, _, store = setup
+    rid = run["id"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE runs SET workflow_version=0 WHERE id=?", (rid,))
+    msg = board.board_post(rid, "human", msg_type="human", summary="@author verify result")
+    def complete():
+        return db.update_run(rid, status="completed")
+    for outcome in ("rejected", "confirmed"):
+        with pytest.raises(WorkflowConflictError, match=f"human message #{msg['seq']}"):
+            complete()
+        item = next(a for a in store.project(rid)["next_actions"] if a["source_type"] == "human")
+        args = {k: item[k] for k in ("run_id", "source_type", "source_id", "recipient", "action_type", "source_digest")}
+        claim = store.update(action="claim", **args)
+        begun = store.update(action="begin", action_id=claim["action_id"], expected_revision=claim["revision"],
+                             claim_token=claim["claim_token"])
+        with pytest.raises(WorkflowConflictError, match="human message"):
+            complete()
+        store.update(action="record", action_id=begun["action_id"], expected_revision=begun["revision"],
+                     claim_token=begun["claim_token"], outcome=outcome, evidence_ref="host:result",
+                     evidence_digest="a"*64, result=outcome)
+    assert complete()["status"] == "completed"
+
+
 def test_restart_fences_token_and_unknown_never_replays(setup):
     db,board,run,message,store=setup
     args=claim_args(setup)

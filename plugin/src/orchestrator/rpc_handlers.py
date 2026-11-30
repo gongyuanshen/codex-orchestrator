@@ -291,6 +291,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "title": {"type": "string"},
                 "metadata": {"type": "object"},
                 "reason": {"type": "string", "description": "Optional reason when archiving or failing a run."},
+                "expected_working_workers": {
+                    "type": "object", "additionalProperties": {"type": "number"},
+                    "description": "When confirming stopped workers, supply the snapshot's working worker IDs mapped to updated_at.",
+                },
+                "expected_pending_control_ids": {
+                    "type": "array", "items": {"type": "string"}, "uniqueItems": True,
+                    "description": "When force-resolving controls, supply the pending IDs explicitly reviewed.",
+                },
                 "confirm_workers_stopped": {
                     "type": "boolean",
                     "default": False,
@@ -1698,6 +1706,8 @@ class RpcDispatcher:
             metadata=args.get("metadata"),
             confirm_workers_stopped=bool(args.get("confirm_workers_stopped", False)),
             force_resolve_controls=bool(args.get("force_resolve_controls", False)),
+            expected_working_workers=args.get("expected_working_workers"),
+            expected_pending_control_ids=args.get("expected_pending_control_ids"),
             reason=args.get("reason"),
         )
         refreshed = self._sync_run_agent_models(run_id)
@@ -1725,7 +1735,7 @@ class RpcDispatcher:
             for sid in session_ids:
                 self._emit("session_updated", {"run_id": run["id"], "session_id": sid}, run_id=run["id"])
         result: dict[str, Any] = {**run, "cli_executables": _discover_cli_executables()}
-        if args.get("status") in {"archived", "failed"}:
+        if args.get("status") in {"archived", "failed", "completed"}:
             result["residuals"] = self.run_residuals(run_id)
             result["stopped_workers"] = [w["name"] for w in effects["stopped_workers"]]
             if effects["resolved_controls"]:
@@ -2198,8 +2208,8 @@ class RpcDispatcher:
                 "workspace_id": w["workspace_id"],
                 "current_task": w["current_task"],
                 "guidance": (
-                    "Confirm the host subagent has ended, then stop the worker or call "
-                    "run_update(confirm_workers_stopped=True) before discarding its workspace."
+                    "Confirm the host subagent has ended, then call "
+                    "worker_status_update(status='stopped') before discarding its workspace."
                 ),
             }
             for w in self.db.list_workers(run_id=run_id, status="working")
@@ -3625,7 +3635,6 @@ class RpcDispatcher:
             completed_run, update_effects = self.db.update_run_with_effects(
                 run_id,
                 status="completed",
-                confirm_workers_stopped=True,
             )
             if isinstance(raw_summary, str) and raw_summary.strip():
                 board_pointer = self.board.board_post(
