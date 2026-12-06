@@ -31,6 +31,9 @@ from orchestrator.workflow import (
     WorkflowService,
     _id as _wf_id,
     _json as _wf_json,
+    is_stale_evidence,
+    stale_evidence_message,
+    stale_evidence_recovery,
 )
 from orchestrator.db import (
     VALID_MSG_TYPES,
@@ -128,6 +131,73 @@ def _resolve_live_model_and_effort(
         else None
     )
     return resolved_model, resolved_effort
+
+
+def _normalized_root(path: str | Path) -> str:
+    """Comparison key for an execution root (matches Database.find_active_session_runs_for_root_in_tx)."""
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
+def _run_step_summary(conn: Any, run_id: str) -> str:
+    rows = conn.execute(
+        "SELECT step_key, state FROM workflow_steps WHERE run_id = ? ORDER BY created_at, id;", (run_id,)
+    ).fetchall()
+    if not rows:
+        return "0 steps"
+    done_cnt = sum(1 for r in rows if r["state"] == "done")
+    pending = [f"{r['step_key']}:{r['state']}" for r in rows if r["state"] != "done"]
+    detail = ", ".join(pending[:4]) + (f" (+{len(pending) - 4})" if len(pending) > 4 else "")
+    return f"{done_cnt}/{len(rows)} steps done" + (f" ({detail})" if detail else "")
+
+
+def _active_run_entry(conn: Any, run: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "run_id": run["id"],
+        "title": run["title"],
+        "session_id": run.get("session_id"),
+        "session_seq": run["session_seq"],
+        "step_summary": _run_step_summary(conn, run["id"]),
+    }
+
+
+def _same_root_conflict_error(
+    conn: Any,
+    session_id: str,
+    eff_root: str,
+    conflicting: list[dict[str, Any]],
+    *,
+    bind_run_id: str | None = None,
+) -> WorkflowConflictError:
+    """409 for a second active run in one session on the same root (run_create, or binding ``bind_run_id``)."""
+    summaries = "; ".join(
+        f"{r['id']} (title={r['title']!r}, {_run_step_summary(conn, r['id'])})" for r in conflicting
+    )
+    old_id = conflicting[0]["id"]
+    closeout = f'workflow_closeout_run(run_id="{old_id}") if its work is done'
+    archive = (
+        f'tool_advanced(tool="run_update", arguments={{"run_id": "{old_id}", "status": "archived"}}) '
+        "to abandon it"
+    )
+    if bind_run_id is None:
+        intro = ""
+        recommended = (
+            f"{closeout}, {archive}, or re-call "
+            'run_create(..., on_active_session_run="archive_previous") to archive it and create this run in one step'
+        )
+        parallel = 'pass on_active_session_run="allow_parallel"'
+    else:
+        intro = f"Binding run {bind_run_id} would leave two active runs in this session. "
+        recommended = f"{closeout}, or {archive}; then retry"
+        parallel = (
+            f'bind with tool_advanced(tool="session_bind", arguments={{"session_id": "{session_id}", '
+            f'"run_id": "{bind_run_id}", "on_active_session_run": "allow_parallel"}})'
+        )
+    return WorkflowConflictError(
+        f"Active run already exists for session {session_id!r} at {eff_root}: {summaries}. {intro}"
+        f"Finish or retire it first (recommended): {recommended}. "
+        f"Only {parallel} for genuinely independent parallel work on the same root, "
+        "never to bypass an unfinished run."
+    )
 
 
 class EventBus:
@@ -947,6 +1017,12 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                 "session_id": {"type": "string", "minLength": 1},
                 "run_id": {"type": "string", "minLength": 1},
                 "project_root": {"type": "string"},
+                "on_active_session_run": {
+                    "type": "string",
+                    "enum": ["reject", "allow_parallel"],
+                    "default": "reject",
+                    "description": "Same-root active run guard, as in run_create.",
+                },
             },
             "required": ["session_id", "run_id"],
             "additionalProperties": False,
@@ -1516,6 +1592,7 @@ class RpcDispatcher:
         previous_run_id = None
         superseded_entries: list[tuple[dict[str, Any], dict[str, Any]]] = []
         other_active_session_runs: list[dict[str, Any]] = []
+        other_active_runs_same_root: list[dict[str, Any]] = []
         with self.db.transaction() as conn:
             if project_fields is not None:
                 root, name, is_git, codex_id, codex_name = project_fields
@@ -1536,41 +1613,15 @@ class RpcDispatcher:
             if session_id and project is not None:
                 canonical_project_id = project["canonical_project_id"] or project["id"]
                 eff_root = resolved_exec_root or project["root_path"]
-                normalized_root = os.path.normcase(str(Path(eff_root).resolve(strict=False)))
                 conflicting_runs = self.db.find_active_session_runs_for_root_in_tx(
                     conn,
                     session_id=session_id,
                     canonical_project_id=canonical_project_id,
-                    normalized_root=normalized_root,
+                    normalized_root=_normalized_root(eff_root),
                 )
                 if conflicting_runs:
-                    def _step_summary(cid: str) -> str:
-                        srows = conn.execute(
-                            "SELECT step_key, state FROM workflow_steps WHERE run_id = ? ORDER BY created_at, id;",
-                            (cid,),
-                        ).fetchall()
-                        if not srows:
-                            return "0 steps"
-                        done_cnt = sum(1 for r in srows if r["state"] == "done")
-                        pending = [f"{r['step_key']}:{r['state']}" for r in srows if r["state"] != "done"]
-                        detail = ", ".join(pending[:4]) + (f" (+{len(pending) - 4})" if len(pending) > 4 else "")
-                        return f"{done_cnt}/{len(srows)} steps done" + (f" ({detail})" if detail else "")
-
                     if on_active_session_run == "reject":
-                        summaries = [
-                            f"{r['id']} (title={r['title']!r}, {_step_summary(r['id'])})"
-                            for r in conflicting_runs
-                        ]
-                        first_id = conflicting_runs[0]["id"]
-                        raise WorkflowConflictError(
-                            f"Active run already exists for session {session_id!r} at {eff_root}: "
-                            f"{'; '.join(summaries)}. "
-                            "Close or archive the active run first: "
-                            're-call run_create(..., on_active_session_run="archive_previous"), '
-                            f'or call tool_advanced(tool="run_update", arguments={{"run_id": "{first_id}", "status": "archived"}}) '
-                            f'/ workflow_closeout_run(run_id="{first_id}"), '
-                            'or pass on_active_session_run="allow_parallel" if concurrent runs on the same root are intentional.'
-                        )
+                        raise _same_root_conflict_error(conn, session_id, eff_root, conflicting_runs)
                     if on_active_session_run == "archive_previous":
                         for old_run in conflicting_runs:
                             archived_run, old_effects = self.db._update_run_in_tx(
@@ -1583,15 +1634,18 @@ class RpcDispatcher:
                             )
                             superseded_entries.append((archived_run, old_effects))
                     else:
-                        other_active_session_runs = [
-                            {
-                                "run_id": r["id"],
-                                "title": r["title"],
-                                "session_seq": r["session_seq"],
-                                "step_summary": _step_summary(r["id"]),
-                            }
-                            for r in conflicting_runs
-                        ]
+                        other_active_session_runs = [_active_run_entry(conn, r) for r in conflicting_runs]
+            elif project is not None and str(args.get("status") or "active") == "active":
+                # No session to guard: warn (never reject) about other active runs on the same root.
+                other_active_runs_same_root = [
+                    _active_run_entry(conn, r)
+                    for r in self.db.find_active_session_runs_for_root_in_tx(
+                        conn,
+                        session_id=None,
+                        canonical_project_id=project["canonical_project_id"] or project["id"],
+                        normalized_root=_normalized_root(resolved_exec_root or project["root_path"]),
+                    )
+                ]
 
             turn = None
             if session_id:
@@ -1688,6 +1742,8 @@ class RpcDispatcher:
             result["superseded_runs"] = superseded_runs
         if other_active_session_runs:
             result["other_active_session_runs"] = other_active_session_runs
+        if other_active_runs_same_root:
+            result["other_active_runs_same_root"] = other_active_runs_same_root
         return result
 
     @staticmethod
@@ -1697,19 +1753,31 @@ class RpcDispatcher:
         is_git, repo_root, _, _ = WorkspaceManager._detect_git_repo(root)
         return is_git and repo_root == root
 
-    def _handle_run_update(self, args: dict[str, Any]) -> dict[str, Any]:
+    def close_active_run(self, args: dict[str, Any]) -> dict[str, Any]:
+        """run_update for the web console's manual close: 409 unless the run is still active."""
+        return self._handle_run_update(self.validate_arguments("run_update", args), require_active=True)
+
+    def _handle_run_update(self, args: dict[str, Any], *, require_active: bool = False) -> dict[str, Any]:
         run_id = self._require_str(args, "run_id")
-        run, effects = self.db.update_run_with_effects(
-            run_id,
-            status=args.get("status"),
-            title=args.get("title"),
-            metadata=args.get("metadata"),
-            confirm_workers_stopped=bool(args.get("confirm_workers_stopped", False)),
-            force_resolve_controls=bool(args.get("force_resolve_controls", False)),
-            expected_working_workers=args.get("expected_working_workers"),
-            expected_pending_control_ids=args.get("expected_pending_control_ids"),
-            reason=args.get("reason"),
-        )
+        try:
+            run, effects = self.db.update_run_with_effects(
+                run_id,
+                status=args.get("status"),
+                title=args.get("title"),
+                metadata=args.get("metadata"),
+                confirm_workers_stopped=bool(args.get("confirm_workers_stopped", False)),
+                force_resolve_controls=bool(args.get("force_resolve_controls", False)),
+                expected_working_workers=args.get("expected_working_workers"),
+                expected_pending_control_ids=args.get("expected_pending_control_ids"),
+                reason=args.get("reason"),
+                require_active=require_active,
+            )
+        except StaleVerificationEvidence as exc:
+            # The completion gate ran inside the (now rolled back) transaction; add the changed paths outside it.
+            stale = self.workflow.stale_completion_evidence(run_id)
+            if not stale:
+                raise
+            raise StaleVerificationEvidence(stale_evidence_message(stale)) from exc
         refreshed = self._sync_run_agent_models(run_id)
         for ctrl in effects["resolved_controls"]:
             self._emit(
@@ -2121,6 +2189,24 @@ class RpcDispatcher:
             if step is not None:
                 wf_payload["step"] = _strip_step_manifests(step)
             self._emit("workflow_updated", wf_payload, run_id=ws["run_id"])
+            if step is not None and isinstance(res, dict) and res.get("merged"):
+                # Post-commit, outside any write transaction: rehash earlier approved steps' integrated scope.
+                # Advisory only; the merge already committed, so a failure here must not look like a failed merge.
+                try:
+                    stale = self.workflow.stale_completion_evidence(ws["run_id"], exclude={step["id"]})
+                except Exception:
+                    stale = []
+                if stale:
+                    res["stale_evidence_warning"] = {
+                        "steps": stale,
+                        "hint": (
+                            "After this merge the integrated PASS of these earlier approved steps is stale (a "
+                            "workspace step's integrated scope is the whole tree) and closeout will refuse it. "
+                            "Merge every remaining workspace first, then before closeout: "
+                            + stale_evidence_recovery(stale)
+                            + "."
+                        ),
+                    }
         return res
 
     def _handle_workspace_cleanup(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2292,6 +2378,10 @@ class RpcDispatcher:
             raise NotFoundError(f"Run not found: {run_id}")
         if run_pre["status"] != "active":
             raise WorkflowConflictError(f"Workflow run is not active: {run_id}")
+        if args.get("session_id") is not None:
+            # Fail fast before any workspace checkout; re-checked inside the transaction at binding time.
+            with self.db.read_connection() as rconn:
+                self._guard_session_bind_in_tx(rconn, str(args["session_id"]).strip(), run_id)
 
         prepared_ws: PreparedWorkspaceCheckout | None = None
         precreated_ws: dict[str, Any] | None = None
@@ -2771,9 +2861,11 @@ class RpcDispatcher:
                     (json.dumps(begun["snapshot"] | {"dispatch_workspace_id": resolved_ws_id}, ensure_ascii=False), begun["action_id"]),
                 )
 
-                # 7) Optional session_id binding
+                # 7) Optional session_id binding (same-root active-run guard as session_bind)
                 if args.get("session_id") is not None:
-                    self.db.upsert_session_binding(str(args["session_id"]).strip(), run_id)
+                    bind_session_id = str(args["session_id"]).strip()
+                    self._guard_session_bind_in_tx(conn, bind_session_id, run_id)
+                    self.db.upsert_session_binding(bind_session_id, run_id)
 
                 step = self.workflow.get_step(step["id"])
                 worker = self.db.get_worker_by_name(run_id, target_worker_name)
@@ -3564,9 +3656,22 @@ class RpcDispatcher:
 
         # Step 1: Read-only precheck of all step gates, acceptance criteria coverage, and merged workspace cleanliness.
         steps_by_id = {s["id"]: s for s in self.workflow.completion_steps(run_id)}
+        stale_steps: list[dict[str, Any]] = []
+        # One live scan per capture scope for this precheck; the commit transaction below re-validates afresh.
+        recaptures: dict[Any, Any] = {}
+
+        def _integrated_gate(step: dict[str, Any]) -> None:
+            # Stale integrated evidence still blocks; collect every stale step so the 409 names them all.
+            try:
+                self.workflow._valid_verification(step, "integrated", recaptures=recaptures)
+            except WorkflowConflictError as exc:
+                if not is_stale_evidence(exc):
+                    raise
+                stale_steps.append(step)
+
         for step in steps_by_id.values():
             if step["state"] == "done":
-                self.workflow._valid_verification(step, "integrated")
+                _integrated_gate(step)
             elif (step["state"] == "integrated_review" or
                     step["state"] == "ready_to_merge" and run["workflow_version"] == 5 and not step["workspace_id"]):
                 if step["handoff_required"]:
@@ -3577,15 +3682,23 @@ class RpcDispatcher:
                     try:
                         candidate = self.workflow._valid_verification(step, "candidate")
                     except StaleVerificationEvidence as exc:
-                        raise WorkflowConflictError(f"{exc}; request_verify for a fresh integrated review") from exc
+                        raise WorkflowConflictError(
+                            f"Step {step['step_key']} ({step['id']}): {exc}; request_verify for a fresh integrated review"
+                        ) from exc
                     if not self.workflow._reuse_eligible(step, candidate):
                         raise WorkflowConflictError("Candidate is not reusable; request_verify for integrated review")
                 else:
-                    self.workflow._valid_verification(step, "integrated")
+                    _integrated_gate(step)
             else:
                 raise WorkflowConflictError(
-                    f"Step {step['step_key']} is not ready for closeout (state={step['state']!r})"
+                    f"Step {step['step_key']} is not ready for closeout (state={step['state']!r}, "
+                    f"step_id={step['id']}, owner @{step['owner']}, verifier @{step['verifier']})"
                 )
+        if stale_steps:
+            # Read-only precheck (no write transaction): name every stale step, its drift and the exact recovery.
+            raise StaleVerificationEvidence(
+                stale_evidence_message(self.workflow.stale_entries(stale_steps, recaptures))
+            )
 
         covered = {criterion for step in steps_by_id.values() for criterion in step["criteria"]}
         if covered != set(packet["acceptance_criteria"]):
@@ -3726,19 +3839,73 @@ class RpcDispatcher:
             "residuals": residuals,
         }
 
+    def _guard_session_bind_in_tx(
+        self, conn: Any, session_id: str, run_id: str, on_active_session_run: str = "reject"
+    ) -> list[dict[str, Any]]:
+        """Apply run_create's same-session/same-root active-run guard before binding ``run_id``.
+
+        Rebinding a run the session already owns or is bound to, binding a non-active run, and
+        binding on another canonical project or execution root never conflict.  Raises the
+        run_create 409 by default; ``allow_parallel`` returns the tolerated runs instead.
+        """
+        row = conn.execute(
+            """
+            SELECT r.status, r.session_id, r.execution_root, p.root_path,
+                   COALESCE(p.canonical_project_id, p.id) AS canonical_project_id
+            FROM runs AS r JOIN projects AS p ON p.id = r.project_id WHERE r.id = ?;
+            """,
+            (run_id,),
+        ).fetchone()
+        if (
+            row is None
+            or row["status"] != "active"
+            or row["session_id"] == session_id
+            or conn.execute(
+                "SELECT 1 FROM session_run_bindings WHERE session_id = ? AND run_id = ?;", (session_id, run_id)
+            ).fetchone() is not None
+        ):
+            return []
+        eff_root = row["execution_root"] or row["root_path"]
+        conflicting = [
+            r
+            for r in self.db.find_active_session_runs_for_root_in_tx(
+                conn,
+                session_id=session_id,
+                canonical_project_id=row["canonical_project_id"],
+                normalized_root=_normalized_root(eff_root),
+            )
+            if r["id"] != run_id
+        ]
+        if conflicting and on_active_session_run != "allow_parallel":
+            raise _same_root_conflict_error(conn, session_id, eff_root, conflicting, bind_run_id=run_id)
+        return [_active_run_entry(conn, r) for r in conflicting]
+
     def _handle_session_bind(self, args: dict[str, Any]) -> dict[str, Any]:
         session_id = self._require_str(args, "session_id").strip()
         run_id = self._require_str(args, "run_id").strip()
-        binding = self.db.upsert_session_binding(
-            session_id,
-            run_id,
-            project_root=args.get("project_root"),
-        )
+        on_active_session_run = str(args.get("on_active_session_run") or "reject").strip()
+        if on_active_session_run not in {"reject", "allow_parallel"}:
+            raise ValueError(
+                f"Invalid on_active_session_run {on_active_session_run!r}; expected one of ['allow_parallel', 'reject']"
+            )
+        with self.db.transaction() as conn:
+            other_active_session_runs = self._guard_session_bind_in_tx(
+                conn, session_id, run_id, on_active_session_run
+            )
+            binding = self.db.upsert_session_binding(
+                session_id,
+                run_id,
+                project_root=args.get("project_root"),
+            )
         self._sync_run_agent_models(run_id)
         self._emit("session_updated", {"run_id": run_id, "session_id": session_id}, run_id=run_id)
-        return {"bound": True, **binding}
+        result = {"bound": True, **binding}
+        if other_active_session_runs:
+            result["other_active_session_runs"] = other_active_session_runs
+        return result
 
     def _handle_session_hook_check(self, args: dict[str, Any]) -> dict[str, Any]:
+        hook_started = time.monotonic()
         empty = {
             "bound": False,
             "run_id": None,
@@ -3819,7 +3986,7 @@ class RpcDispatcher:
             # A passive turn uses only its attribution; the hook emits no resume context.
             if invoked is False:
                 return {**empty, "bound": True, "run_id": run["id"], "project_root": binding["project_root"]}
-            return self._session_run_hook_result(args, binding, run, check_stop=False)
+            return self._session_run_hook_result(args, binding, run, check_stop=False, hook_started=hook_started)
 
         turn_id = _clean_opt_str(args.get("turn_id"))
         if turn_id and event_name in {"stop", "postcompact", "sessionstart"}:
@@ -3876,16 +4043,19 @@ class RpcDispatcher:
 
         if event_name != "stop":
             binding, run, _, _ = matching[0]
-            return self._session_run_hook_result(args, binding, run, check_stop=False)
+            return self._session_run_hook_result(args, binding, run, check_stop=False, hook_started=hook_started)
 
         first = None
         for binding, run, in_subagent_workspace, _ in matching:
-            result = self._session_run_hook_result(args, binding, run, check_stop=not in_subagent_workspace)
+            result = self._session_run_hook_result(
+                args, binding, run, check_stop=not in_subagent_workspace, hook_started=hook_started
+            )
             if result["should_block_stop"]:
                 if args.get("mark_stop_blocked") is False:
                     return result
-                # Another Stop request may have marked the same binding while we read the board.
-                with self.db.transaction():
+                if time.monotonic() - hook_started >= 1.05:
+                    # Client hook timeout (1.2s default) may already have elapsed; do not consume
+                    # last_stop_blocked_key so the next Stop hook still delivers the reminder.
                     current = self.db.get_session_binding(session_id, run["id"])
                     current_run = self.db.get_run(run["id"])
                     if (
@@ -3894,16 +4064,145 @@ class RpcDispatcher:
                         and current_run["status"] == "active"
                         and current["last_stop_blocked_key"] != result["blocked_key"]
                     ):
-                        self.db.update_session_stop_blocked_key(session_id, result["blocked_key"], run_id=run["id"])
                         return result
-                result.update(should_block_stop=False, stop_reason="")
+                    result.update(should_block_stop=False, stop_reason="")
+                else:
+                    # Another Stop request may have marked the same binding while we read the board.
+                    with self.db.transaction():
+                        current = self.db.get_session_binding(session_id, run["id"])
+                        current_run = self.db.get_run(run["id"])
+                        if (
+                            current is not None
+                            and current_run is not None
+                            and current_run["status"] == "active"
+                            and current["last_stop_blocked_key"] != result["blocked_key"]
+                        ):
+                            if time.monotonic() - hook_started < 1.05:
+                                self.db.update_session_stop_blocked_key(
+                                    session_id, result["blocked_key"], run_id=run["id"]
+                                )
+                            return result
+                    result.update(should_block_stop=False, stop_reason="")
             if first is None:
                 first = result
         return first
 
+    # Classifier blockers for a bound agent that looks gone while its step's work is unsubmitted.
+    _STUCK_CAUSES = {"observe_host": "heartbeat_expired", "idle_incomplete": "observed_idle"}
+
+    @classmethod
+    def _stuck_steps(
+        cls,
+        progress: dict[str, Any],
+        steps: list[dict[str, Any]],
+        workers: list[dict[str, Any]],
+        active_inbox_rows: list[dict[str, Any]],
+        *,
+        wake_epochs: dict[tuple[str, str | None], float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Steps stuck on an unresponsive bound agent, only when nothing else blocks the run.
+
+        Expired heartbeat (host_unknown) or a current idle/interrupted/ended host observation, never a
+        human decision: any other blocker (stopped worker, exhausted budget, reconciliation) yields [].
+        """
+        blockers = progress.get("blockers") or []
+        by_step = {s["id"]: s for s in steps}
+        by_name = {w["name"]: w for w in workers}
+        stuck: list[dict[str, Any]] = []
+        for blocker in blockers:
+            step = by_step.get(blocker.get("step_id"))
+            worker = by_name.get(blocker.get("worker"))
+            if step is None or worker is None or worker["status"] in {"stopped", "killed"}:
+                return []
+            if blocker["kind"] in cls._STUCK_CAUSES:
+                cause = cls._STUCK_CAUSES[blocker["kind"]]
+            elif blocker["kind"] == "user_decision":
+                # With the worker not stopped, this is the "native agent ended" observation.
+                cause = "observed_ended"
+            else:
+                return []
+            checkpoint = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+            role = "owner" if worker["name"] == step["owner"] else "verifier"
+            bound_agent_id = step.get(f"{role}_agent_id") or worker.get("agent_id")
+            base_epoch = (
+                checkpoint.get("owner_last_dispatch_at", step.get("created_at", 0))
+                if role == "owner"
+                else checkpoint.get("state_entered_at", step.get("created_at", 0))
+            )
+            wake_epoch = (wake_epochs or {}).get((worker["name"], bound_agent_id), 0)
+            dispatch_epoch = max(
+                base_epoch if base_epoch is not None else 0,
+                wake_epoch if wake_epoch is not None else 0,
+            )
+            native_obs = checkpoint.get("native_observations")
+            obs = (
+                native_obs.get(bound_agent_id)
+                if isinstance(native_obs, dict) and bound_agent_id
+                else None
+            )
+            acknowledged_running = bool(
+                cause == "heartbeat_expired"
+                and isinstance(obs, dict)
+                and obs.get("state") == "running"
+                and (obs.get("observed_at") or 0) >= dispatch_epoch
+            )
+            entry: dict[str, Any] = {
+                "step_id": step["id"],
+                "step_key": step["step_key"],
+                "state": step["state"],
+                "revision": blocker.get("revision", step["revision"]),
+                "attempt": blocker.get("attempt", step["attempt"]),
+                "worker": worker["name"],
+                "role": role,
+                "worker_status": worker["status"],
+                "heartbeat_age_sec": int(worker.get("heartbeat_age_sec") or 0),
+                "cause": cause,
+                "dispatch_epoch": dispatch_epoch,
+                "message_ids": [
+                    m["id"] for m in active_inbox_rows
+                    if m["step_id"] == step["id"] and m["recipient"] == worker["name"]
+                ],
+            }
+            if acknowledged_running:
+                entry["acknowledged_running"] = True
+            stuck.append(entry)
+        return stuck
+
+    @staticmethod
+    def _stuck_stop_reason(run_id: str, stuck: list[dict[str, Any]]) -> str:
+        causes = {
+            "heartbeat_expired": "心跳已超时 {age}s，宿主状态未知",
+            "observed_idle": "宿主观测为空闲/中断，尚未提交",
+            "observed_ended": "宿主观测为已结束，尚未提交",
+        }
+        names = "；".join(
+            f"{e['step_key']}({e['state']}, step_id=\"{e['step_id']}\") @{e['worker']} "
+            + causes[e["cause"]].format(age=e["heartbeat_age_sec"])
+            for e in stuck
+        )
+        roles = {e["role"] for e in stuck}
+        submit = " / ".join(
+            tool for role, tool in (("owner", 'workflow_author_turn(phase="submit")'),
+                                    ("verifier", 'workflow_verifier_turn(phase="record")'))
+            if role in roles
+        )
+        return (
+            f"Run {run_id} 有步骤卡住：{names}。先用 list_agents / wait_agent 观测宿主，再 "
+            "workflow_step_advance(action=\"observe\") 记录；若子代理仍在运行，等待或 send_message 催其 "
+            f"{submit}；若已结束，用 followup_task 在原线程重新派发该步骤（不换人）；若放弃这项工作，确认成员已停止后用 "
+            "run_update(status=\"archived\") 归档。不要在同一目录新开 run 绕过。"
+        )
+
     def _session_run_hook_result(
-        self, args: dict[str, Any], binding: dict[str, Any], run: dict[str, Any], *, check_stop: bool,
+        self,
+        args: dict[str, Any],
+        binding: dict[str, Any],
+        run: dict[str, Any],
+        *,
+        check_stop: bool,
+        hook_started: float | None = None,
     ) -> dict[str, Any]:
+        started = time.monotonic() if hook_started is None else hook_started
         run_id = run["id"]
         status_compact = self.board.board_status(run_id, compact=True)
         pkt = status_compact.get("latest_task_packet")
@@ -3926,21 +4225,15 @@ class RpcDispatcher:
         readiness = status_compact.get("plan_readiness") or {}
         uncovered_criteria = list(readiness.get("uncovered_criteria") or [])
         all_steps_done = bool(wf["steps"]) and all(s["state"] == "done" for s in wf["steps"])
-        awaiting_closeout = all_steps_done and not uncovered_criteria and run["status"] == "active"
+        closeout_due = all_steps_done and not uncovered_criteria and run["status"] == "active"
+        # Rehash only once every step is done: a later whole-tree merge can leave earlier PASSes stale.
+        stale_evidence = (
+            self.workflow.stale_completion_evidence(run_id, deadline=started + 0.55)
+            if closeout_due
+            else []
+        )
+        awaiting_closeout = closeout_due and not stale_evidence
         all_steps_done_with_uncovered = all_steps_done and bool(uncovered_criteria) and run["status"] == "active"
-
-        resume_parts = [
-            f"[tri-orchestrator] run={run_id} mode={run['mode']} wf=v{run['workflow_version']} pkt=v{pkt_ver} status={p_cls}",
-            f"steps_pending={','.join(unfinished) if unfinished else 'none'}",
-            f"next_actions({len(next_acts)})={'; '.join(next_summaries) if next_summaries else 'none'}",
-        ]
-        if all_steps_done_with_uncovered:
-            resume_parts.append(f"uncovered_criteria={len(uncovered_criteria)}")
-        if native.get("needs_reconciliation_count"):
-            resume_parts.append(f"needs_reconciliation={native['needs_reconciliation_count']}")
-        resume_text = " | ".join(resume_parts)
-        if len(resume_text) > 800:
-            resume_text = resume_text[:797] + "..."
 
         with self.db.read_connection() as conn:
             active_inbox_rows = [
@@ -3957,6 +4250,79 @@ class RpcDispatcher:
                     (run_id,),
                 ).fetchall()
             ]
+            native_wake_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT recipient, snapshot_json, history_json FROM native_actions "
+                    "WHERE run_id=? AND source_type!='control' AND status IN ('invoking','confirmed')",
+                    (run_id,),
+                ).fetchall()
+            ]
+        wake_epochs: dict[tuple[str, str | None], float] = {}
+        for wake in native_wake_rows:
+            snap = json.loads(wake["snapshot_json"] or "{}")
+            wake_binding = (wake["recipient"], snap.get("agent_id") or snap.get("pending_agent_path"))
+            for event in json.loads(wake["history_json"] or "[]"):
+                if event.get("operation") == "begin" and "at" in event:
+                    wake_epochs[wake_binding] = max(wake_epochs.get(wake_binding, 0), event["at"])
+        workers = status_compact.get("workers", [])
+        stuck_steps = (
+            self._stuck_steps(
+                progress,
+                wf["steps"],
+                workers,
+                active_inbox_rows,
+                wake_epochs=wake_epochs,
+            )
+            if run["status"] == "active"
+            else []
+        )
+
+        resume_parts = [
+            f"[tri-orchestrator] run={run_id} mode={run['mode']} wf=v{run['workflow_version']} pkt=v{pkt_ver} status={p_cls}",
+            f"steps_pending={','.join(unfinished) if unfinished else 'none'}",
+            f"next_actions({len(next_acts)})={'; '.join(next_summaries) if next_summaries else 'none'}",
+        ]
+        if all_steps_done_with_uncovered:
+            resume_parts.append(f"uncovered_criteria={len(uncovered_criteria)}")
+        if stale_evidence:
+            workers_by_name = {w["name"]: w for w in workers}
+            steps_by_id = {s["id"]: s for s in wf["steps"]}
+            paused_stale_workers: list[str] = []
+            seen_paused: set[str] = set()
+            for entry in stale_evidence:
+                step_info = steps_by_id.get(entry["step_id"])
+                candidates = (
+                    (entry.get("verifier"), step_info.get("owner"))
+                    if step_info is not None
+                    else (entry.get("verifier"),)
+                )
+                for worker_name in candidates:
+                    if not worker_name or worker_name in seen_paused:
+                        continue
+                    w_info = workers_by_name.get(worker_name)
+                    if w_info is not None and w_info.get("status") in {"stopped", "killed"}:
+                        seen_paused.add(worker_name)
+                        paused_stale_workers.append(worker_name)
+            if paused_stale_workers:
+                resume_parts.append(
+                    f"stale_evidence={','.join(e['step_key'] for e in stale_evidence)}"
+                    f"(paused_workers={','.join(paused_stale_workers)}; human decision needed)"
+                )
+            else:
+                resume_parts.append(
+                    f"stale_evidence={','.join(e['step_key'] for e in stale_evidence)}(reverify+fresh integrated PASS)"
+                )
+        if stuck_steps:
+            resume_parts.append(
+                f"stuck={','.join(e['step_key'] + '@' + e['worker'] + '(' + e['cause'] + ')' for e in stuck_steps)}"
+                "(observe host; wait/nudge, followup_task same agent, or archive)"
+            )
+        if native.get("needs_reconciliation_count"):
+            resume_parts.append(f"needs_reconciliation={native['needs_reconciliation_count']}")
+        resume_text = " | ".join(resume_parts)
+        if len(resume_text) > 800:
+            resume_text = resume_text[:797] + "..."
 
         latest_seq = status_compact["latest_seq"]
         summary_fp = native_digest(
@@ -3968,8 +4334,27 @@ class RpcDispatcher:
                 uncovered_criteria,
                 p_cls,
             ]
+            + ([[e["step_id"] for e in stale_evidence]] if stale_evidence else [])
         )[:16]
         blocked_key = f"{run_id}:{latest_seq}:{summary_fp}"
+        if stuck_steps:
+            # One Stop block per stuck episode: unrelated board chatter (e.g. the watchdog's heartbeat
+            # hint) and observe() revision bumps must not re-arm it; a step transition, new dispatch/wake
+            # epoch, inbox change, or new cause does.
+            blocked_key = f"{run_id}:stuck:" + native_digest(
+                [
+                    [
+                        e["step_id"],
+                        e["state"],
+                        e["attempt"],
+                        e["worker"],
+                        e["dispatch_epoch"],
+                        e["message_ids"],
+                        e["cause"],
+                    ]
+                    for e in stuck_steps
+                ]
+            )[:16]
 
         should_block = False
         stop_reason = ""
@@ -3980,7 +4365,7 @@ class RpcDispatcher:
                 c["status"] == "pending" for c in status_compact.get("control_requests", [])
             )
             has_paused_workers = any(
-                w["status"] in {"stopped", "killed"} for w in status_compact.get("workers", [])
+                w["status"] in {"stopped", "killed"} for w in workers
             )
             effective_paused_workers = has_paused_workers and not awaiting_closeout
             hard_blocker_classes = {
@@ -4050,7 +4435,20 @@ class RpcDispatcher:
                             f"integrated_review -> {step_info['step_key']}: 等待派发集成验收 (@{verifier_name})"
                         )
 
-            if awaiting_closeout:
+            if stale_evidence:
+                # All steps are done but closeout would 409: name every step to reopen instead of "等待 closeout".
+                # Step keys lead, so the stop reason names them all even when the tail is truncated.
+                targets = "; ".join(
+                    f"{e['step_key']}: step_id=\"{e['step_id']}\", expected_revision={e['revision']}"
+                    for e in stale_evidence
+                )
+                actionable_transitions.append(
+                    f"reverify -> {', '.join(e['step_key'] for e in stale_evidence)}: "
+                    "后续合入改动了整树集成范围，其集成 PASS 已过期；逐个 workflow_step_advance(action=\"reverify\")，"
+                    "再 request_verify 由原验收者重做 scope=\"integrated\" PASS，然后 workflow_closeout_run"
+                    f"（{targets}）"
+                )
+            elif awaiting_closeout:
                 actionable_transitions.append(
                     "workflow_closeout_run -> 所有步骤已完成，等待 closeout 收尾"
                 )
@@ -4093,6 +4491,26 @@ class RpcDispatcher:
                     f"Run {run_id} 仍有 {action_count} 项无阻塞待办动作（如 {act_desc[:240]}），"
                     "请按契约继续推进或明确说明阻塞原因。"
                 )
+            elif (
+                # host_unknown / no_progress / user_decision stay hard blockers for the generic path: heartbeat
+                # expiry is not proof of death and a slow author must not be nagged. A step whose bound agent
+                # looks gone would otherwise keep the run active forever, so name it once per stuck episode
+                # (stuck blocked_key) when no human-gated blocker is present; the coordinator can observe the
+                # host, wait, wake the same agent or archive, and the next Stop passes.
+                any(not e.get("acknowledged_running") for e in stuck_steps)
+                and run["status"] == "active"
+                and not stop_hook_active
+                and binding.get("last_stop_blocked_key") != blocked_key
+                and not has_pending_controls
+                and not effective_paused_workers
+                and not native.get("needs_reconciliation_count")
+                and not native.get("needs_clarification")
+                and not any(s["state"] in {"needs_decision", "reconciliation_required"} for s in wf["steps"])
+            ):
+                should_block = True
+                stop_reason = self._stuck_stop_reason(
+                    run_id, [e for e in stuck_steps if not e.get("acknowledged_running")]
+                )
 
         return {
             "bound": True,
@@ -4105,4 +4523,6 @@ class RpcDispatcher:
             "progress_classification": p_cls,
             "run_status": run["status"],
             "awaiting_closeout": awaiting_closeout,
+            "stale_evidence": stale_evidence,
+            "stuck_steps": stuck_steps,
         }

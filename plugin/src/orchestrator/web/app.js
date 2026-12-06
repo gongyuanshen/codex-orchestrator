@@ -359,6 +359,61 @@
     return WORKER_STATUS_LABELS[key] || (status ? String(status) : '状态未记录');
   }
 
+  // 任务已结束时仍登记为执行中/待命的成员只是登记残留，不代表宿主子代理仍在运行。
+  const LEFTOVER_WORKER_STATUS_LABELS = {
+    working: '残留：执行中（待核实）',
+    waiting: '残留：待命',
+  };
+  const LEFTOVER_GRAPH_STATUS_LABELS = {
+    working: '残留：执行中',
+    waiting: '残留：待命',
+  };
+
+  function isRunEnded() {
+    return ['completed', 'archived', 'failed'].includes(String(state.run?.status || '').toLowerCase());
+  }
+
+  function isLeftoverWorker(worker) {
+    return isRunEnded() && Object.hasOwn(LEFTOVER_WORKER_STATUS_LABELS, String(worker?.status || '').toLowerCase());
+  }
+
+  function labelMemberStatus(status) {
+    return isLeftoverWorker({ status })
+      ? LEFTOVER_WORKER_STATUS_LABELS[String(status).toLowerCase()]
+      : labelWorkerStatus(status);
+  }
+
+  function labelGraphMemberStatus(status) {
+    return isLeftoverWorker({ status })
+      ? LEFTOVER_GRAPH_STATUS_LABELS[String(status).toLowerCase()]
+      : labelWorkerStatus(status);
+  }
+
+  function truncateVisual(text, maxUnits) {
+    const str = String(text || '');
+    const unitOf = (ch) => (ch.codePointAt(0) > 0xff ? 2 : 1);
+    let total = 0;
+    for (const ch of str) total += unitOf(ch);
+    if (total <= maxUnits) return str;
+    let used = 0;
+    let out = '';
+    const budget = Math.max(2, maxUnits - 2);
+    for (const ch of str) {
+      const w = unitOf(ch);
+      if (used + w > budget) break;
+      used += w;
+      out += ch;
+    }
+    return `${out}…`;
+  }
+
+  function renderMemberStatusPill(status, stalled) {
+    if (isLeftoverWorker({ status })) {
+      return `<span class="pill-badge tint-warning leftover-status" title="任务已结束，登记未收尾；不代表宿主仍在运行">${escapeHtml(labelMemberStatus(status))}</span>`;
+    }
+    return `<span class="pill-badge ${getWorkerStatusTone(status, stalled)}">登记：${escapeHtml(labelWorkerStatus(status))}</span>`;
+  }
+
   function labelRole(role) {
     const key = String(role || '').toLowerCase();
     return ROLE_LABELS[key] || (role && key !== 'unknown' ? `职责未知（${role}）` : '职责未知');
@@ -2145,6 +2200,8 @@
       renderAll();
       return;
     }
+    const prevEnded = isRunEnded();
+    const prevStatus = String(state.run?.status || '').toLowerCase();
     state.run = { ...(state.run || {}), ...updatedRun };
     const idx = state.runs.findIndex((r) => String(r.id) === String(updatedRun.id));
     if (idx >= 0) {
@@ -2153,6 +2210,12 @@
     renderRunSelector();
     updateTopRunControls();
     renderOverview();
+    const nextStatus = String(state.run?.status || '').toLowerCase();
+    if (prevEnded !== isRunEnded() || prevStatus !== nextStatus) {
+      renderWorkers();
+      renderGraph();
+      renderInspector();
+    }
   }
 
   function handleStallHint(data, runId) {
@@ -3197,6 +3260,8 @@
     if (tabName !== 'graph') stopGraphReplay();
     if (tabName === 'board' && state.autoScroll) {
       scrollFeedToBottom();
+    } else if (tabName === 'members') {
+      renderWorkers();
     } else if (tabName === 'graph') {
       renderGraph();
     }
@@ -3451,7 +3516,7 @@
               <span class="member-name">@${escapeHtml(normalizeHandle(w.name))}</span>
               <span class="member-role">${escapeHtml(labelRole(role))}</span>
               ${modelBadge}
-              <span class="pill-badge ${getWorkerStatusTone(status, false)}">登记：${escapeHtml(labelWorkerStatus(status))}</span>
+              ${renderMemberStatusPill(status, false)}
               ${stalled ? '<span class="pill-badge tint-danger">心跳超时告警</span>' : ''}
             </div>
             <p class="member-responsibility">${escapeHtml(roleResponsibility(role))}</p>
@@ -3477,6 +3542,19 @@
         </div>
       </button>
       ${subTree}
+      </div>
+    `;
+  }
+
+  // 已结束任务的执行中/待命成员不是活跃成员：单独分组，提示核实后标记已停止。
+  function renderLeftoverMembersBlock(workers) {
+    return `
+      <div class="member-group-block is-leftover">
+        <div class="member-group-label tabular">任务已结束 · 登记未收尾 ${workers.length}</div>
+        <p class="leftover-note">任务${escapeHtml(labelRunStatus(state.run?.status))}，以下成员仍登记为执行中 / 待命：这只是登记残留，不代表宿主子代理仍在运行。核实宿主已结束后，可在检查器中「标记已停止」——仅更新登记记录，不终止任何宿主进程，工作区文件保留。</p>
+        <div class="member-list-card is-leftover" role="list">
+          ${workers.map(renderMemberRow).join('')}
+        </div>
       </div>
     `;
   }
@@ -3515,7 +3593,7 @@
     activeWorkers.sort(activeSort);
 
     const blocks = [];
-    blocks.push(`
+    blocks.push(isRunEnded() && activeWorkers.length > 0 ? renderLeftoverMembersBlock(activeWorkers) : `
       <div class="member-group-block">
         <div class="member-group-label tabular">登记为执行中 / 待命 · ${activeWorkers.length}</div>
         <div class="member-list-card" ${activeWorkers.length > 0 ? 'role="list"' : ''}>
@@ -3867,7 +3945,8 @@
     const labels = { running: '执行中', active: '执行中', idle: '空闲', completed: '本轮结束', interrupted: '已中断', stopped: '已暂停', killed: '已终止', errored: '错误' };
     const stale = Date.now() - timestamp > 30000;
     const iso = new Date(timestamp).toISOString();
-    return `最近观察：${escapeHtml(labels[observation.state] || observation.state)}${stale ? ' · 已过期' : ''}<time datetime="${escapeHtml(iso)}">${escapeHtml(new Date(timestamp).toLocaleString('zh-CN', { hour12: false }))}</time>`;
+    // 任务结束后旧观察只是历史快照，不能当作宿主仍在执行。
+    return `最近观察：${escapeHtml(labels[observation.state] || observation.state)}${stale ? ' · 已过期' : ''}${isRunEnded() ? ' · 任务已结束' : ''}<time datetime="${escapeHtml(iso)}">${escapeHtml(new Date(timestamp).toLocaleString('zh-CN', { hour12: false }))}</time>`;
   }
 
   function renderHostObservation(worker) {
@@ -3883,7 +3962,6 @@
   }
 
   function renderOverviewMember(w) {
-    const statusTone = getWorkerStatusTone(w.status, isWorkerStalled(w));
     const modelBadge = renderModelBadge(w.model, w.reasoning_effort, {
       source: w.model_source || (w.model ? 'snapshot' : null),
       provider: w.model_provider,
@@ -3896,7 +3974,7 @@
     const btn = `          <button type="button" class="overview-member" data-worker-id="${escapeHtml(w.id)}">
             <span class="overview-member-role">${renderRoleBadge(w.role, false)}<span>${escapeHtml(labelRole(w.role))}<small>@${escapeHtml(w.name)}</small></span></span>
             <span class="overview-member-work"><span>${escapeHtml(roleResponsibility(w.role))}</span><span class="overview-current-task">最近登记工作：${escapeHtml(w.current_task || '尚未记录')}</span></span>
-            <span class="overview-member-state">${modelBadge}${renderEffortPlanChip(w)}<span class="pill-badge ${statusTone}">登记：${escapeHtml(labelWorkerStatus(w.status))}</span>${renderHostObservation(w)}</span>
+            <span class="overview-member-state">${modelBadge}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, isWorkerStalled(w))}${renderHostObservation(w)}</span>
           </button>`;
     return subTree ? `<div class="overview-member-wrap">${btn}${subTree}</div>` : btn;
   }
@@ -3942,7 +4020,7 @@
     </section>`;
   }
 
-  function renderOverviewKpiStrip(run, current, retired) {
+  function renderOverviewKpiStrip(run, current, retired, leftover = []) {
     const workflowBlockers = state.workflow?.blockers?.length || 0;
     const progressBlockers = state.progressStatus?.blockers?.length || 0;
     const inboxBlocking = state.inbox?.blocking_count || 0;
@@ -3968,9 +4046,9 @@
           <div class="kpi-sub">门禁阻塞 ${workflowBlockers} · 未处置任务 ${inboxBlocking}</div>
         </div>
         <div class="kpi-card ${stalledCount > 0 ? 'is-danger' : ''}">
-          <div class="kpi-label"><span>活跃代理 / 成员</span><span class="chip-tag ${stalledCount > 0 ? 'tint-danger' : 'tint-primary'}">${stalledCount > 0 ? `${stalledCount} 停滞` : '心跳正常'}</span></div>
+          <div class="kpi-label"><span>活跃代理 / 成员</span>${leftover.length > 0 ? `<span class="chip-tag tint-warning">${leftover.length} 名登记未收尾</span>` : `<span class="chip-tag ${stalledCount > 0 ? 'tint-danger' : 'tint-primary'}">${stalledCount > 0 ? `${stalledCount} 停滞` : '心跳正常'}</span>`}</div>
           <div class="kpi-value">${workingCount} 执行 · ${waitingCount} 待命</div>
-          <div class="kpi-sub">共 ${state.workers.length} 名登记（已暂停/终止 ${retired.length}）</div>
+          <div class="kpi-sub">共 ${state.workers.length} 名登记（已暂停/终止 ${retired.length}${leftover.length > 0 ? ` · 任务已结束、登记未收尾 ${leftover.length}` : ''}）</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label"><span>协作消息与验收</span><span class="chip-tag tint-cyan">实时板</span></div>
@@ -4010,7 +4088,9 @@
     const executionRoot = run.execution_root && pathKey(run.execution_root) !== pathKey(projectRoot || '') ? run.execution_root : '';
     const recent = state.messages.slice(-6).reverse();
     const retired = state.workers.filter((w) => ['stopped', 'killed'].includes(w.status));
-    const current = state.workers.filter((w) => !['stopped', 'killed'].includes(w.status));
+    // 已结束任务里仍登记为执行中/待命的成员单列为残留，不计入执行/待命。
+    const leftover = state.workers.filter(isLeftoverWorker);
+    const current = state.workers.filter((w) => !['stopped', 'killed'].includes(w.status) && !leftover.includes(w));
     const rm = resolveRunModels(run);
     const hasSessionOverview = Boolean(
       run.session_id || run.trigger_prompt || executionRoot ||
@@ -4043,7 +4123,7 @@
       : '';
     const counts = new Map();
     for (const worker of state.workers) {
-      const label = labelWorkerStatus(worker.status);
+      const label = isLeftoverWorker(worker) ? '登记未收尾' : labelWorkerStatus(worker.status);
       counts.set(label, (counts.get(label) || 0) + 1);
     }
     el.overviewContent.innerHTML = `
@@ -4057,7 +4137,7 @@
         ${run.trigger_prompt ? `<p class="session-overview-detail"><strong>触发原话</strong> ${escapeHtml(run.trigger_prompt)}</p>` : ''}
         ${executionRoot ? `<p class="session-overview-detail"><strong>执行目录</strong> <span class="mono">${escapeHtml(executionRoot)}</span></p>` : ''}
       </div>` : ''}
-      ${renderOverviewKpiStrip(run, current, retired)}
+      ${renderOverviewKpiStrip(run, current, retired, leftover)}
       <section class="overview-section overview-task">
         <h2>任务概况 <span class="pill-badge ${getModeTone(run.mode)}">${escapeHtml(labelMode(run.mode))}</span> <span class="pill-badge ${getRunStatusTone(run.status)}">${escapeHtml(labelRunStatus(run.status))}</span></h2>
         <details class="overview-goal-details" data-overview-detail="goal" ${state.overviewExpanded.has('goal') ? 'open' : ''}>
@@ -4074,7 +4154,8 @@
       <div class="overview-columns">
       <section class="overview-section">
         <div class="overview-section-heading"><h2>成员分工</h2><button type="button" class="btn btn-accent btn-xs" data-view="members">查看任务包与全部成员</button></div>
-        <div class="overview-members">${current.length ? current.map(renderOverviewMember).join('') : '<p class="muted-caption">没有登记为执行中或待命的成员。</p>'}</div>
+        <div class="overview-members">${current.length ? current.map(renderOverviewMember).join('') : leftover.length ? '' : '<p class="muted-caption">没有登记为执行中或待命的成员。</p>'}</div>
+        ${leftover.length ? `<div class="leftover-members" role="group" aria-label="任务已结束、登记未收尾的成员"><p class="member-group-label tabular">任务已结束 · 登记未收尾 ${leftover.length}</p><p class="leftover-note">这些成员只是登记残留，不代表宿主仍在运行；核实后可在成员检查器中「标记已停止」（仅更新登记）。</p>${leftover.map(renderOverviewMember).join('')}</div>` : ''}
         ${retired.length ? `<details class="retired-members" data-overview-detail="retired" ${state.overviewExpanded.has('retired') ? 'open' : ''}><summary>已暂停 / 终止成员（${retired.length}）</summary>${retired.map(renderOverviewMember).join('')}</details>` : ''}
         ${state.sessionSubagents.length ? `<details class="retired-members unregistered-subagents-wrap" data-overview-detail="session-subagents" ${state.overviewExpanded.has('session-subagents') ? 'open' : ''}><summary>主会话未登记原生子代理（${state.sessionSubagents.length}）</summary>${renderSubagentTree(state.sessionSubagents, true)}</details>` : ''}
       </section>
@@ -4697,7 +4778,7 @@
           : (node.isHelper ? subagentDisplayLabel(node.helper) : `@${node.id}`);
         const statusStr = node.isHelper
           ? (node.helper?.edge_status || node.status ? ` · ${node.helper?.edge_status || node.status}` : '')
-          : (node.worker ? ` · ${labelWorkerStatus(node.status)}` : '');
+          : (node.worker ? ` · ${labelMemberStatus(node.status)}` : '');
         const roleLabel = node.isHelper
           ? `L${node.depth || 2} 辅助 · ${labelSubagentRole(node.helper?.agent_role || node.role)}`
           : labelRole(node.role);
@@ -4851,7 +4932,11 @@
           : displayTitle;
         const subText = node.isHelper
           ? `L${node.depth || 2} 辅助 · ${labelSubagentRole(node.helper?.agent_role || node.role)}`
-          : (node.worker ? `${labelRole(node.role)} · ${labelWorkerStatus(node.status)}` : labelRole(node.role));
+          : (node.worker ? `${labelRole(node.role)} · ${labelMemberStatus(node.status)}` : labelRole(node.role));
+        const compactSubText = node.isHelper
+          ? subText
+          : (node.worker ? `${labelRole(node.role)} · ${labelGraphMemberStatus(node.status)}` : labelRole(node.role));
+        const displaySubText = truncateVisual(compactSubText, 25);
         const modelLine = formatModelText(node.model, node.reasoning_effort);
         const truncModel = modelLine.length > 21 ? `${modelLine.slice(0, 20)}…` : modelLine;
         const ariaLabel = modelLine ? `${displayTitle} ${subText} ${modelLine}` : `${displayTitle} ${subText}`;
@@ -4878,7 +4963,7 @@
               stroke-width="${isSelected ? '2.2' : '1.5'}"
             ></rect>
             <text x="${box.x.toFixed(1)}" y="${(box.y - 11).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--text-primary)" class="${node.id === 'coordinator' ? '' : 'mono'}">${escapeHtml(truncatedTitle)}</text>
-            <text x="${box.x.toFixed(1)}" y="${(box.y + 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${escapeHtml(subText)}</text>
+            <text x="${box.x.toFixed(1)}" y="${(box.y + 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${escapeHtml(displaySubText)}</text>
             <text x="${box.x.toFixed(1)}" y="${(box.y + 20).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="${modelLine ? 'var(--link)' : 'var(--text-muted)'}" class="mono">${escapeHtml(truncModel || '模型未观测')}</text>
           </g>
         `;
@@ -5102,6 +5187,64 @@
       ${requests.map((item) => `<div class="actions-note">${escapeHtml(item.requested_status === 'stopped' ? '请求暂停' : '请求结束任务')} · ${escapeHtml(labels[item.status])}<div>${escapeHtml(item.result || '')}</div></div>`).join('')}</div>`;
   }
 
+  // 已结束任务的残留成员：无协调者可回执控制请求，只能由人工核实后把登记改为已停止。
+  function renderLeftoverControl(worker) {
+    if (!isLeftoverWorker(worker)) return '';
+    return `<div class="inspector-section leftover-control">
+      <div class="inspector-section-head">
+        <span class="inspector-section-title">任务已结束 · 登记未收尾</span>
+        ${renderMemberStatusPill(worker.status, false)}
+      </div>
+      <div class="actions-note">任务${escapeHtml(labelRunStatus(state.run?.status))}，该成员仍登记为「${escapeHtml(labelWorkerStatus(worker.status))}」，宿主子代理可能早已结束。核实宿主确已结束后可标记为已停止：只更新登记记录并在消息板留痕，不会中断或终止任何宿主进程；工作区文件保留，清理仍受安全守卫保护。</div>
+      <div class="actions-grid">
+        <button type="button" class="btn btn-warning" data-action="mark-ended-stopped" data-worker-id="${escapeHtml(worker.id)}" ${state.actionBusy ? 'disabled' : ''}>标记已停止</button>
+      </div>
+    </div>`;
+  }
+
+  async function markEndedRunWorkerStopped(workerId) {
+    const version = state.contextVersion;
+    const worker = state.workers.find((w) => String(w.id) === String(workerId));
+    if (!worker || !isLeftoverWorker(worker) || state.actionBusy) return;
+    const age = getHeartbeatAgeSec(worker.last_heartbeat_at);
+    const ok = window.confirm(`确认将 @${normalizeHandle(worker.name)} 标记为已停止？
+
+任务${labelRunStatus(state.run?.status)}，该成员仍登记为「${labelWorkerStatus(worker.status)}」（最近心跳：${formatAge(age)}）。
+此操作只更新编排登记记录并在消息板留痕，不会中断或终止任何宿主进程或子代理；工作区文件全部保留。
+请先确认宿主子代理确已结束。`);
+    if (!ok) return;
+    state.actionBusy = true;
+    renderInspector();
+    try {
+      const resp = await apiRequest(`/api/workers/${encodeURIComponent(workerId)}/status`, {
+        method: 'POST',
+        body: JSON.stringify({
+          status: 'stopped',
+          confirm: true,
+          expected_updated_at: worker.updated_at ?? null,
+          reason: '控制台人工确认：任务已结束，宿主子代理已不在运行',
+        }),
+      });
+      if (version !== state.contextVersion) return;
+      if (resp?.ok !== true || resp.record_only !== true || String(resp.worker?.id) !== String(workerId) || resp.worker.status !== 'stopped') {
+        throw new Error('响应格式错误：未确认成员登记已改为已停止');
+      }
+      upsertWorker(resp.worker);
+      showToast('已标记为已停止', '仅更新了登记记录；宿主进程未受影响，工作区文件保留。', 'success', 4000);
+    } catch (err) {
+      if (version !== state.contextVersion) return;
+      const conflict = err.status === 409;
+      showToast(conflict ? '标记被拒绝：登记已变化' : '标记已停止失败', err.message, conflict ? 'warning' : 'error', 6000);
+      if (conflict && state.selectedRunId) void refreshSnapshot(state.selectedRunId, { silent: true });
+    } finally {
+      if (version === state.contextVersion) {
+        state.actionBusy = false;
+        renderWorkers();
+        renderInspector();
+      }
+    }
+  }
+
   function restoreInspectorFocus(selector) {
     if (!selector) return;
     const target = el.inspectorDrawer.querySelector(selector);
@@ -5171,6 +5314,9 @@
     const controlDisabled = state.actionBusy || !worker.agent_id || state.run?.status !== 'active' ||
       !['working', 'waiting'].includes(workerStatus) ||
       state.controlRequests.some((item) => String(item.worker_id) === String(worker.id) && item.status === 'pending');
+    const statusPill = isLeftoverWorker(worker)
+      ? renderMemberStatusPill(workerStatus, false)
+      : `<span class="pill-badge ${getWorkerStatusTone(workerStatus, isWorkerStalled(worker))}">${escapeHtml(labelWorkerStatus(workerStatus))}</span>`;
 
     el.inspectorTitle.innerHTML = `工作区检查器 · <span class="mono">${escapeHtml(workerHandle)}</span>`;
 
@@ -5179,10 +5325,11 @@
       el.refreshDiffBtn.classList.add('hidden');
       el.inspectorBody.innerHTML = `
         ${renderWorkerControl(worker)}
+        ${renderLeftoverControl(worker)}
         <div class="inspector-section">
           <div class="inspector-kv-list">
             <div class="kv-key">成员名称</div>
-            <div class="kv-val mono">${escapeHtml(workerHandle)} <span class="pill-badge ${getWorkerStatusTone(workerStatus, isWorkerStalled(worker))}">${escapeHtml(labelWorkerStatus(workerStatus))}</span></div>
+            <div class="kv-val mono">${escapeHtml(workerHandle)} ${statusPill}</div>
             <div class="kv-key">成员职责</div>
             <div class="kv-val">${escapeHtml(roleLabel)}</div>
             <div class="kv-key">当前任务</div>
@@ -5228,13 +5375,14 @@
 
     el.inspectorBody.innerHTML = `
       ${renderWorkerControl(worker)}
+      ${renderLeftoverControl(worker)}
       <!-- 工作区元数据 -->
       <div class="inspector-section">
         <div class="inspector-kv-list">
           <div class="kv-key">成员状态</div>
           <div class="kv-val">
             <span class="mono">${escapeHtml(workerHandle)}</span>
-            <span class="pill-badge ${getWorkerStatusTone(workerStatus, isWorkerStalled(worker))}">${escapeHtml(labelWorkerStatus(workerStatus))}</span>
+            ${statusPill}
           </div>
           ${renderInspectorModelRows(worker)}
           <div class="kv-key">工作区</div>
@@ -5519,6 +5667,11 @@
     if (action === 'dismiss-banner' && workspaceId) {
       state.inspectorBannerByWorkspace.delete(workspaceId);
       renderInspector();
+      return;
+    }
+
+    if (action === 'mark-ended-stopped' && workerId) {
+      await markEndedRunWorkerStopped(workerId);
       return;
     }
 
@@ -6277,6 +6430,24 @@
     state.runStatusReturnFocus = null;
   }
 
+  // 任务已离开 active（本次关闭成功，或提交时发现已被结束）：同步各列表并关闭弹窗。
+  function applyEndedRunAndCloseModal(runId, updatedRun) {
+    const idx = state.runs.findIndex((r) => String(r.id) === String(runId));
+    if (idx >= 0) {
+      state.runs[idx] = { ...state.runs[idx], ...updatedRun };
+    }
+    state.globalActiveRuns = state.globalActiveRuns.filter((r) => String(r.id) !== String(runId));
+    if (String(state.selectedRunId) === String(runId) && state.run) {
+      applyRunUpdate(updatedRun);
+      void refreshSnapshot(runId, { silent: true });
+    } else {
+      renderRunSelector();
+      updateTopRunControls();
+    }
+    void refreshGlobalSessions();
+    closeRunStatusModal(false);
+  }
+
   async function submitRunStatusChange() {
     const runId = state.runStatusTargetRunId;
     if (!runId || state.runStatusSubmitting || state.runStatusLoading || state.runStatusLoadError || !state.runStatusDoubleConfirm) return;
@@ -6311,20 +6482,7 @@
         body: JSON.stringify(body),
       });
       const updatedRun = resp?.run || { id: runId, status: targetStatus };
-      const idx = state.runs.findIndex((r) => String(r.id) === String(runId));
-      if (idx >= 0) {
-        state.runs[idx] = { ...state.runs[idx], ...updatedRun };
-      }
-      state.globalActiveRuns = state.globalActiveRuns.filter((r) => String(r.id) !== String(runId));
-      if (String(state.selectedRunId) === String(runId) && state.run) {
-        applyRunUpdate(updatedRun);
-        void refreshSnapshot(runId, { silent: true });
-      } else {
-        renderRunSelector();
-        updateTopRunControls();
-      }
-      void refreshGlobalSessions();
-      closeRunStatusModal(false);
+      applyEndedRunAndCloseModal(runId, updatedRun);
 
       const residuals = resp?.residuals || {};
       const wsCount = Array.isArray(residuals.workspaces) ? residuals.workspaces.length : 0;
@@ -6332,7 +6490,7 @@
       const summaryParts = [
         `任务已更新为「${labelRunStatus(updatedRun.status || targetStatus)}」`,
         wsCount > 0 ? `保留 ${wsCount} 个残留工作区` : '',
-        workingCount > 0 ? `仍有 ${workingCount} 名成员保持 working 状态` : '',
+        workingCount > 0 ? `仍有 ${workingCount} 名成员保持 working 状态（核实宿主已结束后可在成员检查器中「标记已停止」）` : '',
       ].filter(Boolean);
       showToast('任务状态已更新', summaryParts.join(' · '), workingCount > 0 ? 'warning' : 'success', 5500);
     } catch (err) {
@@ -6340,6 +6498,13 @@
       if (err.status === 409) {
         await openRunStatusModal(runId, true);
         if (!state.runStatusModalOpen || state.runStatusTargetRunId !== runId) return;
+        const freshRun = state.runStatusSnapshot?.run;
+        if (!state.runStatusLoadError && freshRun && String(freshRun.status || '').toLowerCase() !== 'active') {
+          // 任务已在别处结束：展示其真实状态，而不是留下一个无法再提交的弹窗。
+          applyEndedRunAndCloseModal(runId, freshRun);
+          showToast('任务已结束', err.message || `当前状态：${labelRunStatus(freshRun.status)}`, 'warning', 6500);
+          return;
+        }
         state.runStatusNextStatus = targetStatus;
         state.runStatusReason = trimmedReason;
       }

@@ -5,8 +5,19 @@ import hashlib
 import json
 import os
 import subprocess
+import time
+from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+
+class CaptureDeadlineExceeded(RuntimeError):
+    """Raised when a bounded content capture exceeds its monotonic deadline."""
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise CaptureDeadlineExceeded('Content capture exceeded deadline')
 
 
 def digest(value: Any) -> str:
@@ -14,7 +25,7 @@ def digest(value: Any) -> str:
                                      separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def git(root: Path, *args: str) -> str:
+def git(root: Path, *args: str, timeout: float | None = None) -> str:
     flags = int(getattr(subprocess, 'CREATE_NO_WINDOW', 0)) if os.name == 'nt' else 0
     p = subprocess.run(
         ['git', '-C', str(root), *args],
@@ -22,6 +33,7 @@ def git(root: Path, *args: str) -> str:
         check=True,
         stdin=subprocess.DEVNULL,
         creationflags=flags,
+        timeout=timeout,
     )
     return p.stdout.decode('utf-8').strip()
 
@@ -42,17 +54,22 @@ def _scan_dir_under_root(
     exclude_dirs: frozenset[str],
     is_reparse: Any,
     sha256_file: Any,
+    deadline: float | None = None,
 ) -> dict[str, str]:
     """Walk target under root applying root-relative POSIX paths to root's triignore matcher."""
+    _check_deadline(deadline)
     rel_target = target.relative_to(root).as_posix()
     if _is_dir_excluded(rel_target, triignore):
         return {}
     manifest: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(target):
+        _check_deadline(deadline)
         parent = Path(dirpath)
         rel_dir = parent.relative_to(root).as_posix()
         kept_dirs: list[str] = []
-        for d in sorted(dirnames):
+        for idx, d in enumerate(sorted(dirnames)):
+            if (idx & 63) == 0:
+                _check_deadline(deadline)
             if d in exclude_dirs or is_reparse(parent / d):
                 continue
             rel_d = f'{rel_dir}/{d}'
@@ -62,6 +79,7 @@ def _scan_dir_under_root(
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
+            _check_deadline(deadline)
             full_path = parent / fname
             if is_reparse(full_path):
                 continue
@@ -72,8 +90,57 @@ def _scan_dir_under_root(
     return manifest
 
 
+def _scan_snapshot_files_bounded(
+    root: Path,
+    *,
+    exclude_root_files: Iterable[str],
+    triignore: Any,
+    exclude_dirs: frozenset[str],
+    is_reparse: Any,
+    sha256_file: Any,
+    deadline: float,
+) -> dict[str, str]:
+    """Deadline-bounded mirror of workspace_mgr._scan_snapshot_files with identical exclusion rules."""
+    _check_deadline(deadline)
+    manifest: dict[str, str] = {}
+    if not root.exists():
+        return manifest
+    excluded_root = frozenset(exclude_root_files)
+    for dirpath, dirnames, filenames in os.walk(root):
+        _check_deadline(deadline)
+        parent = Path(dirpath)
+        rel_dir = parent.relative_to(root)
+        is_root = rel_dir == Path('.')
+        rel_dir_posix = '' if is_root else rel_dir.as_posix()
+        kept_dirs: list[str] = []
+        for idx, d in enumerate(sorted(dirnames)):
+            if (idx & 63) == 0:
+                _check_deadline(deadline)
+            if d in exclude_dirs or is_reparse(parent / d):
+                continue
+            rel_d = d if is_root else f'{rel_dir_posix}/{d}'
+            if triignore.matches(rel_d, is_dir=True):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            _check_deadline(deadline)
+            if is_root and fname in excluded_root:
+                continue
+            full_path = parent / fname
+            if is_reparse(full_path):
+                continue
+            rel_posix = fname if is_root else f'{rel_dir_posix}/{fname}'
+            if triignore.matches(rel_posix, is_dir=False):
+                continue
+            manifest[rel_posix] = sha256_file(full_path)
+    return manifest
+
+
 def capture_content(root: Path, *, paths: list[str] | None = None,
-                    mode: str = 'snapshot', baseline: dict | None = None) -> dict[str, Any]:
+                    mode: str = 'snapshot', baseline: dict | None = None,
+                    deadline: float | None = None) -> dict[str, Any]:
     from orchestrator.workspace_mgr import (
         _scan_snapshot_files,
         _is_reparse_or_symlink,
@@ -83,6 +150,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
         ENV_FILENAMES,
         SNAPSHOT_EXCLUDE_DIRS,
     )
+    _check_deadline(deadline)
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError('Artifact scope root must be a directory')
@@ -95,6 +163,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
         normalized = []
         selected = {}
         for raw in paths:
+            _check_deadline(deadline)
             relative = Path(raw)
             if relative.is_absolute() or '..' in relative.parts or relative == Path('.'):
                 raise ValueError(f'Artifact scope escapes project: {raw}')
@@ -115,8 +184,10 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
                     exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
                     is_reparse=_is_reparse_or_symlink,
                     sha256_file=_sha256_file,
+                    deadline=deadline,
                 )
             elif target.is_file():
+                _check_deadline(deadline)
                 matches = {} if triignore.is_rel_path_excluded(name) else {name: _sha256_file(target)}
             elif target.exists():
                 raise ValueError(f'Artifact scope is not a regular file or directory: {raw}')
@@ -125,20 +196,46 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
             selected.update(matches or {name: None})
         manifest = selected
         normalized = sorted(set(normalized))
-    else:
+    elif deadline is None:
         manifest = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
+    else:
+        manifest = _scan_snapshot_files_bounded(
+            root,
+            exclude_root_files=ENV_FILENAMES,
+            triignore=triignore,
+            exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
+            is_reparse=_is_reparse_or_symlink,
+            sha256_file=_sha256_file,
+            deadline=deadline,
+        )
     result = {'root': str(root), 'mode': mode, 'paths': normalized,
               'manifest': dict(sorted(manifest.items())), 'baseline_digest': digest(baseline or {})}
     if mode == 'git_clone':
-        if git(root, 'status', '--porcelain'):
+        def _git_bounded(*git_args: str) -> str:
+            if deadline is None:
+                return git(root, *git_args)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CaptureDeadlineExceeded('Content capture exceeded deadline')
+            try:
+                return git(root, *git_args, timeout=remaining)
+            except subprocess.TimeoutExpired as exc:
+                raise CaptureDeadlineExceeded('Content capture exceeded deadline') from exc
+
+        if _git_bounded('status', '--porcelain'):
             raise ValueError('Git candidate must have a clean working tree')
-        result['source_commit'] = git(root, 'rev-parse', 'HEAD')
-        result['branch'] = git(root, 'rev-parse', '--abbrev-ref', 'HEAD')
+        result['source_commit'] = _git_bounded('rev-parse', 'HEAD')
+        result['branch'] = _git_bounded('rev-parse', '--abbrev-ref', 'HEAD')
     return result
 
 
-def recapture(descriptor: dict[str, Any]) -> dict[str, Any]:
-    result = capture_content(Path(descriptor['root']), paths=descriptor['paths'], mode=descriptor['mode'])
+def recapture(descriptor: dict[str, Any], *, deadline: float | None = None) -> dict[str, Any]:
+    result = capture_content(
+        Path(descriptor['root']),
+        paths=descriptor['paths'],
+        mode=descriptor['mode'],
+        deadline=deadline,
+    )
     # The baseline is immutable metadata, not the WorkspaceManager's later merge baseline.
     result['baseline_digest'] = descriptor['baseline_digest']
     return result

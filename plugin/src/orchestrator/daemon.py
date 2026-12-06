@@ -32,7 +32,10 @@ from starlette.routing import Route
 from orchestrator.board import BoardService
 from orchestrator import __version__, codex_bridge, gc, host_features
 from orchestrator.config import Settings, get_settings
-from orchestrator.db import Database, NotFoundError, SCHEMA_VERSION, VALID_RUN_MODES, VALID_WORKER_ROLES, require_runtime_schema
+from orchestrator.db import (
+    ENDED_RUN_STATUSES, Database, NotFoundError, SCHEMA_VERSION, VALID_RUN_MODES, VALID_WORKER_ROLES,
+    require_runtime_schema,
+)
 from orchestrator.inbox import InboxConflictError, request_wait
 from orchestrator.workflow import WorkflowConflictError
 from orchestrator.rpc_handlers import EventBus, RpcDispatcher, _compact_workspace_payload
@@ -1863,7 +1866,8 @@ def create_app(
         run_id: str,
         rpc_args: dict[str, Any],
     ) -> dict[str, Any]:
-        result = state.dispatcher.dispatch("run_update", rpc_args)
+        # Unlike the run_update RPC, a manual close only acts on a run that is still active (409 otherwise).
+        result = state.dispatcher.close_active_run(rpc_args)
         updated_run = state.db.get_run(run_id)
         run_payload = updated_run if updated_run is not None else {
             k: v
@@ -1881,7 +1885,7 @@ def create_app(
         return payload
 
     async def api_run_status(request: Request) -> JSONResponse:
-        """Human-confirmed closeout of a run to 'archived' or 'failed'."""
+        """Human-confirmed closeout of a still-active run to 'archived' or 'failed'."""
         run_id = request.path_params["run_id"]
         try:
             body = await _parse_json_body(request)
@@ -1916,6 +1920,27 @@ def create_app(
         except Exception as exc:
             return _map_exception_to_response(exc)
 
+    def _clear_ended_run_worker_sync(state: Any, worker_id: str, body: dict[str, Any]) -> dict[str, Any] | None:
+        """Record-only 'stopped' for a leftover member of a finished run; None means use the control path."""
+        worker = state.db.get_worker(worker_id)
+        if worker is None:
+            raise NotFoundError(f"Worker not found: {worker_id}")
+        run = state.db.get_run(worker["run_id"])
+        if run is None or run["status"] not in ENDED_RUN_STATUSES:
+            return None
+        if body.get("confirm") is not True:
+            raise ValueError(
+                "Marking a finished run's member stopped requires explicit confirmation (confirm=true); "
+                "it only updates the record and does not stop any host process"
+            )
+        updated, message = state.db.mark_ended_run_worker_stopped(
+            worker_id, reason=body.get("reason"), expected_updated_at=body.get("expected_updated_at"),
+        )
+        state.event_bus.publish("worker_updated", {"run_id": updated["run_id"], "worker": updated}, run_id=updated["run_id"])
+        state.event_bus.publish("board_message", {"run_id": updated["run_id"], "message": message}, run_id=updated["run_id"])
+        return {"ok": True, "worker": updated, "record_only": True, "workspace_preserved": True,
+                "audit_seq": message["seq"]}
+
     async def api_worker_status(request: Request) -> JSONResponse:
         worker_id = request.path_params["worker_id"]
         state = request.app.state
@@ -1924,6 +1949,11 @@ def create_app(
             next_status = body.get("status")
             if not isinstance(next_status, str) or next_status.strip() not in ALLOWED_MANUAL_WORKER_STATUSES:
                 raise ValueError("Worker control only allows 'stopped' or 'killed'")
+            if next_status.strip() == "stopped":
+                # A finished run has no coordinator to deliver a control; clear the stale record instead.
+                cleared = await asyncio.to_thread(_clear_ended_run_worker_sync, state, worker_id, body)
+                if cleared is not None:
+                    return JSONResponse(cleared)
             control = await asyncio.to_thread(
                 state.db.request_worker_control, worker_id, next_status.strip()
             )

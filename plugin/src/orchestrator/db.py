@@ -27,6 +27,8 @@ PENDING_AGENT_PATH_RE = re.compile(r"^/root/[a-z0-9_-]{1,48}$")
 
 VALID_RUN_MODES = frozenset({"boost", "teamwork", "swarm"})
 VALID_RUN_STATUSES = frozenset({"active", "completed", "failed", "archived"})
+ENDED_RUN_STATUSES = frozenset({"completed", "failed", "archived"})
+_RUN_STATUS_ZH = {"completed": "已完成", "failed": "已失败", "archived": "已归档"}  # web console labels
 VALID_WORKER_ROLES = frozenset(
     {"interviewer", "planner", "investigator", "coder", "verifier", "swarm_worker"}
 )
@@ -1183,6 +1185,7 @@ class Database:
         expected_working_workers: dict[str, float] | None = None,
         expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
+        require_active: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if status is not None and status not in VALID_RUN_STATUSES:
             raise ValueError(
@@ -1202,13 +1205,19 @@ class Database:
         ).fetchone()
         if existing is None:
             raise NotFoundError(f"Run not found: {run_id}")
+        from orchestrator.workflow import WorkflowConflictError
+        if require_active and existing["status"] != "active":
+            # Checked in the writing transaction so a stale console dialog cannot rewrite a finished run.
+            current = existing["status"]
+            raise WorkflowConflictError(
+                f"任务已结束（当前状态：{_RUN_STATUS_ZH.get(current, current)} {current}），请刷新后查看"
+            )
 
         new_status = status if status is not None else existing["status"]
         if force_resolve_controls and new_status not in {"archived", "failed"}:
             raise ValueError(
                 "force_resolve_controls is only allowed when transitioning a run to 'archived' or 'failed'"
             )
-        from orchestrator.workflow import WorkflowConflictError
         if confirm_workers_stopped or expected_working_workers is not None:
             if (not confirm_workers_stopped or new_status not in {"archived", "failed"}
                     or not isinstance(expected_working_workers, dict)
@@ -1371,6 +1380,7 @@ class Database:
         expected_working_workers: dict[str, float] | None = None,
         expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
+        require_active: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         with self.transaction() as conn:
             return self._update_run_in_tx(
@@ -1384,6 +1394,7 @@ class Database:
                 expected_working_workers=expected_working_workers,
                 expected_pending_control_ids=expected_pending_control_ids,
                 reason=reason,
+                require_active=require_active,
             )
 
     def update_run(
@@ -1416,28 +1427,36 @@ class Database:
         self,
         conn: sqlite3.Connection,
         *,
-        session_id: str,
+        session_id: str | None,
         canonical_project_id: str,
         normalized_root: str,
     ) -> list[dict[str, Any]]:
-        """Return active runs sharing (session_id, canonical_project_id, normalized_root)."""
-        rows = conn.execute(
-            """
-            SELECT r.*, p.root_path AS _project_root_path,
-                   COALESCE(p.canonical_project_id, p.id) AS _canonical_project_id
-            FROM runs AS r
-            JOIN projects AS p ON p.id = r.project_id
-            WHERE r.status = 'active'
+        """Return active runs sharing (session_id, canonical_project_id, normalized_root).
+
+        ``session_id=None`` drops the session filter and returns every active run on that root.
+        """
+        session_sql = ""
+        params: tuple[str, ...] = ()
+        if session_id is not None:
+            session_sql = """
               AND (
                   r.session_id = ?
                   OR EXISTS (
                       SELECT 1 FROM session_run_bindings AS b
                       WHERE b.run_id = r.id AND b.session_id = ?
                   )
-              )
+              )"""
+            params = (session_id, session_id)
+        rows = conn.execute(
+            f"""
+            SELECT r.*, p.root_path AS _project_root_path,
+                   COALESCE(p.canonical_project_id, p.id) AS _canonical_project_id
+            FROM runs AS r
+            JOIN projects AS p ON p.id = r.project_id
+            WHERE r.status = 'active'{session_sql}
             ORDER BY r.session_seq DESC, r.created_at DESC, r.rowid DESC;
             """,
-            (session_id, session_id),
+            params,
         ).fetchall()
         matches: list[dict[str, Any]] = []
         for row in rows:
@@ -2143,6 +2162,115 @@ class Database:
                          (request_id, worker["run_id"], worker_id, worker["agent_id"], status, time.time()))
             return dict(conn.execute("SELECT * FROM worker_controls WHERE id = ?", (request_id,)).fetchone())
 
+    @staticmethod
+    def _post_close_confirmed_spawn_ts(
+        conn: sqlite3.Connection, run_id: str, worker_name: str, worker_updated_at: float
+    ) -> float | None:
+        rows = conn.execute(
+            """
+            SELECT updated_at, history_json FROM native_actions
+            WHERE run_id = ? AND recipient = ? AND action_type = 'spawn_agent'
+              AND status = 'confirmed' AND history_json LIKE '%"worker_status_kept"%'
+              AND updated_at >= ?;
+            """,
+            (run_id, worker_name, worker_updated_at),
+        ).fetchall()
+        latest: float | None = None
+        for row in rows:
+            try:
+                history = json.loads(row["history_json"] or "[]")
+            except (TypeError, ValueError):
+                continue
+            if isinstance(history, list) and any(
+                isinstance(entry, dict) and bool(entry.get("worker_status_kept"))
+                for entry in history
+            ):
+                ts = float(row["updated_at"])
+                if latest is None or ts > latest:
+                    latest = ts
+        return latest
+
+    def mark_ended_run_worker_stopped(
+        self,
+        worker_id: str,
+        *,
+        reason: str | None = None,
+        expected_updated_at: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Human-confirmed cleanup of a leftover working/waiting member record on a finished run.
+
+        Also permits confirming that a member whose spawn was confirmed after the run ended is now
+        stopped, advancing ``workers.updated_at`` past the reconciled ``spawn_agent`` timestamp.
+        Record-only: the run is over, so no control request is queued or delivered and no host process is
+        touched; workspaces are left to the usual cleanup/discard guards. Returns (worker, audit message).
+        """
+        from orchestrator.workflow import WorkflowConflictError
+        if expected_updated_at is not None and type(expected_updated_at) not in (int, float):
+            raise ValueError("expected_updated_at must be the reviewed worker updated_at number")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("'reason' must be a string")
+        clean_reason = (reason or "").strip() or "Confirmed by a human in the dashboard"
+        now = time.time()
+        with self.transaction() as conn:
+            worker = self._resolve_worker_in_tx(conn, worker_id=worker_id)
+            run_status = conn.execute("SELECT status FROM runs WHERE id = ?", (worker["run_id"],)).fetchone()[0]
+            if run_status not in ENDED_RUN_STATUSES:
+                raise WorkflowConflictError(
+                    "Run is still active; request the stop through the coordinator control path instead"
+                )
+            previous = worker["status"]
+            worker_updated_at = float(worker["updated_at"])
+            post_close_spawn_ts = (
+                self._post_close_confirmed_spawn_ts(
+                    conn, worker["run_id"], worker["name"], worker_updated_at
+                )
+                if previous != "killed"
+                else None
+            )
+            if previous not in ("working", "waiting") and not (
+                previous == "stopped" and post_close_spawn_ts is not None
+            ):
+                raise WorkflowConflictError(f"Worker {worker['name']!r} is already {previous!r}; nothing to clear")
+            if expected_updated_at is not None and worker_updated_at != float(expected_updated_at):
+                raise WorkflowConflictError("Worker record changed since it was reviewed; refresh and confirm again")
+            self._reject_pending(conn, worker["id"])
+            new_updated_at = max(now, worker_updated_at + 1e-6)
+            if post_close_spawn_ts is not None:
+                new_updated_at = max(new_updated_at, post_close_spawn_ts + 1e-6)
+            conn.execute(
+                "UPDATE workers SET status = 'stopped', stalled_alerted = 0, updated_at = ? WHERE id = ?;",
+                (new_updated_at, worker["id"]),
+            )
+            if previous == "stopped":
+                summary = f"Post-close spawn stop confirmed: {worker['name']} confirmed stopped (run {run_status})"
+                detail_line = (
+                    f"Human confirmed in the dashboard that member `{worker['name']}` of this {run_status} run "
+                    "(whose spawn was confirmed after the run ended) is no longer running."
+                )
+            else:
+                summary = f"Leftover member record cleared: {worker['name']} {previous} -> stopped (run {run_status})"
+                detail_line = (
+                    f"Human confirmed in the dashboard that member `{worker['name']}` of this {run_status} run "
+                    f"is no longer running; its record moved from `{previous}` to `stopped`."
+                )
+            message = self.insert_board_message(
+                worker["run_id"],
+                sender="human",
+                sender_role="human",
+                msg_type="info",
+                summary=summary,
+                body_md="\n".join([
+                    detail_line,
+                    "",
+                    f"- Reason: {clean_reason}",
+                    "- Record-only: no control request was queued and no host process or subagent was signalled.",
+                    "- Workspace files were not touched; cleanup/discard guards still apply.",
+                ]),
+                created_at=now,
+            )
+            row = conn.execute("SELECT * FROM workers WHERE id = ?;", (worker["id"],)).fetchone()
+            return _worker_from_row(row), message
+
     def list_worker_controls(self, run_id: str) -> list[dict[str, Any]]:
         with self.read_connection() as conn:
             return [dict(r) for r in conn.execute("SELECT * FROM worker_controls WHERE run_id = ? ORDER BY created_at, id", (run_id,))]
@@ -2305,6 +2433,14 @@ class Database:
             stalled_flag = 0
             # Transitioning to working refreshes heartbeat so a freshly resumed worker isn't immediately stalled.
             new_hb = now if status == "working" else existing["last_heartbeat_at"]
+            existing_updated_at = float(existing["updated_at"])
+            new_updated_at = max(now, existing_updated_at + 1e-6)
+            if status in {"stopped", "killed"}:
+                post_close_spawn_ts = self._post_close_confirmed_spawn_ts(
+                    conn, existing["run_id"], existing["name"], existing_updated_at
+                )
+                if post_close_spawn_ts is not None:
+                    new_updated_at = max(new_updated_at, post_close_spawn_ts + 1e-6)
             conn.execute(
                 """
                 UPDATE workers
@@ -2312,7 +2448,7 @@ class Database:
                     last_heartbeat_at = ?, stalled_alerted = ?, updated_at = ?
                 WHERE id = ?;
                 """,
-                (status, new_task, new_ws, new_hb, stalled_flag, now, existing["id"]),
+                (status, new_task, new_ws, new_hb, stalled_flag, new_updated_at, existing["id"]),
             )
             row = conn.execute(
                 "SELECT * FROM workers WHERE id = ?;", (existing["id"],)
@@ -2354,13 +2490,12 @@ class Database:
         """Store a normalized effort plan and/or observation on a worker (observability only)."""
         with self.transaction() as conn:
             existing = self._resolve_worker_in_tx(conn, run_id=run_id, worker_name=worker_name)
-            now = time.time()
             if plan is not None:
-                conn.execute("UPDATE workers SET effort_plan_json = ?, updated_at = ? WHERE id = ?;",
-                             (json.dumps(plan, ensure_ascii=False), now, existing["id"]))
+                conn.execute("UPDATE workers SET effort_plan_json = ? WHERE id = ?;",
+                             (json.dumps(plan, ensure_ascii=False), existing["id"]))
             if observation is not None:
-                conn.execute("UPDATE workers SET effort_observation_json = ?, updated_at = ? WHERE id = ?;",
-                             (json.dumps(observation, ensure_ascii=False), now, existing["id"]))
+                conn.execute("UPDATE workers SET effort_observation_json = ? WHERE id = ?;",
+                             (json.dumps(observation, ensure_ascii=False), existing["id"]))
             row = conn.execute("SELECT * FROM workers WHERE id = ?;", (existing["id"],)).fetchone()
             return _worker_from_row(row)
 
@@ -2428,14 +2563,13 @@ class Database:
                 and new_provider == existing["model_provider"]
             ):
                 return _worker_from_row(existing)
-            now = time.time()
             conn.execute(
                 """
                 UPDATE workers
-                SET codex_thread_id = ?, model = ?, reasoning_effort = ?, model_provider = ?, updated_at = ?
+                SET codex_thread_id = ?, model = ?, reasoning_effort = ?, model_provider = ?
                 WHERE id = ?;
                 """,
-                (new_thread_id, new_model, new_effort, new_provider, now, worker_id),
+                (new_thread_id, new_model, new_effort, new_provider, worker_id),
             )
             row = conn.execute(
                 "SELECT * FROM workers WHERE id = ?;", (worker_id,)

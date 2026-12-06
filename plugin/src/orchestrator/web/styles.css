@@ -2912,6 +2912,23 @@ pre.code-block .code-lang {
 .workers-groups { display: flex; flex-direction: column; gap: 16px; }
 .member-group-block { display: flex; flex-direction: column; gap: 8px; }
 .member-group-label { font-size: 12px; font-weight: 700; color: var(--text-secondary); }
+/* 任务已结束但仍登记为执行中/待命的成员：警示色，明确不是活跃成员 */
+.member-group-block.is-leftover .member-group-label,
+.leftover-members .member-group-label { color: var(--warning); }
+.leftover-note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-secondary); }
+.member-list-card.is-leftover { border-color: var(--warning-dot); background: var(--warning-tint); }
+.leftover-members {
+  margin-top: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px dashed var(--warning-dot);
+  border-radius: var(--radius-lg);
+  background: var(--warning-tint);
+}
+.leftover-members .member-group-label { margin: 0; }
+.leftover-control { border-left: 3px solid var(--warning-dot); padding-left: 10px; }
 
 .member-list-card {
   border: 1px solid var(--border-hairline);

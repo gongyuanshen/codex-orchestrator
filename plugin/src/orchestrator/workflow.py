@@ -9,7 +9,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from orchestrator.artifacts import capture_content, capture_evidence, digest, evidence_current, recapture
+from orchestrator.artifacts import (
+    CaptureDeadlineExceeded,
+    capture_content,
+    capture_evidence,
+    digest,
+    evidence_current,
+    recapture,
+)
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.admission import ownership_scopes, overlap, contains
 from orchestrator.workspace_mgr import WorkspaceManager
@@ -127,6 +134,84 @@ class StaleVerificationEvidence(WorkflowConflictError):
     """The recorded evidence or approved tree no longer matches the captured bytes."""
 
 
+STALE_EVIDENCE_PREFIX = 'Approved artifact or evidence is stale'
+
+
+def is_stale_evidence(exc: BaseException) -> bool:
+    """True for stale evidence, including a stale reused candidate behind an integrated gate."""
+    return isinstance(exc, StaleVerificationEvidence) or isinstance(exc.__cause__, StaleVerificationEvidence)
+
+
+def stale_evidence_recovery(entries: list[dict]) -> str:
+    """Exact per-step recovery for steps whose integrated PASS went stale (a done step must reopen first)."""
+    parts = []
+    for entry in entries:
+        fresh = (f'workflow_prepare_dispatch(dispatch_action="request_verify", step_id="{entry["step_id"]}") -> '
+                 f'workflow_verifier_turn(scope="integrated") PASS by {entry["verifier"]}')
+        if entry['state'] == 'done':
+            fresh = (f'workflow_step_advance(step_id="{entry["step_id"]}", action="reverify", '
+                     f'expected_revision={entry["revision"]}) -> {fresh}')
+        parts.append(f'{entry["step_key"]}: {fresh}')
+    return '; '.join(parts)
+
+
+def stale_evidence_message(entries: list[dict]) -> str:
+    """Name every stale step (with drift when known) and its exact recovery; the gate itself is unchanged."""
+    names = []
+    for entry in entries:
+        detail = f'{entry["step_key"]} ({entry["step_id"]}, {entry["state"]}'
+        changed = entry.get('changed_paths') or []
+        if changed:
+            more = entry.get('changed_count', len(changed)) - min(len(changed), 5)
+            detail += '; changed: ' + ', '.join(changed[:5]) + (f' +{more} more' if more > 0 else '')
+        names.append(detail + ')')
+    return (f'{STALE_EVIDENCE_PREFIX} for step(s): {"; ".join(names)}. Their integrated PASS no longer matches the '
+            'live tree or evidence files (a workspace step\'s integrated scope is the whole tree, so any later merge '
+            f'makes it stale). Recover each: {stale_evidence_recovery(entries)}; then workflow_closeout_run.')
+
+
+SETTLED_WORK_PREFIX = 'Missing workflow steps or unresolved inbox work'
+_INBOX_ROLE = {'task': 'owner', 'rework': 'owner', 'review': 'verifier'}
+
+
+def unresolved_work_message(run_id: str, rows: list[dict], now: float | None = None) -> str:
+    """Name each step, worker and inbox message that keeps completion blocked, plus the recovery options."""
+    ts = time.time() if now is None else now
+    names = []
+    for row in rows[:5]:
+        worker = f'@{row["recipient"]}'
+        if row.get('worker_status'):
+            worker += f' ({row["worker_status"]}'
+            if row['worker_status'] == 'working' and row.get('last_heartbeat_at') is not None:
+                age = max(0, int(ts - row['last_heartbeat_at']))
+                expired = age > (row.get('stall_threshold_sec') or 0)
+                worker += f', heartbeat {age}s ago' + (' (expired)' if expired else '')
+            worker += ')'
+        holder = f'{_INBOX_ROLE.get(row["kind"], "recipient")} {worker} holds inbox {row["kind"]} {row["id"]} ({row["status"]})'
+        if row.get('step_key'):
+            names.append(f'step {row["step_key"]} ({row["step_id"]}, {row["state"]}) {holder}')
+        else:
+            names.append(holder)
+    if len(rows) > 5:
+        names.append(f'+{len(rows) - 5} more')
+    pending = any(row['status'] == 'pending' for row in rows)
+    roles = {_INBOX_ROLE.get(row['kind']) for row in rows}
+    submit = ' / '.join(tool for role, tool in (('owner', 'workflow_author_turn phase="submit"'),
+                                                ('verifier', 'workflow_verifier_turn phase="record"')) if role in roles)
+    return (
+        f'{SETTLED_WORK_PREFIX}: {"; ".join(names)}. Check the host first (native list_agents / wait_agent, then '
+        'workflow_step_advance(action="observe")). If the subagent is alive, wait or nudge it to submit'
+        + (f' ({submit})' if submit else '')
+        + ('; a pending message is not accepted yet: deliver its wake if board_status lists it in next_actions, '
+           'otherwise wait for the recipient' if pending else '')
+        + '. If it ended, re-dispatch the step to the same original agent (native followup_task on its thread; never '
+        'replace its identity). If the work is abandoned, archive the run instead: tool_advanced(tool="run_update", '
+        f'arguments={{"run_id": "{run_id}", "status": "archived", "reason": "..."}}), passing '
+        'confirm_workers_stopped=True (with expected_working_workers={worker_id: updated_at}) only after the host '
+        'confirms the working members ended. Never open a new run on the same root to work around it.'
+    )
+
+
 _SQL = '''
 CREATE TABLE IF NOT EXISTS workflow_steps (
  id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), step_key TEXT NOT NULL,
@@ -201,10 +286,32 @@ class WorkflowService:
         self.db = db
         self.workspaces = WorkspaceManager(db)
 
+    _LIGHT_CHECKPOINT_SQL = (
+        "CASE WHEN json_valid(checkpoint_json) THEN json_remove(checkpoint_json, "
+        "'$.admission.base_manifest', '$.merge.before_manifest', '$.merge.desired_manifest', "
+        "'$.merge.observed_before_manifest', '$.merge.after_manifest', "
+        "'$.merge.proof.target_manifest', '$.merge.proof.source_manifest', "
+        "'$.merge_history', '$.descriptor.manifest') ELSE checkpoint_json END AS checkpoint_json"
+    )
+
+    _LIGHT_STEP_COLS = (
+        "id, run_id, step_key, kind, owner, verifier, owner_agent_id, verifier_agent_id, "
+        "workspace_id, packet_version, dependencies_json, criteria_json, state, attempt, "
+        "revision, contract_revision, " + _LIGHT_CHECKPOINT_SQL + ", handoff_required, created_at, updated_at"
+    )
+
     def _steps(self, run_id: str) -> list[dict]:
         with self.db.read_connection() as conn:
             return [_decode(row) for row in conn.execute(
                 'SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at,id', (run_id,))]
+
+    def _steps_light(self, run_id: str) -> list[dict]:
+        """Like _steps(), stripping giant per-file hash maps from checkpoint_json in SQLite."""
+        with self.db.read_connection() as conn:
+            return [_decode(row) for row in conn.execute(
+                f'SELECT {self._LIGHT_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at,id',
+                (run_id,),
+            )]
 
     def _frozen_source_root(self, step: dict) -> Path | None:
         checkpoint = step['checkpoint']
@@ -379,11 +486,18 @@ class WorkflowService:
                     (run_id,),
                 ).fetchone()
                 step_rows = conn.execute(
-                    'SELECT * FROM workflow_steps WHERE run_id = ? ORDER BY created_at, id;',
+                    f'SELECT {self._LIGHT_STEP_COLS} FROM workflow_steps WHERE run_id = ? ORDER BY created_at, id;',
                     (run_id,),
                 ).fetchall()
+                ws_cols = (
+                    "id, run_id, worker_name, mode, path, branch_name, base_commit, "
+                    "CASE WHEN json_valid(snapshot_manifest_json) "
+                    "THEN json_remove(snapshot_manifest_json, '$.files') "
+                    "ELSE snapshot_manifest_json END AS snapshot_manifest_json, "
+                    "assigned_port, status, created_at, updated_at"
+                )
                 ws_rows = conn.execute(
-                    'SELECT * FROM workspaces WHERE run_id = ?;',
+                    f'SELECT {ws_cols} FROM workspaces WHERE run_id = ?;',
                     (run_id,),
                 ).fetchall()
                 project_row = (
@@ -398,7 +512,7 @@ class WorkflowService:
                 if extra_ws_ids:
                     placeholders = ','.join('?' for _ in extra_ws_ids)
                     ws_rows = list(ws_rows) + list(conn.execute(
-                        f'SELECT * FROM workspaces WHERE id IN ({placeholders});',
+                        f'SELECT {ws_cols} FROM workspaces WHERE id IN ({placeholders});',
                         tuple(extra_ws_ids),
                     ).fetchall())
             finally:
@@ -689,7 +803,7 @@ class WorkflowService:
             'stale_steps': stale_steps,
         }
 
-    def _handoff_facts(self, run_id: str) -> dict:
+    def _handoff_facts(self, run_id: str, *, steps: list[dict] | None = None) -> dict:
         with self.db.read_connection() as conn:
             artifacts = [dict(row) for row in conn.execute('SELECT a.id,a.digest FROM workflow_artifacts a JOIN workflow_steps s ON a.step_id=s.id WHERE s.run_id=? ORDER BY a.id', (run_id,))]
             verifications = [dict(row) for row in conn.execute('SELECT v.id,v.artifact_id,v.request_digest FROM verification_records v JOIN workflow_steps s ON v.step_id=s.id WHERE s.run_id=? ORDER BY v.id', (run_id,))]
@@ -699,11 +813,12 @@ class WorkflowService:
                 WHERE n.run_id=? AND n.status NOT IN ('confirmed','cancelled') AND (m.kind IS NULL OR m.kind!='notice')
                 ORDER BY n.action_id""", (run_id,))]
         packet = self.db.get_task_packet(run_id)
+        step_rows = self._steps_light(run_id) if steps is None else steps
         return {'packet_id': packet['id'] if packet else None,
             'steps': [{**{key: s[key] for key in ('id', 'packet_version', 'contract_revision', 'attempt', 'owner_agent_id', 'verifier_agent_id')},
                 'state': 'accepted' if s['state'] in {'handoff', 'done'} else s['state'],
                 'native_states': {agent: observation['state'] for agent, observation in s['checkpoint'].get('native_observations', {}).items()}}
-                for s in self._steps(run_id)],
+                for s in step_rows],
             'bindings': [{'name': w['name'], 'agent_id': w['agent_id'], 'status': w['status']} for w in self.db.list_workers(run_id=run_id)],
             'artifacts': artifacts, 'verifications': verifications, 'inbox': inbox,
             'controls': [{'id': c['id'], 'status': c['status']} for c in self.db.list_worker_controls(run_id) if c['status'] == 'pending'],
@@ -712,8 +827,8 @@ class WorkflowService:
     def resume_context(self, run_id: str) -> dict:
         run = self.db.get_run(run_id)
         wf_ver = run['workflow_version'] if run else 0
-        facts = self._handoff_facts(run_id)
-        steps = self._steps(run_id)
+        steps = self._steps_light(run_id)
+        facts = self._handoff_facts(run_id, steps=steps)
         workers = {worker['name']: worker for worker in self.db.list_workers(run_id=run_id)}
         binding_issues = []
         for step in steps:
@@ -1426,10 +1541,32 @@ class WorkflowService:
             result['manifest_digest'] = result['descriptor']['verification_manifest_digest']
         return result
 
-    def _artifact_current(self, artifact: dict) -> bool:
+    @staticmethod
+    def _recapture(
+        descriptor: dict,
+        recaptures: dict | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict:
+        """recapture(); one read-only pass (advisory helpers, closeout precheck) shares a scan per root/scope/mode."""
+        if recaptures is None:
+            return recapture(descriptor, deadline=deadline)
+        paths = descriptor['paths']
+        key = (descriptor['root'], None if paths is None else tuple(paths), descriptor['mode'])
+        if key not in recaptures:
+            recaptures[key] = recapture(descriptor, deadline=deadline)
+        return {**recaptures[key], 'baseline_digest': descriptor['baseline_digest']}
+
+    def _artifact_current(
+        self,
+        artifact: dict,
+        recaptures: dict | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         descriptor = artifact['descriptor']
         try:
-            current = recapture(descriptor)
+            current = self._recapture(descriptor, recaptures, deadline=deadline)
         except (FileNotFoundError, ValueError):
             return False
         current['workspace_id'] = descriptor['workspace_id']
@@ -1648,18 +1785,28 @@ class WorkflowService:
             return 'reused'
         return None
 
-    def _valid_verification(self, step: dict, scope: str) -> dict:
-        self._packet(step)
-        self._bindings(step)
-        if any(f['status'] == 'open' for f in step['checkpoint'].get('findings', [])):
-            raise WorkflowConflictError('Unresolved challenger findings block acceptance')
+    def _latest_verification(self, step: dict, scope: str) -> dict | None:
         with self.db.read_connection() as conn:
             row = conn.execute('''SELECT v.* FROM verification_records v JOIN workflow_artifacts a ON a.id=v.artifact_id
                 WHERE v.step_id=? AND a.scope=? AND v.packet_version=? AND v.attempt=? AND a.contract_revision=?
                 ORDER BY v.created_at DESC,v.rowid DESC LIMIT 1''', (step['id'], scope, step['packet_version'],
                 step['attempt'], step['contract_revision'])).fetchone()
-        if row is not None:
-            v = _decode(row)
+        return None if row is None else _decode(row)
+
+    def _valid_verification(
+        self,
+        step: dict,
+        scope: str,
+        *,
+        recaptures: dict | None = None,
+        deadline: float | None = None,
+    ) -> dict:
+        self._packet(step)
+        self._bindings(step)
+        if any(f['status'] == 'open' for f in step['checkpoint'].get('findings', [])):
+            raise WorkflowConflictError('Unresolved challenger findings block acceptance')
+        v = self._latest_verification(step, scope)
+        if v is not None:
             if v['verdict'] != 'PASS' or v['verifier_agent_id'] != step['verifier_agent_id']:
                 raise WorkflowConflictError('The current independent verification is not PASS')
             artifact = self._artifact(v['artifact_id'])
@@ -1669,8 +1816,8 @@ class WorkflowService:
                 raise WorkflowConflictError('Approved artifact scope does not cover the current delivery')
             if {x['criterion'] for x in v['criteria_results']} != set(step['criteria']):
                 raise WorkflowConflictError('The verified criteria do not match the current contract')
-            if not evidence_current(v['evidence_manifest']) or not self._artifact_current(artifact):
-                raise StaleVerificationEvidence('Approved artifact or evidence is stale')
+            if not evidence_current(v['evidence_manifest']) or not self._artifact_current(artifact, recaptures, deadline=deadline):
+                raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
             if self.db.get_run(step['run_id'])['workflow_version'] in {3, 4, 5}:
                 receipts = [item['path'] for item in v['evidence_manifest'] if item.get('kind') == 'verification_receipt']
                 try:
@@ -1681,7 +1828,7 @@ class WorkflowService:
                     raise WorkflowConflictError('Receipt outputs are missing from original evidence chain')
             return artifact
         if scope == 'integrated' and step['checkpoint'].get('integrated_reuse'):
-            return self._reused_integrated(step)
+            return self._reused_integrated(step, recaptures=recaptures, deadline=deadline)
         raise WorkflowConflictError(f'No current {scope} independent PASS for this contract')
 
     # ------------------------------------------------------------------
@@ -1731,13 +1878,19 @@ class WorkflowService:
             'recorded_at': time.time(),
         }
 
-    def _reused_integrated(self, step: dict) -> dict:
+    def _reused_integrated(
+        self,
+        step: dict,
+        *,
+        recaptures: dict | None = None,
+        deadline: float | None = None,
+    ) -> dict:
         reuse = step['checkpoint']['integrated_reuse']
         if any(reuse.get(key) != step[key] for key in
                ('packet_version', 'attempt', 'contract_revision', 'verifier_agent_id')):
             raise WorkflowConflictError('No current integrated independent PASS (reuse basis is for another delivery)')
         try:
-            candidate = self._valid_verification(step, 'candidate')
+            candidate = self._valid_verification(step, 'candidate', recaptures=recaptures, deadline=deadline)
         except WorkflowConflictError as exc:
             raise WorkflowConflictError(
                 'No current integrated independent PASS: reused candidate PASS is no longer current '
@@ -1757,6 +1910,213 @@ class WorkflowService:
         except (WorkflowConflictError, NotFoundError, ValueError, OSError):
             return False
         return True
+
+    # ------------------------------------------------------------------
+    # Stale completion evidence (observability; the gates above stay authoritative).
+    #
+    # Workspace-step integrated scope is the whole tree, so any later merge invalidates the integrated
+    # PASS of every earlier done step.  These helpers only name the affected steps and the recovery;
+    # they rehash live trees, so call them outside write transactions.
+    # ------------------------------------------------------------------
+    STALE_CHECK_STATES = ('done', 'integrated_review')
+    STALE_PATHS_LIMIT = 20
+
+    def _integrated_drift(
+        self,
+        step: dict,
+        recaptures: dict | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> list[str]:
+        """Best-effort paths whose live bytes differ from the approved integrated (or reused) artifact."""
+        try:
+            record = self._latest_verification(step, 'integrated')
+            if record is not None:
+                artifact = self._artifact(record['artifact_id'])
+            elif (step['checkpoint'].get('integrated_reuse') or {}).get('candidate_artifact_id'):
+                artifact = self._artifact(step['checkpoint']['integrated_reuse']['candidate_artifact_id'])
+            else:
+                return []
+            before = artifact['descriptor']['manifest']
+            after = self._recapture(artifact['descriptor'], recaptures, deadline=deadline)['manifest']
+        except Exception:  # advisory detail only
+            return []
+        return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+
+    @classmethod
+    def _stale_entry(cls, step: dict, changed_paths: list[str] | None = None) -> dict:
+        entry = {'step_id': step['id'], **{key: step[key] for key in ('step_key', 'state', 'revision', 'verifier')}}
+        if changed_paths is not None:
+            entry['changed_paths'] = changed_paths[:cls.STALE_PATHS_LIMIT]
+            entry['changed_count'] = len(changed_paths)
+        return entry
+
+    def stale_entries(self, steps: list[dict], recaptures: dict | None = None) -> list[dict]:
+        """Describe steps whose integrated gate already raised stale evidence (one rescan shared by all)."""
+        recaptures = {} if recaptures is None else recaptures
+        return [self._stale_entry(step, self._integrated_drift(step, recaptures)) for step in steps]
+
+    def stale_completion_evidence(
+        self,
+        run_id: str,
+        *,
+        exclude: frozenset[str] | set[str] = frozenset(),
+        deadline: float | None = None,
+    ) -> list[dict]:
+        """Non-raising: done/integrated_review steps whose recorded integrated PASS no longer matches live bytes.
+
+        First runs a fast DB-only pass (zero disk tree walk) over STALE_CHECK_STATES steps to catch
+        tampered receipt files and earlier whole-tree snapshot artifacts whose recorded manifest already
+        differs from a newer integrated artifact on the same (root, mode). Then runs the live gate check
+        sharing one scan per capture scope; if ``deadline`` is exceeded during live recapture, returns
+        the already-proven stale entries cleanly without raising.
+        """
+        all_steps = self._steps_light(run_id)
+        candidates = [
+            step for step in all_steps
+            if step['state'] in self.STALE_CHECK_STATES and step['id'] not in exclude
+        ]
+        if not candidates:
+            return []
+
+        # Pass 1: fast DB-only pass (zero disk tree walk).
+        artifact_rows: dict[str, tuple[dict, dict, int]] = {}
+        newest_whole_tree: dict[tuple[str, str], tuple[tuple[float, int], dict[str, str]]] = {}
+        with self.db.read_connection() as conn:
+            for step in all_steps:
+                if step['state'] not in self.STALE_CHECK_STATES:
+                    continue
+                try:
+                    self._packet(step)
+                    self._bindings(step)
+                except Exception:
+                    continue
+                if any(f['status'] == 'open' for f in step['checkpoint'].get('findings', [])):
+                    continue
+                v = self._latest_verification(step, 'integrated')
+                if v is None or v['verdict'] != 'PASS' or v['verifier_agent_id'] != step['verifier_agent_id']:
+                    continue
+                row = conn.execute(
+                    "SELECT rowid AS _art_rowid, id, step_id, scope, packet_version, attempt, "
+                    "CASE WHEN json_valid(descriptor_json) THEN json_remove(descriptor_json, '$.verification_manifest') "
+                    "ELSE descriptor_json END AS descriptor_json, digest, created_at, contract_revision "
+                    "FROM workflow_artifacts WHERE id=?",
+                    (v['artifact_id'],),
+                ).fetchone()
+                if row is None:
+                    continue
+                art_rowid = int(row['_art_rowid'])
+                artifact = _decode(row)
+                descriptor = artifact['descriptor']
+                if descriptor.get('integrated_generation') != step['checkpoint'].get('integrated_generation'):
+                    continue
+                if {x['criterion'] for x in v['criteria_results']} != set(step['criteria']):
+                    continue
+                if descriptor.get('paths') is None:
+                    has_candidate = conn.execute(
+                        '''SELECT 1 FROM workflow_artifacts a JOIN verification_records vr ON a.id=vr.artifact_id
+                           WHERE a.step_id=? AND a.scope='candidate' AND a.packet_version=? AND a.attempt=?
+                           AND a.contract_revision=? AND vr.verdict='PASS' AND vr.verifier_agent_id=? LIMIT 1''',
+                        (step['id'], step['packet_version'], step['attempt'],
+                         step['contract_revision'], step['verifier_agent_id']),
+                    ).fetchone()
+                    if has_candidate is None:
+                        continue
+                else:
+                    try:
+                        if not self._covers(self._required_capture_scope(step, 'integrated'), descriptor['paths']):
+                            continue
+                    except Exception:
+                        continue
+                artifact_rows[step['id']] = (v, artifact, art_rowid)
+                if descriptor.get('paths') is None and descriptor.get('mode') == 'snapshot':
+                    scope_key = (descriptor['root'], descriptor['mode'])
+                    order = (float(artifact['created_at']), art_rowid)
+                    prev = newest_whole_tree.get(scope_key)
+                    if prev is None or order > prev[0]:
+                        newest_whole_tree[scope_key] = (order, descriptor['manifest'])
+
+        db_proven: dict[str, dict] = {}
+        db_proven_keys: dict[str, tuple[str, tuple[str, ...] | None, str]] = {}
+        for step in candidates:
+            info = artifact_rows.get(step['id'])
+            if info is None:
+                continue
+            v, artifact, art_rowid = info
+            descriptor = artifact['descriptor']
+            changed_paths: list[str] | None = None
+            if descriptor.get('paths') is None and descriptor.get('mode') == 'snapshot':
+                newest = newest_whole_tree.get((descriptor['root'], descriptor['mode']))
+                if newest is not None and (float(artifact['created_at']), art_rowid) < newest[0]:
+                    before = descriptor['manifest']
+                    after = newest[1]
+                    if before != after:
+                        changed_paths = sorted(
+                            p for p in set(before) | set(after) if before.get(p) != after.get(p)
+                        )
+            try:
+                evidence_ok = evidence_current(v['evidence_manifest'])
+            except OSError:
+                evidence_ok = False
+            if not evidence_ok or changed_paths is not None:
+                db_proven[step['id']] = self._stale_entry(
+                    step, changed_paths if changed_paths is not None else []
+                )
+                paths = descriptor.get('paths')
+                db_proven_keys[step['id']] = (
+                    descriptor['root'],
+                    None if paths is None else tuple(paths),
+                    descriptor['mode'],
+                )
+
+        # Pass 2: live verification for remaining steps first (populates recaptures cache), then
+        # refresh db_proven steps against cached recaptures (or unbounded when deadline is None).
+        recaptures: dict = {}
+        live_stale: dict[str, dict] = {}
+        checked_live: set[str] = set()
+        remaining = [step for step in candidates if step['id'] not in db_proven]
+        proven_steps = [step for step in candidates if step['id'] in db_proven]
+        try:
+            for step in remaining:
+                try:
+                    self._valid_verification(step, 'integrated', recaptures=recaptures, deadline=deadline)
+                except CaptureDeadlineExceeded:
+                    raise
+                except WorkflowConflictError as exc:
+                    if is_stale_evidence(exc):
+                        live_stale[step['id']] = self._stale_entry(
+                            step, self._integrated_drift(step, recaptures, deadline=deadline)
+                        )
+                except Exception:  # advisory only: other failures surface at the authoritative gates
+                    pass
+                checked_live.add(step['id'])
+            for step in proven_steps:
+                if deadline is not None and db_proven_keys.get(step['id']) not in recaptures:
+                    continue
+                try:
+                    self._valid_verification(step, 'integrated', recaptures=recaptures, deadline=deadline)
+                except CaptureDeadlineExceeded:
+                    raise
+                except WorkflowConflictError as exc:
+                    if is_stale_evidence(exc):
+                        live_stale[step['id']] = self._stale_entry(
+                            step, self._integrated_drift(step, recaptures, deadline=deadline)
+                        )
+                except Exception:  # advisory only: other failures surface at the authoritative gates
+                    pass
+                checked_live.add(step['id'])
+        except CaptureDeadlineExceeded:
+            pass
+
+        stale: list[dict] = []
+        for step in candidates:
+            sid = step['id']
+            if sid in checked_live:
+                if sid in live_stale:
+                    stale.append(live_stale[sid])
+            elif sid in db_proven:
+                stale.append(db_proven[sid])
+        return stale
 
     def find_step_for_workspace(self, workspace_id: str) -> dict | None:
         ws = self.db.get_workspace(workspace_id)
@@ -1885,10 +2245,14 @@ class WorkflowService:
                 (run_id,)).fetchone()
             if native:
                 raise WorkflowConflictError(f"Unsettled native action {native['action_id']} ({native['status']})")
-            unresolved = conn.execute('''SELECT id FROM inbox_messages WHERE run_id=? AND
-                (status='accepted' OR (status='pending' AND kind!='notice')) LIMIT 1''', (run_id,)).fetchone()
+            unresolved = [dict(row) for row in conn.execute('''SELECT m.id,m.recipient,m.kind,m.status,m.step_id,
+                s.step_key,s.state,w.status AS worker_status,w.last_heartbeat_at,w.stall_threshold_sec
+                FROM inbox_messages m LEFT JOIN workflow_steps s ON s.id=m.step_id
+                LEFT JOIN workers w ON w.run_id=m.run_id AND w.name=m.recipient
+                WHERE m.run_id=? AND (m.status='accepted' OR (m.status='pending' AND m.kind!='notice'))
+                ORDER BY m.board_seq''', (run_id,))]
             if unresolved:
-                raise WorkflowConflictError('Missing workflow steps or unresolved inbox work')
+                raise WorkflowConflictError(unresolved_work_message(run_id, unresolved))
             if conn.execute("SELECT 1 FROM worker_controls WHERE run_id=? AND status='pending' LIMIT 1", (run_id,)).fetchone():
                 raise WorkflowConflictError('Acknowledge pending controls before completion')
             self.require_handled_human_messages(conn, run_id)
@@ -1897,7 +2261,7 @@ class WorkflowService:
         self.require_settled_work(run_id)
         steps = self._steps(run_id)
         if not steps:
-            raise WorkflowConflictError('Missing workflow steps or unresolved inbox work')
+            raise WorkflowConflictError(f'{SETTLED_WORK_PREFIX}: this run has no workflow steps')
         return steps
 
     def require_completion(self, run_id: str) -> None:
@@ -1905,11 +2269,21 @@ class WorkflowService:
         steps = self.completion_steps(run_id)
         criteria = set(self._criteria(self.db.get_task_packet(run_id)['acceptance_criteria']))
         covered = set()
+        stale: list[dict] = []
         for step in steps:
             if step['state'] != 'done':
-                raise WorkflowConflictError(f'Workflow step is not complete: {step["step_key"]}')
-            self._valid_verification(step, 'integrated')
+                raise WorkflowConflictError(f'Workflow step is not complete: {step["step_key"]} ({step["id"]}, '
+                                            f'state={step["state"]!r}, owner @{step["owner"]})')
+            try:
+                self._valid_verification(step, 'integrated')
+            except WorkflowConflictError as exc:
+                if not is_stale_evidence(exc):
+                    raise
+                stale.append(self._stale_entry(step))
             covered.update(step['criteria'])
+        if stale:
+            # No extra rescans for changed paths inside the run_update write transaction; the RPC adds them after rollback.
+            raise StaleVerificationEvidence(stale_evidence_message(stale))
         if covered != criteria:
             raise WorkflowConflictError('Workflow steps do not cover all frozen acceptance criteria')
 
@@ -1921,15 +2295,19 @@ class WorkflowService:
             steps = [_decode(r) for r in conn.execute('SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at', (run_id,))]
             records = [_decode(r) for r in conn.execute('''SELECT v.* FROM verification_records v JOIN workflow_steps s
                 ON s.id=v.step_id WHERE s.run_id=? ORDER BY v.created_at''', (run_id,))]
-            artifacts = [dict(r) for r in conn.execute('''SELECT a.id,a.step_id,a.scope,a.digest,a.created_at,a.descriptor_json FROM workflow_artifacts a
+            artifacts = [dict(r) for r in conn.execute('''SELECT a.id,a.step_id,a.scope,a.digest,a.created_at,
+                CASE WHEN json_valid(a.descriptor_json) THEN json_type(a.descriptor_json,'$.verification_manifest') ELSE NULL END AS _has_vm,
+                CASE WHEN json_valid(a.descriptor_json) THEN json_array_length(a.descriptor_json,'$.verification_manifest.commands') ELSE NULL END AS _vm_cmd_count
+                FROM workflow_artifacts a
                 JOIN workflow_steps s ON s.id=a.step_id WHERE s.run_id=? ORDER BY a.created_at''', (run_id,))]
             transitions = [dict(r) for r in conn.execute('''SELECT seq,summary,created_at FROM board_messages
                 WHERE run_id=? AND sender='workflow' AND channel='workflow' ORDER BY seq''', (run_id,))]
         for artifact in artifacts:
-            descriptor = json.loads(artifact.pop('descriptor_json'))
-            if run['workflow_version'] in {3, 4, 5} and 'verification_manifest' in descriptor:
+            has_vm = artifact.pop('_has_vm')
+            vm_cmd_count = artifact.pop('_vm_cmd_count')
+            if run['workflow_version'] in {3, 4, 5} and has_vm is not None:
                 artifact['evidence_level'] = 'local_collector_v1'
-                artifact['verification_command_count'] = len(descriptor['verification_manifest']['commands'])
+                artifact['verification_command_count'] = int(vm_cmd_count or 0)
         from orchestrator.board import _strip_step_manifests
         compact_steps = [_strip_step_manifests(s) for s in steps]
         # Dashboard reads stored observations only; gate use rehashes actual artifacts and evidence.

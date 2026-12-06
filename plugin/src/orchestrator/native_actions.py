@@ -386,6 +386,7 @@ class NativeActionStore:
                 if action != 'reconcile' and (not claim_token or row['claim_token'] != claim_token):
                     raise NativeActionConflictError('Stale native claim token')
                 source_race = None
+                binding_note = None
                 if action == 'begin':
                     if row['status'] != 'claimed':
                         raise NativeActionConflictError('Native action is not claimed')
@@ -393,6 +394,7 @@ class NativeActionStore:
                     if current != row['source_digest']:
                         raise NativeActionConflictError('Native source changed before begin')
                     status = 'invoking'
+                    commit_ts = time.time()
                 else:
                     allowed = {'invoking'} if action == 'record' else {'needs_reconciliation'}
                     if row['status'] not in allowed:
@@ -425,19 +427,23 @@ class NativeActionStore:
                         if source_race:
                             status = 'needs_reconciliation'
                     now_ts = time.time()
+                    commit_ts = max(now_ts, time.time())
                     if row['action_type'] == 'spawn_agent':
                         if status == 'confirmed':
                             expected_path = row['snapshot'].get('pending_agent_path')
                             bound_id = self._resolve_spawn_binding(expected_path, agent_id, result)
-                            self._apply_spawn_binding_in_tx(conn, row, bound_id, now_ts)
+                            binding_note = self._apply_spawn_binding_in_tx(conn, row, bound_id, commit_ts)
                         elif cancel and outcome in {'not_called', 'rejected'}:
-                            self._release_cancelled_spawn_in_tx(conn, row, result, now_ts)
+                            self._release_cancelled_spawn_in_tx(conn, row, result, commit_ts)
                     elif agent_id is not None and agent_id.strip() != row['snapshot'].get('agent_id'):
                         raise NativeActionConflictError(
                             'Explicit agent_id conflicts with bound recipient agent_id'
                         )
-                history = row['history'] + [dict(operation=action, source_race=source_race, outcome=outcome, evidence_ref=evidence_ref, evidence_digest=evidence_digest, result=result, at=time.time())]
-                conn.execute('UPDATE native_actions SET status=?,revision=revision+1,claim_token=?,lease_expires_at=?,outcome=?,evidence_ref=?,evidence_digest=?,result=?,history_json=?,updated_at=? WHERE action_id=?', (status, row['claim_token'] if action == 'begin' else None, row['lease_expires_at'] if action == 'begin' else None, outcome, evidence_ref, evidence_digest, result, json.dumps(history, ensure_ascii=False), time.time(), action_id))
+                entry = dict(operation=action, source_race=source_race, outcome=outcome, evidence_ref=evidence_ref, evidence_digest=evidence_digest, result=result, at=commit_ts)
+                if binding_note:
+                    entry['worker_status_kept'] = binding_note
+                history = row['history'] + [entry]
+                conn.execute('UPDATE native_actions SET status=?,revision=revision+1,claim_token=?,lease_expires_at=?,outcome=?,evidence_ref=?,evidence_digest=?,result=?,history_json=?,updated_at=? WHERE action_id=?', (status, row['claim_token'] if action == 'begin' else None, row['lease_expires_at'] if action == 'begin' else None, outcome, evidence_ref, evidence_digest, result, json.dumps(history, ensure_ascii=False), commit_ts, action_id))
             return self.get(action_id)
 
     @staticmethod
@@ -556,14 +562,26 @@ class NativeActionStore:
                     'UPDATE workflow_steps SET verifier_agent_id=?, checkpoint_json=?, updated_at=? WHERE id=?',
                     (bound_agent_id, json.dumps(cp, ensure_ascii=False, sort_keys=True, separators=(',', ':')), now, step['id']),
                 )
-        conn.execute(
-            "UPDATE workers SET agent_id=?, pending_agent_path=NULL, status='working', last_heartbeat_at=?, stalled_alerted=0, updated_at=? WHERE run_id=? AND name=?",
-            (bound_agent_id, now, now, run_id, recipient),
-        )
+        run_status = conn.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()['status']
+        note = None
+        if run_status == 'active':
+            conn.execute(
+                "UPDATE workers SET agent_id=?, pending_agent_path=NULL, status='working', last_heartbeat_at=?, stalled_alerted=0, updated_at=? WHERE run_id=? AND name=?",
+                (bound_agent_id, now, now, run_id, recipient),
+            )
+        else:
+            # A finished run never revives a member: record the binding, keep the recorded status.
+            kept = conn.execute('SELECT status FROM workers WHERE run_id=? AND name=?', (run_id, recipient)).fetchone()
+            conn.execute(
+                'UPDATE workers SET agent_id=?, pending_agent_path=NULL, updated_at=? WHERE run_id=? AND name=?',
+                (bound_agent_id, now, run_id, recipient),
+            )
+            note = f"Run is {run_status}; worker status left {kept['status'] if kept else None!r}"
         conn.execute(
             "UPDATE inbox_messages SET recipient_agent_id=? WHERE run_id=? AND recipient=? AND (recipient_agent_id='' OR recipient_agent_id IS NULL)",
             (bound_agent_id, run_id, recipient),
         )
+        return note
 
     @staticmethod
     def _release_cancelled_spawn_in_tx(conn, row, evidence, now):

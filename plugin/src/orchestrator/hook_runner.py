@@ -75,6 +75,9 @@ _RPC_STOP_HARD_VETO_STATUSES = frozenset({
     "host_unknown",
 })
 
+# Classifications a daemon-flagged stuck step (`stuck_steps`) can carry: heartbeat expiry, observed idle, observed ended.
+_RPC_STOP_STUCK_STATUSES = frozenset({"host_unknown", "no_progress", "user_decision", "ready", "normal_wait"})
+
 MAX_STARTUP_SESSION_CONTEXT_CHARS = 220
 
 _MODE_PROMPT_RE = re.compile(
@@ -433,8 +436,15 @@ def evaluate_rpc_hook_response_for_stop(
         prog_cls = prog_cls.get("classification")
     if prog_cls is not None:
         cls_str = str(prog_cls)
-        closeout = cls_str == "completed" and run_status == "active" and rpc_result.get("awaiting_closeout") is True
-        if not closeout and (cls_str in _RPC_STOP_HARD_VETO_STATUSES or cls_str and cls_str not in {"ready", "normal_wait"}):
+        # All steps done: closeout is due, or stale integrated evidence names steps to reverify first.
+        closeout = cls_str == "completed" and run_status == "active" and (
+            rpc_result.get("awaiting_closeout") is True or bool(rpc_result.get("stale_evidence"))
+        )
+        # A step whose bound agent looks gone (expired heartbeat, or observed idle/ended) with no human-gated
+        # blocker: the daemon names it once per stuck episode instead of leaving the run active forever.
+        stuck = cls_str in _RPC_STOP_STUCK_STATUSES and run_status == "active" and bool(rpc_result.get("stuck_steps"))
+        if not closeout and not stuck and (
+                cls_str in _RPC_STOP_HARD_VETO_STATUSES or cls_str and cls_str not in {"ready", "normal_wait"}):
             return (False, "")
 
     blocked_key = str(rpc_result.get("blocked_key") or "")

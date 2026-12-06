@@ -116,7 +116,8 @@ def test_api_run_status_delegates_parameters_and_returns_run_and_residuals(
                 },
             }
 
-        monkeypatch.setattr(app.state.dispatcher, "dispatch", fake_dispatch)
+        # The endpoint delegates to run_update through the active-only manual-close entry point.
+        monkeypatch.setattr(app.state.dispatcher, "close_active_run", lambda arguments: fake_dispatch("run_update", arguments))
 
         resp = client.post(
             f"/api/runs/{run['id']}/status",

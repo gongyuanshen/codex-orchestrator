@@ -2449,9 +2449,24 @@ class WorkspaceManager:
             worker = conn.execute("""SELECT name FROM workers WHERE run_id=? AND status='working'
                 AND (name=? OR workspace_id=?) ORDER BY name LIMIT 1""",
                 (ws["run_id"], ws["worker_name"], ws["id"])).fetchone()
-        if worker:
-            return (f"Worker {worker['name']} is still recorded as working; confirm it ended "
-                    "and record worker_status_update(status='stopped') before cleanup")
+            if worker:
+                return (f"Worker {worker['name']} is still recorded as working; confirm it ended "
+                        "and record worker_status_update(status='stopped') before cleanup")
+            candidates = conn.execute(
+                """SELECT name, updated_at FROM workers
+                WHERE run_id=? AND status!='killed' AND (name=? OR workspace_id=?)
+                ORDER BY name""",
+                (ws["run_id"], ws["worker_name"], ws["id"]),
+            ).fetchall()
+            for candidate in candidates:
+                if self.db._post_close_confirmed_spawn_ts(
+                    conn, ws["run_id"], candidate["name"], float(candidate["updated_at"])
+                ) is not None:
+                    return (
+                        f"Worker {candidate['name']} had a spawn confirmed after the run ended and has not "
+                        "been confirmed stopped; confirm it ended and record "
+                        "worker_status_update(status='stopped') before cleanup"
+                    )
         return None
 
     def _workspace_gc_safety(
