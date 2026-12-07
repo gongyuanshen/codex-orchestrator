@@ -2464,8 +2464,8 @@ class WorkspaceManager:
                 ) is not None:
                     return (
                         f"Worker {candidate['name']} had a spawn confirmed after the run ended and has not "
-                        "been confirmed stopped; confirm it ended and record "
-                        "worker_status_update(status='stopped') before cleanup"
+                        "been confirmed stopped; confirm it ended, then use 标记已停止 on that member in the "
+                        "console (or record worker_status_update(status='stopped')) before cleanup"
                     )
         return None
 

@@ -377,6 +377,16 @@
     return isRunEnded() && Object.hasOwn(LEFTOVER_WORKER_STATUS_LABELS, String(worker?.status || '').toLowerCase());
   }
 
+  // 任务结束后才确认派生（spawn）的成员：即使登记为已暂停，其工作区仍受守卫保护，需人工确认已停止。
+  function isPostCloseSpawnUnconfirmed(worker) {
+    return isRunEnded() && worker?.post_close_spawn_unconfirmed === true &&
+      String(worker?.status || '').toLowerCase() !== 'killed';
+  }
+
+  function needsEndedStopConfirm(worker) {
+    return isLeftoverWorker(worker) || isPostCloseSpawnUnconfirmed(worker);
+  }
+
   function labelMemberStatus(status) {
     return isLeftoverWorker({ status })
       ? LEFTOVER_WORKER_STATUS_LABELS[String(status).toLowerCase()]
@@ -5189,27 +5199,43 @@
 
   // 已结束任务的残留成员：无协调者可回执控制请求，只能由人工核实后把登记改为已停止。
   function renderLeftoverControl(worker) {
-    if (!isLeftoverWorker(worker)) return '';
+    if (!needsEndedStopConfirm(worker)) return '';
+    const postClose = !isLeftoverWorker(worker);
+    const situation = postClose
+      ? `任务${escapeHtml(labelRunStatus(state.run?.status))}后，该成员的派生（spawn）才被确认，宿主子代理可能仍在其工作区内运行；在人工确认其已停止前，该工作区的清理/作废会被安全守卫拒绝。`
+      : `任务${escapeHtml(labelRunStatus(state.run?.status))}，该成员仍登记为「${escapeHtml(labelWorkerStatus(worker.status))}」，宿主子代理可能早已结束。`;
     return `<div class="inspector-section leftover-control">
       <div class="inspector-section-head">
-        <span class="inspector-section-title">任务已结束 · 登记未收尾</span>
+        <span class="inspector-section-title">${postClose ? '任务已结束 · 结束后派生待确认' : '任务已结束 · 登记未收尾'}</span>
         ${renderMemberStatusPill(worker.status, false)}
       </div>
-      <div class="actions-note">任务${escapeHtml(labelRunStatus(state.run?.status))}，该成员仍登记为「${escapeHtml(labelWorkerStatus(worker.status))}」，宿主子代理可能早已结束。核实宿主确已结束后可标记为已停止：只更新登记记录并在消息板留痕，不会中断或终止任何宿主进程；工作区文件保留，清理仍受安全守卫保护。</div>
+      <div class="actions-note">${situation}核实宿主确已结束后可标记为已停止：只更新登记记录并在消息板留痕，不会中断或终止任何宿主进程；工作区文件保留，清理仍受安全守卫保护。</div>
       <div class="actions-grid">
         <button type="button" class="btn btn-warning" data-action="mark-ended-stopped" data-worker-id="${escapeHtml(worker.id)}" ${state.actionBusy ? 'disabled' : ''}>标记已停止</button>
       </div>
     </div>`;
   }
 
+  function describeEndedStopError(err) {
+    const raw = String(err?.message || '');
+    if (/nothing to clear/i.test(raw)) return `该成员登记已是最终状态，无需再标记；页面已刷新。（${raw}）`;
+    if (/changed since it was reviewed/i.test(raw)) return `成员登记在你查看后已变化；页面已刷新，请核对后重新确认。（${raw}）`;
+    if (/still active/i.test(raw)) return `任务仍在进行中，请改用「请求暂停」走协调者控制通道。（${raw}）`;
+    if (/pending control/i.test(raw)) return `该成员有待处理的控制请求，请先处理。（${raw}）`;
+    return raw || '服务端拒绝了该操作。';
+  }
+
   async function markEndedRunWorkerStopped(workerId) {
     const version = state.contextVersion;
     const worker = state.workers.find((w) => String(w.id) === String(workerId));
-    if (!worker || !isLeftoverWorker(worker) || state.actionBusy) return;
+    if (!worker || !needsEndedStopConfirm(worker) || state.actionBusy) return;
     const age = getHeartbeatAgeSec(worker.last_heartbeat_at);
+    const situation = isLeftoverWorker(worker)
+      ? `任务${labelRunStatus(state.run?.status)}，该成员仍登记为「${labelWorkerStatus(worker.status)}」（最近心跳：${formatAge(age)}）。`
+      : `任务${labelRunStatus(state.run?.status)}后才确认了该成员的派生（spawn），其工作区在确认停止前不可清理（最近心跳：${formatAge(age)}）。`;
     const ok = window.confirm(`确认将 @${normalizeHandle(worker.name)} 标记为已停止？
 
-任务${labelRunStatus(state.run?.status)}，该成员仍登记为「${labelWorkerStatus(worker.status)}」（最近心跳：${formatAge(age)}）。
+${situation}
 此操作只更新编排登记记录并在消息板留痕，不会中断或终止任何宿主进程或子代理；工作区文件全部保留。
 请先确认宿主子代理确已结束。`);
     if (!ok) return;
@@ -5229,13 +5255,13 @@
       if (resp?.ok !== true || resp.record_only !== true || String(resp.worker?.id) !== String(workerId) || resp.worker.status !== 'stopped') {
         throw new Error('响应格式错误：未确认成员登记已改为已停止');
       }
-      upsertWorker(resp.worker);
+      upsertWorker({ ...resp.worker, post_close_spawn_unconfirmed: false });
       showToast('已标记为已停止', '仅更新了登记记录；宿主进程未受影响，工作区文件保留。', 'success', 4000);
     } catch (err) {
       if (version !== state.contextVersion) return;
       const conflict = err.status === 409;
-      showToast(conflict ? '标记被拒绝：登记已变化' : '标记已停止失败', err.message, conflict ? 'warning' : 'error', 6000);
-      if (conflict && state.selectedRunId) void refreshSnapshot(state.selectedRunId, { silent: true });
+      showToast(conflict ? '标记被拒绝：登记已变化' : '标记已停止失败', describeEndedStopError(err), conflict ? 'warning' : 'error', 6000);
+      if ((conflict || err.status === 400) && state.selectedRunId) void refreshSnapshot(state.selectedRunId, { silent: true });
     } finally {
       if (version === state.contextVersion) {
         state.actionBusy = false;
@@ -5754,6 +5780,11 @@
     } catch (err) {
       if (version !== state.contextVersion) return;
       showToast('操作执行失败', err.message, 'error');
+      // A refused stop/kill usually means this view is stale (e.g. the run already ended): resync it.
+      if ((action === 'status-stopped' || action === 'status-killed') &&
+          (err.status === 400 || err.status === 409) && state.selectedRunId) {
+        void refreshSnapshot(state.selectedRunId, { silent: true });
+      }
     } finally {
       if (version !== state.contextVersion) return;
       state.actionBusy = false;

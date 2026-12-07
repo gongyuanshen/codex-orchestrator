@@ -20,6 +20,22 @@ def _check_deadline(deadline: float | None) -> None:
         raise CaptureDeadlineExceeded('Content capture exceeded deadline')
 
 
+_BOUNDED_HASH_CHUNK = 1 << 20
+
+
+def _sha256_file_bounded(path: Path, deadline: float | None) -> str:
+    """Same digest as workspace_mgr._sha256_file, checking ``deadline`` between 1 MiB chunks."""
+    h = hashlib.sha256()
+    with path.open('rb') as fh:
+        while True:
+            _check_deadline(deadline)
+            chunk = fh.read(_BOUNDED_HASH_CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
                                      separators=(',', ':')).encode('utf-8')).hexdigest()
@@ -155,6 +171,8 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
     if not root.is_dir():
         raise ValueError('Artifact scope root must be a directory')
     triignore = _parse_triignore(_read_triignore(root))
+    # Bounded captures also check the deadline inside a single large file, not only between files.
+    hash_file = _sha256_file if deadline is None else (lambda path: _sha256_file_bounded(path, deadline))
     manifest = {}
     normalized = None
     if paths is not None:
@@ -183,12 +201,12 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
                     triignore=triignore,
                     exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
                     is_reparse=_is_reparse_or_symlink,
-                    sha256_file=_sha256_file,
+                    sha256_file=hash_file,
                     deadline=deadline,
                 )
             elif target.is_file():
                 _check_deadline(deadline)
-                matches = {} if triignore.is_rel_path_excluded(name) else {name: _sha256_file(target)}
+                matches = {} if triignore.is_rel_path_excluded(name) else {name: hash_file(target)}
             elif target.exists():
                 raise ValueError(f'Artifact scope is not a regular file or directory: {raw}')
             else:
@@ -205,7 +223,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
             triignore=triignore,
             exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
             is_reparse=_is_reparse_or_symlink,
-            sha256_file=_sha256_file,
+            sha256_file=hash_file,
             deadline=deadline,
         )
     result = {'root': str(root), 'mode': mode, 'paths': normalized,

@@ -11,6 +11,7 @@ from typing import Any
 
 from orchestrator.artifacts import (
     CaptureDeadlineExceeded,
+    _check_deadline,
     capture_content,
     capture_evidence,
     digest,
@@ -1970,7 +1971,17 @@ class WorkflowService:
         differs from a newer integrated artifact on the same (root, mode). Then runs the live gate check
         sharing one scan per capture scope; if ``deadline`` is exceeded during live recapture, returns
         the already-proven stale entries cleanly without raising.
+
+        The whole scan honours ``deadline`` (hook callers): if it has already passed, or passes during
+        the DB-only pass, nothing is proven and [] is returned (the closeout/complete gates still 409
+        with the full stale list), so this advisory check never pushes a hook past its client timeout;
+        the live pass re-checks it before every step.
         """
+        def expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
+
+        if expired():
+            return []
         all_steps = self._steps_light(run_id)
         candidates = [
             step for step in all_steps
@@ -1986,6 +1997,8 @@ class WorkflowService:
             for step in all_steps:
                 if step['state'] not in self.STALE_CHECK_STATES:
                     continue
+                if expired():
+                    return []
                 try:
                     self._packet(step)
                     self._bindings(step)
@@ -2036,6 +2049,7 @@ class WorkflowService:
                     if prev is None or order > prev[0]:
                         newest_whole_tree[scope_key] = (order, descriptor['manifest'])
 
+        # Past this point the DB-only proofs are kept even if the live pass below runs out of time.
         db_proven: dict[str, dict] = {}
         db_proven_keys: dict[str, tuple[str, tuple[str, ...] | None, str]] = {}
         for step in candidates:
@@ -2078,6 +2092,7 @@ class WorkflowService:
         proven_steps = [step for step in candidates if step['id'] in db_proven]
         try:
             for step in remaining:
+                _check_deadline(deadline)
                 try:
                     self._valid_verification(step, 'integrated', recaptures=recaptures, deadline=deadline)
                 except CaptureDeadlineExceeded:
@@ -2093,6 +2108,7 @@ class WorkflowService:
             for step in proven_steps:
                 if deadline is not None and db_proven_keys.get(step['id']) not in recaptures:
                     continue
+                _check_deadline(deadline)
                 try:
                     self._valid_verification(step, 'integrated', recaptures=recaptures, deadline=deadline)
                 except CaptureDeadlineExceeded:

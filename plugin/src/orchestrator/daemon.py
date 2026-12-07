@@ -1622,6 +1622,15 @@ def create_app(
         enriched_workers, helper_subagents, session_subagents, model_summary = _enrich_snapshot_agents(
             database, dashboard_run, status_summary["workers"]
         )
+        # Members whose spawn was confirmed after the run ended keep their workspace guarded until a human
+        # confirms they stopped; the console offers 标记已停止 for them even when recorded 'stopped'.
+        unconfirmed = (
+            database.post_close_spawn_unconfirmed_names(run_id) if run["status"] in ENDED_RUN_STATUSES else set()
+        )
+        enriched_workers = [
+            {**w, "post_close_spawn_unconfirmed": w.get("name") in unconfirmed and w.get("status") != "killed"}
+            for w in enriched_workers
+        ]
 
         channels = [ch["channel"] for ch in status_summary["channels"]]
         for default_ch in ("main", "human"):
@@ -1929,13 +1938,17 @@ def create_app(
         if run is None or run["status"] not in ENDED_RUN_STATUSES:
             return None
         if body.get("confirm") is not True:
+            # A stale console view's plain 暂停 lands here: say the run ended (like the control path) rather
+            # than asking for a confirm=true the button cannot send. The record-only clear needs confirm=true.
+            ended = {"completed": "完成", "archived": "归档", "failed": "失败"}.get(run["status"], "结束")
             raise ValueError(
-                "Marking a finished run's member stopped requires explicit confirmation (confirm=true); "
-                "it only updates the record and does not stop any host process"
+                f"Run is not active (任务已{ended}，请刷新页面；仅更新登记请使用「标记已停止」，"
+                "该操作需 confirm=true)"
             )
         updated, message = state.db.mark_ended_run_worker_stopped(
             worker_id, reason=body.get("reason"), expected_updated_at=body.get("expected_updated_at"),
         )
+        updated = {**updated, "post_close_spawn_unconfirmed": False}
         state.event_bus.publish("worker_updated", {"run_id": updated["run_id"], "worker": updated}, run_id=updated["run_id"])
         state.event_bus.publish("board_message", {"run_id": updated["run_id"], "message": message}, run_id=updated["run_id"])
         return {"ok": True, "worker": updated, "record_only": True, "workspace_preserved": True,

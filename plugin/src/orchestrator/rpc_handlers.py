@@ -4140,12 +4140,16 @@ class RpcDispatcher:
                 if isinstance(native_obs, dict) and bound_agent_id
                 else None
             )
-            acknowledged_running = bool(
-                cause == "heartbeat_expired"
-                and isinstance(obs, dict)
-                and obs.get("state") == "running"
+            # Any host observation recorded for this dispatch/wake epoch acknowledges an expired heartbeat:
+            # once a recorded idle/ended observation merely ages out of the stall window, the cause falls back
+            # to heartbeat_expired, which must not re-arm the block (it would alternate keys every turn).
+            observed_this_epoch = bool(
+                isinstance(obs, dict)
+                and obs.get("state") in {"running", "idle", "interrupted", "ended"}
                 and (obs.get("observed_at") or 0) >= dispatch_epoch
             )
+            acknowledged = cause == "heartbeat_expired" and observed_this_epoch
+            acknowledged_running = acknowledged and obs.get("state") == "running"
             entry: dict[str, Any] = {
                 "step_id": step["id"],
                 "step_key": step["step_key"],
@@ -4163,35 +4167,52 @@ class RpcDispatcher:
                     if m["step_id"] == step["id"] and m["recipient"] == worker["name"]
                 ],
             }
+            if acknowledged:
+                entry["acknowledged"] = True
+                entry["acknowledged_observation"] = obs.get("state")
             if acknowledged_running:
                 entry["acknowledged_running"] = True
             stuck.append(entry)
         return stuck
 
-    @staticmethod
-    def _stuck_stop_reason(run_id: str, stuck: list[dict[str, Any]]) -> str:
+    # The client hook caps a stop reason at hook_runner.MAX_STOP_REASON_CHARS (500); keep a margin.
+    _STUCK_REASON_BUDGET = 480
+    _STUCK_REASON_NAMED = 2
+
+    @classmethod
+    def _stuck_stop_reason(cls, run_id: str, stuck: list[dict[str, Any]]) -> str:
         causes = {
             "heartbeat_expired": "心跳已超时 {age}s，宿主状态未知",
             "observed_idle": "宿主观测为空闲/中断，尚未提交",
             "observed_ended": "宿主观测为已结束，尚未提交",
         }
+        shown = stuck[: cls._STUCK_REASON_NAMED]
         names = "；".join(
             f"{e['step_key']}({e['state']}, step_id=\"{e['step_id']}\") @{e['worker']} "
             + causes[e["cause"]].format(age=e["heartbeat_age_sec"])
-            for e in stuck
+            for e in shown
         )
+        if len(stuck) > len(shown):
+            names += f"；另有 {len(stuck) - len(shown)} 项（{','.join(e['step_key'] for e in stuck[len(shown):])}）"
         roles = {e["role"] for e in stuck}
         submit = " / ".join(
             tool for role, tool in (("owner", 'workflow_author_turn(phase="submit")'),
                                     ("verifier", 'workflow_verifier_turn(phase="record")'))
             if role in roles
         )
-        return (
-            f"Run {run_id} 有步骤卡住：{names}。先用 list_agents / wait_agent 观测宿主，再 "
+        head = f"Run {run_id} 有步骤卡住："
+        tail = (
+            "。先用 list_agents / wait_agent 观测宿主，再 "
             "workflow_step_advance(action=\"observe\") 记录；若子代理仍在运行，等待或 send_message 催其 "
             f"{submit}；若已结束，用 followup_task 在原线程重新派发该步骤（不换人）；若放弃这项工作，确认成员已停止后用 "
             "run_update(status=\"archived\") 归档。不要在同一目录新开 run 绕过。"
         )
+        # The recovery and the archive / no-second-run guidance must survive the hook's truncation, so
+        # only the named list is shortened (stuck_steps carries every step_id).
+        budget = cls._STUCK_REASON_BUDGET - len(head) - len(tail)
+        if len(names) > budget:
+            names = names[: max(0, budget - 1)].rstrip() + "…"
+        return head + names + tail
 
     def _session_run_hook_result(
         self,
@@ -4285,10 +4306,12 @@ class RpcDispatcher:
         ]
         if all_steps_done_with_uncovered:
             resume_parts.append(f"uncovered_criteria={len(uncovered_criteria)}")
+        # Owners/verifiers of stale steps that are stopped/killed: only they make the reverify recovery
+        # human-gated. An unrelated stopped member must not silence the stale-evidence Stop block.
+        paused_stale_workers: list[str] = []
         if stale_evidence:
             workers_by_name = {w["name"]: w for w in workers}
             steps_by_id = {s["id"]: s for s in wf["steps"]}
-            paused_stale_workers: list[str] = []
             seen_paused: set[str] = set()
             for entry in stale_evidence:
                 step_info = steps_by_id.get(entry["step_id"])
@@ -4367,7 +4390,11 @@ class RpcDispatcher:
             has_paused_workers = any(
                 w["status"] in {"stopped", "killed"} for w in workers
             )
-            effective_paused_workers = has_paused_workers and not awaiting_closeout
+            # All steps done: a stopped member does not gate closeout, nor the reverify of a stale step
+            # unless that step's own owner/verifier is the one stopped (then it is a human decision).
+            effective_paused_workers = has_paused_workers and not (
+                awaiting_closeout or (bool(stale_evidence) and not paused_stale_workers)
+            )
             hard_blocker_classes = {
                 "inactive",
                 "user_decision",
@@ -4497,7 +4524,7 @@ class RpcDispatcher:
                 # looks gone would otherwise keep the run active forever, so name it once per stuck episode
                 # (stuck blocked_key) when no human-gated blocker is present; the coordinator can observe the
                 # host, wait, wake the same agent or archive, and the next Stop passes.
-                any(not e.get("acknowledged_running") for e in stuck_steps)
+                any(not e.get("acknowledged") for e in stuck_steps)
                 and run["status"] == "active"
                 and not stop_hook_active
                 and binding.get("last_stop_blocked_key") != blocked_key
@@ -4509,7 +4536,7 @@ class RpcDispatcher:
             ):
                 should_block = True
                 stop_reason = self._stuck_stop_reason(
-                    run_id, [e for e in stuck_steps if not e.get("acknowledged_running")]
+                    run_id, [e for e in stuck_steps if not e.get("acknowledged")]
                 )
 
         return {

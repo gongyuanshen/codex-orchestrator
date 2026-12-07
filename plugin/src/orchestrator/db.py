@@ -2162,33 +2162,87 @@ class Database:
                          (request_id, worker["run_id"], worker_id, worker["agent_id"], status, time.time()))
             return dict(conn.execute("SELECT * FROM worker_controls WHERE id = ?", (request_id,)).fetchone())
 
-    @staticmethod
-    def _post_close_confirmed_spawn_ts(
-        conn: sqlite3.Connection, run_id: str, worker_name: str, worker_updated_at: float
-    ) -> float | None:
+    # History marker appended to a post-close confirmed spawn_agent row once the member is explicitly
+    # confirmed stopped/killed.  The guard is explicit state, not a timestamp comparison, so unrelated
+    # worker writes (re-register, status 'waiting', workspace_create, metadata sync) never lift it.
+    POST_CLOSE_STOP_CONFIRMED = "post_close_stop_confirmed"
+
+    @classmethod
+    def _post_close_spawn_rows(
+        cls, conn: sqlite3.Connection, run_id: str, worker_name: str
+    ) -> list[tuple[sqlite3.Row, list[Any]]]:
+        """Confirmed spawn_agent rows kept on a finished run whose member is not yet confirmed stopped."""
         rows = conn.execute(
             """
-            SELECT updated_at, history_json FROM native_actions
+            SELECT action_id, updated_at, history_json FROM native_actions
             WHERE run_id = ? AND recipient = ? AND action_type = 'spawn_agent'
-              AND status = 'confirmed' AND history_json LIKE '%"worker_status_kept"%'
-              AND updated_at >= ?;
+              AND status = 'confirmed' AND history_json LIKE '%"worker_status_kept"%';
             """,
-            (run_id, worker_name, worker_updated_at),
+            (run_id, worker_name),
         ).fetchall()
-        latest: float | None = None
+        unconfirmed: list[tuple[sqlite3.Row, list[Any]]] = []
         for row in rows:
             try:
                 history = json.loads(row["history_json"] or "[]")
             except (TypeError, ValueError):
                 continue
-            if isinstance(history, list) and any(
-                isinstance(entry, dict) and bool(entry.get("worker_status_kept"))
-                for entry in history
-            ):
-                ts = float(row["updated_at"])
-                if latest is None or ts > latest:
-                    latest = ts
+            if not isinstance(history, list):
+                continue
+            pending = False
+            for entry in history:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("worker_status_kept"):
+                    pending = True
+                elif entry.get("operation") == cls.POST_CLOSE_STOP_CONFIRMED:
+                    pending = False
+            if pending:
+                unconfirmed.append((row, history))
+        return unconfirmed
+
+    @classmethod
+    def _post_close_confirmed_spawn_ts(
+        cls, conn: sqlite3.Connection, run_id: str, worker_name: str, worker_updated_at: float | None = None
+    ) -> float | None:
+        """Latest post-close confirmed spawn of this member that no explicit stop confirmation followed.
+
+        ``worker_updated_at`` is accepted for call compatibility and deliberately ignored.
+        """
+        del worker_updated_at
+        latest: float | None = None
+        for row, _history in cls._post_close_spawn_rows(conn, run_id, worker_name):
+            ts = float(row["updated_at"])
+            if latest is None or ts > latest:
+                latest = ts
         return latest
+
+    @classmethod
+    def _confirm_post_close_spawn_stopped(
+        cls, conn: sqlite3.Connection, run_id: str, worker_name: str, *, at: float, via: str
+    ) -> int:
+        """Record the explicit stop confirmation on every guarding spawn row (row revision untouched)."""
+        marked = 0
+        for row, history in cls._post_close_spawn_rows(conn, run_id, worker_name):
+            history = history + [{"operation": cls.POST_CLOSE_STOP_CONFIRMED, "via": via, "at": at}]
+            conn.execute(
+                "UPDATE native_actions SET history_json = ? WHERE action_id = ?;",
+                (json.dumps(history, ensure_ascii=False), row["action_id"]),
+            )
+            marked += 1
+        return marked
+
+    def post_close_spawn_unconfirmed_names(self, run_id: str) -> set[str]:
+        """Member names of ``run_id`` guarded by a post-close confirmed spawn (for the web snapshot)."""
+        with self.read_connection() as conn:
+            names = [
+                r["recipient"] for r in conn.execute(
+                    """SELECT DISTINCT recipient FROM native_actions WHERE run_id = ?
+                       AND action_type = 'spawn_agent' AND status = 'confirmed'
+                       AND history_json LIKE '%"worker_status_kept"%';""",
+                    (run_id,),
+                )
+            ]
+            return {name for name in names if self._post_close_spawn_rows(conn, run_id, name)}
 
     def mark_ended_run_worker_stopped(
         self,
@@ -2237,6 +2291,9 @@ class Database:
             new_updated_at = max(now, worker_updated_at + 1e-6)
             if post_close_spawn_ts is not None:
                 new_updated_at = max(new_updated_at, post_close_spawn_ts + 1e-6)
+                self._confirm_post_close_spawn_stopped(
+                    conn, worker["run_id"], worker["name"], at=new_updated_at, via="dashboard"
+                )
             conn.execute(
                 "UPDATE workers SET status = 'stopped', stalled_alerted = 0, updated_at = ? WHERE id = ?;",
                 (new_updated_at, worker["id"]),
@@ -2441,6 +2498,10 @@ class Database:
                 )
                 if post_close_spawn_ts is not None:
                     new_updated_at = max(new_updated_at, post_close_spawn_ts + 1e-6)
+                    self._confirm_post_close_spawn_stopped(
+                        conn, existing["run_id"], existing["name"], at=new_updated_at,
+                        via=f"worker_status_update:{status}",
+                    )
             conn.execute(
                 """
                 UPDATE workers
