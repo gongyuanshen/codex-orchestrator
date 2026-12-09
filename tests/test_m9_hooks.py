@@ -861,7 +861,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
     upgrade_mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(upgrade_mod)
 
-    assert upgrade_mod.supported_schema(PLUGIN_DIR) == 10
+    assert upgrade_mod.supported_schema(PLUGIN_DIR) == 11
     assert upgrade_mod.package_identity(PLUGIN_DIR) == {
         "name": "tri-orchestrator",
         "version": "1.0.3",
@@ -891,6 +891,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
         "workflow5_direct_spawn_v1",
         "session_hooks_v1",
         "agent_model_tracking_v1",
+        "manifest_store_v1",
     ]
 
     state = {"capabilities": list(base_caps)}
@@ -902,7 +903,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
                 "ok": True,
                 "pid": os.getpid(),
                 "software_version": "1.0.3",
-                "schema_version": 10,
+                "schema_version": 11,
                 "data_dir": str(data_dir.resolve()),
                 "port": self.server.server_port,  # type: ignore[attr-defined]
                 "capabilities": state["capabilities"],
@@ -923,7 +924,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
                     "data_dir": str(data_dir.resolve()),
                     "port": srv.server_port,
                     "source_identity": {"name": "tri-orchestrator", "version": "1.0.3"},
-                    "supported_schema": 10,
+                    "supported_schema": 11,
                 }
             ),
             encoding="utf-8",
@@ -931,7 +932,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
-            # Missing 0.6.x capabilities must fail verification on schema 10
+            # Missing 0.6.x/1.0.4 capabilities must fail verification on schema 11
             with pytest.raises(upgrade_mod.UpgradeError, match="mismatch"):
                 upgrade_mod.verify(backup_dir)
 
@@ -939,7 +940,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
             with pytest.raises(upgrade_mod.UpgradeError, match="mismatch"):
                 upgrade_mod.verify(backup_dir)
 
-            # With all required capabilities (16 total) present, verification succeeds
+            # With all required capabilities (17 total) present, verification succeeds
             state["capabilities"] = base_caps + new_060_caps
             verified = upgrade_mod.verify(backup_dir)
             assert verified["status"] == "backend_verified"

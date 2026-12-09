@@ -125,7 +125,7 @@ def _rehearse(tmp_path: Path, target: Path, data: Path, codex_home: Path):
     assert prepared["database_before"]["schema_version"] == 8
     applied = upgrade("apply")
     assert applied["status"] == "applied_service_stopped"
-    assert applied["database_after"]["schema_version"] == 10
+    assert applied["database_after"]["schema_version"] == 11
 
     # The Windows venv launcher has a different PID from the Python it starts.
     daemon_python = sys.executable

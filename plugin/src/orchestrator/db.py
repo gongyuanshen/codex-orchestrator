@@ -18,9 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator import codex_bridge
+from orchestrator import manifest_store as _ms
 from orchestrator.config import Settings, get_settings
+from orchestrator.manifest_store import ManifestStore
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 TASK_NAME_RE = re.compile(r"^[a-z0-9_-]{1,48}$")
 PENDING_AGENT_PATH_RE = re.compile(r"^/root/[a-z0-9_-]{1,48}$")
@@ -55,24 +57,35 @@ class SchemaUpgradeRequired(RuntimeError):
     """An existing runtime database must be upgraded offline."""
 
 
-def require_runtime_schema(db_path: Path) -> None:
+def runtime_schema_version(db_path: Path) -> int | None:
+    """Stored schema version, or None for a missing/empty database file."""
     if not db_path.exists():
-        return
+        return None
     try:
         with codex_bridge.readonly_snapshot(db_path) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not tables:
-                return
-            version = conn.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0] \
+                return None
+            return int(conn.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0]) \
                 if "schema_migrations" in tables else 0
     except (OSError, sqlite3.Error) as exc:
         raise RuntimeError(f"Unable to read runtime schema: {db_path}") from exc
+
+
+def require_runtime_schema(db_path: Path, *, auto_upgrade_from: frozenset[int] = frozenset()) -> str | None:
+    """Refuse a newer schema, and an older one unless listed in ``auto_upgrade_from`` (then return 'auto')."""
+    version = runtime_schema_version(db_path)
+    if version is None:
+        return None
     if version > SCHEMA_VERSION:
         raise RuntimeError(f"Database schema {version} is newer than supported {SCHEMA_VERSION}")
     if version < SCHEMA_VERSION:
+        if version in auto_upgrade_from:
+            return "auto"
         raise SchemaUpgradeRequired(
             f"Database schema {version} requires offline upgrade to {SCHEMA_VERSION}; use scripts/upgrade.py"
         )
+    return None
 
 
 def _new_id(prefix: str) -> str:
@@ -99,6 +112,46 @@ def _json_loads(raw: str | None, fallback: Any) -> Any:
         return json.loads(raw)
     except json.JSONDecodeError:
         return fallback
+
+
+def _manifest_audit_enabled() -> bool:
+    return os.environ.get("TRI_ORCH_MANIFEST_AUDIT", "").strip() == "1"
+
+
+def _audit_inline_manifest(text: Any, kind: Any) -> int:
+    """SQL function for the test-time audit triggers: 1 when a whitelisted path holds a large inline manifest."""
+    if not _manifest_audit_enabled() or not isinstance(text, str) or kind not in _ms.MANIFEST_PATHS:
+        return 0
+    if len(text) < _ms.INLINE_THRESHOLD_BYTES and len(text.encode("utf-8")) < _ms.INLINE_THRESHOLD_BYTES:
+        return 0
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return 0
+    return 1 if _ms.inline_leaves(kind, value) else 0
+
+
+_AUDIT_TARGETS = (
+    ("workflow_steps", "checkpoint_json", "checkpoint"),
+    ("workflow_artifacts", "descriptor_json", "descriptor"),
+    ("workspaces", "snapshot_manifest_json", "workspace"),
+)
+
+
+def _install_manifest_audit(conn: sqlite3.Connection) -> None:
+    """TEMP triggers (this connection only) rejecting new inline whole-tree manifests (TRI_ORCH_MANIFEST_AUDIT=1)."""
+    existing = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    for table, column, kind in _AUDIT_TARGETS:
+        if table not in existing:
+            continue
+        for event, when in (("INSERT", "INSERT"), ("UPDATE", f"UPDATE OF {column}")):
+            conn.execute(
+                f"CREATE TEMP TRIGGER IF NOT EXISTS tri_manifest_audit_{table}_{event.lower()} "
+                f"BEFORE {when} ON main.{table} "
+                f"WHEN tri_inline_manifest(NEW.{column}, '{kind}') "
+                f"BEGIN SELECT RAISE(ABORT, 'tri-orchestrator manifest audit: inline manifest written to "
+                f"{table}.{column}'); END"
+            )
 
 
 def _is_port_bindable(port: int, host: str = "127.0.0.1") -> bool:
@@ -396,7 +449,15 @@ def _board_message_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _workspace_from_row(row: sqlite3.Row) -> dict[str, Any]:
+def _workspace_from_row(
+    row: sqlite3.Row, store: ManifestStore | None = None, *, expand_files: bool = True
+) -> dict[str, Any]:
+    manifest = _json_loads(row["snapshot_manifest_json"], {})
+    if isinstance(manifest, dict):
+        if not expand_files:
+            manifest.pop("files", None)
+        elif store is not None:
+            manifest = store.expand("workspace", manifest)
     return {
         "id": row["id"],
         "run_id": row["run_id"],
@@ -409,7 +470,7 @@ def _workspace_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "mode": row["mode"],
         "assigned_port": row["assigned_port"],
         "status": row["status"],
-        "snapshot_manifest": _json_loads(row["snapshot_manifest_json"], {}),
+        "snapshot_manifest": manifest,
         "snapshot_manifest_json": row["snapshot_manifest_json"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -723,6 +784,7 @@ class Database:
         self._local = threading.local()
         self._conns_by_tid: dict[int, sqlite3.Connection] = {}
         self._closed = False
+        self.manifests = ManifestStore(self)
 
         if init_schema:
             try:
@@ -761,6 +823,9 @@ class Database:
                     time.sleep(0.05 * (attempt + 1))
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
+        if _manifest_audit_enabled():
+            conn.create_function("tri_inline_manifest", 2, _audit_inline_manifest)
+            _install_manifest_audit(conn)
         return conn
 
     def connect(self) -> sqlite3.Connection:
@@ -869,6 +934,21 @@ class Database:
             for column in ("step_packet_version", "step_attempt", "step_contract_revision"):
                 if column not in inbox_columns:
                     conn.execute(f"ALTER TABLE inbox_messages ADD COLUMN {column} INTEGER")
+            # Schema 11: content-addressed manifests.  Phase A only creates the tables and the compaction
+            # cursors; existing rows are rewritten later in small batches by compact_manifests().
+            conn.execute(_ms.BLOBS_SQL)
+            conn.execute(_ms.COMPACTION_SQL)
+            if version < 11:
+                completed = time.time() if version == 0 else None
+                for table, _column, _kind in _ms.MANIFEST_COLUMNS:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO manifest_compaction "
+                        "(table_name, last_rowid, rows_rewritten, started_at, completed_at) VALUES (?, 0, 0, NULL, ?)",
+                        (table, completed),
+                    )
+            if _manifest_audit_enabled():
+                conn.create_function("tri_inline_manifest", 2, _audit_inline_manifest)
+                _install_manifest_audit(conn)
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?);",
                 (SCHEMA_VERSION, time.time()),
@@ -900,6 +980,212 @@ class Database:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    # ------------------------------------------------------------------
+    # Content-addressed manifests (schema 11)
+    # ------------------------------------------------------------------
+
+    def dump_checkpoint(self, conn: sqlite3.Connection, checkpoint: Any) -> str:
+        """Canonical checkpoint text with large whole-tree manifests stored as blob references."""
+        return _ms._dump_canonical(self.manifests.encode(conn, "checkpoint", checkpoint))
+
+    def dump_descriptor(self, conn: sqlite3.Connection, descriptor: Any) -> str:
+        return _ms._dump_canonical(self.manifests.encode(conn, "descriptor", descriptor))
+
+    def dump_workspace_manifest(self, conn: sqlite3.Connection, snapshot_manifest: Any) -> str:
+        """Compact (insertion-ordered) workspace manifest text; a str argument is parsed first."""
+        if snapshot_manifest is None:
+            return "{}"
+        value = json.loads(snapshot_manifest) if isinstance(snapshot_manifest, str) else snapshot_manifest
+        return _ms._dump_compact(self.manifests.encode(conn, "workspace", value))
+
+    def manifest_compaction_status(self) -> dict[str, Any]:
+        """{done, remaining_rows}: rows not yet visited by the compaction cursor (cheap COUNT on rowids)."""
+        with self.read_connection() as conn:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='manifest_compaction'"
+            ).fetchone():
+                return {"done": False, "remaining_rows": None}
+            cursors = {row["table_name"]: row for row in conn.execute("SELECT * FROM manifest_compaction")}
+            remaining = 0
+            done = True
+            for table, _column, _kind in _ms.MANIFEST_COLUMNS:
+                cursor = cursors.get(table)
+                if cursor is not None and cursor["completed_at"] is not None:
+                    continue
+                done = False
+                last = int(cursor["last_rowid"]) if cursor is not None else 0
+                remaining += int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE rowid > ?", (last,)).fetchone()[0])
+            return {"done": done, "remaining_rows": remaining}
+
+    def _expand_verified(self, kind: str, value: Any, verified: set[str]) -> Any:
+        for digest_hex in self.manifests.referenced_digests(kind, value) - verified:
+            self.manifests.get(digest_hex, use_cache=False)  # re-read and re-verify the stored bytes
+            verified.add(digest_hex)
+        return self.manifests.expand(kind, value)
+
+    def _compact_text(
+        self, conn: sqlite3.Connection, kind: str, text: str, verified: set[str]
+    ) -> str | None:
+        """Encoded replacement for one stored column value, or None when it keeps its current text."""
+        try:
+            old = json.loads(text)
+        except ValueError:
+            return None  # undecodable rows stay exactly as they are
+        new = self.manifests.encode(conn, kind, old)
+        if new is old:
+            return None
+        new_text = _ms._dump_compact(new) if kind == "workspace" else _ms._dump_canonical(new)
+        expanded = self._expand_verified(kind, json.loads(new_text), verified)
+        if expanded != old:
+            raise _ms.ManifestBlobError(f"Manifest compaction self-check failed ({kind}); batch rolled back")
+        if kind != "workspace" and text == _ms._dump_canonical(old) and _ms._dump_canonical(expanded) != text:
+            raise _ms.ManifestBlobError(f"Manifest compaction byte check failed ({kind}); batch rolled back")
+        return new_text
+
+    def _compact_batch(self, batch_bytes: int, batch_ms: float, verified: set[str]) -> dict[str, Any]:
+        with self.transaction() as conn:
+            now = time.time()
+            cursors = {row["table_name"]: row for row in conn.execute("SELECT * FROM manifest_compaction")}
+            target = None
+            for table, column, kind in _ms.MANIFEST_COLUMNS:
+                cursor = cursors.get(table)
+                if cursor is None:
+                    conn.execute(
+                        "INSERT INTO manifest_compaction (table_name, last_rowid, rows_rewritten) VALUES (?, 0, 0)",
+                        (table,),
+                    )
+                    target = (table, column, kind, 0)
+                    break
+                if cursor["completed_at"] is None:
+                    target = (table, column, kind, int(cursor["last_rowid"]))
+                    break
+            if target is None:
+                return {"rewritten": 0, "all_done": True}
+            table, column, kind, last = target
+            candidates = conn.execute(
+                f"SELECT rowid AS rid, length({column}) AS len FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT 64",
+                (last,),
+            ).fetchall()
+            if not candidates:
+                conn.execute(
+                    "UPDATE manifest_compaction SET completed_at = ?, started_at = COALESCE(started_at, ?) "
+                    "WHERE table_name = ?",
+                    (now, now, table),
+                )
+                return {"rewritten": 0, "all_done": False}
+            started = time.monotonic()
+            processed = 0
+            rewritten = 0
+            for candidate in candidates:
+                last = int(candidate["rid"])
+                if candidate["len"] is not None and int(candidate["len"]) >= _ms.INLINE_THRESHOLD_BYTES:
+                    text = conn.execute(f"SELECT {column} FROM {table} WHERE rowid = ?", (last,)).fetchone()[0]
+                    processed += len(text)
+                    new_text = self._compact_text(conn, kind, text, verified)
+                    if new_text is not None:
+                        conn.execute(f"UPDATE {table} SET {column} = ? WHERE rowid = ?", (new_text, last))
+                        rewritten += 1
+                if processed >= batch_bytes or (time.monotonic() - started) * 1000.0 >= batch_ms:
+                    break
+            conn.execute(
+                "UPDATE manifest_compaction SET last_rowid = ?, rows_rewritten = rows_rewritten + ?, "
+                "started_at = COALESCE(started_at, ?) WHERE table_name = ?",
+                (last, rewritten, now, table),
+            )
+            return {"rewritten": rewritten, "all_done": False}
+
+    def verify_compaction(self) -> list[tuple[str, int]]:
+        """(table, rowid) of every row that still holds a large inline manifest at a whitelisted path."""
+        residual: list[tuple[str, int]] = []
+        with self.read_connection() as conn:
+            for table, column, kind in _ms.MANIFEST_COLUMNS:
+                rowids = [int(r[0]) for r in conn.execute(
+                    f"SELECT rowid FROM {table} WHERE length({column}) >= ? ORDER BY rowid",
+                    (_ms.INLINE_THRESHOLD_BYTES,),
+                )]
+                for rowid in rowids:
+                    row = conn.execute(f"SELECT {column} FROM {table} WHERE rowid = ?", (rowid,)).fetchone()
+                    if row is None or not isinstance(row[0], str):
+                        continue
+                    try:
+                        value = json.loads(row[0])
+                    except ValueError:
+                        continue
+                    if _ms.inline_leaves(kind, value):
+                        residual.append((table, rowid))
+        return residual
+
+    def compact_manifests(
+        self,
+        *,
+        budget_sec: float | None,
+        batch_bytes: int = 8 << 20,
+        batch_ms: float = 100.0,
+        max_rescans: int = 3,
+    ) -> dict[str, Any]:
+        """Phase B of the schema-11 migration: rewrite inline manifests as blob refs in small transactions.
+
+        Idempotent (refs encode to themselves) and crash-safe (one transaction per batch; the cursor
+        advances in the same transaction).  ``budget_sec=None`` runs to completion.
+        """
+        started = time.monotonic()
+        with self.read_connection() as conn:
+            blobs_before = int(conn.execute("SELECT COUNT(*) FROM manifest_blobs").fetchone()[0])
+        verified: set[str] = set()
+        rewritten = 0
+        rescans = 0
+        while True:
+            result = self._compact_batch(int(batch_bytes), float(batch_ms), verified)
+            rewritten += int(result["rewritten"])
+            if result["all_done"]:
+                residual = self.verify_compaction()
+                if residual and rescans < max_rescans:
+                    rescans += 1
+                    with self.transaction() as conn:
+                        conn.execute("UPDATE manifest_compaction SET last_rowid = 0, completed_at = NULL")
+                    continue
+                if residual:
+                    raise _ms.ManifestBlobError(f"Inline manifests remain after compaction: {residual[:5]}")
+                break
+            if budget_sec is not None and time.monotonic() - started >= budget_sec:
+                break
+        with self.read_connection() as conn:
+            blobs_after = int(conn.execute("SELECT COUNT(*) FROM manifest_blobs").fetchone()[0])
+        status = self.manifest_compaction_status()
+        return {
+            "done": bool(status["done"]),
+            "remaining_rows": status["remaining_rows"],
+            "rewritten": rewritten,
+            "blobs_added": blobs_after - blobs_before,
+            "elapsed_sec": round(time.monotonic() - started, 3),
+        }
+
+    def gc_manifest_blobs(self, *, now: float | None = None, grace_sec: float = 600.0) -> int:
+        """Delete blobs no row references (only after compaction finished; refs found by a conservative regex)."""
+        if not self.manifest_compaction_status()["done"]:
+            return 0
+        current = time.time() if now is None else float(now)
+        with self.transaction() as conn:
+            live: set[str] = set()
+            for table, column, _kind in _ms.MANIFEST_COLUMNS:
+                texts = (row[0] for row in conn.execute(
+                    f"SELECT {column} FROM {table} WHERE instr({column}, ?) > 0", ('"' + _ms.REF_KEY + '"',)
+                ))
+                live |= _ms.iter_refs_in_text(texts)
+            live |= {row[0] for row in conn.execute(
+                "SELECT base_digest FROM manifest_blobs WHERE base_digest IS NOT NULL"
+            )}
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS tri_live_manifests (digest TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM temp.tri_live_manifests")
+            conn.executemany("INSERT OR IGNORE INTO temp.tri_live_manifests VALUES (?)", [(d,) for d in live])
+            deleted = conn.execute(
+                "DELETE FROM manifest_blobs WHERE created_at < ? "
+                "AND digest NOT IN (SELECT digest FROM temp.tri_live_manifests)",
+                (current - float(grace_sec),),
+            ).rowcount
+            conn.execute("DELETE FROM temp.tri_live_manifests")
+            return int(deleted)
 
     # ------------------------------------------------------------------
     # Projects
@@ -1627,7 +1913,7 @@ class Database:
                             retained['admission_revision_required'] = True
                     state = step["state"] if step["state"] in {"rework", "needs_decision"} else "planned"
                     conn.execute("UPDATE workflow_steps SET state=?,packet_version=?,checkpoint_json=?,revision=revision+1,contract_revision=contract_revision+1 WHERE id=?",
-                                 (state, next_version, _json_dumps(retained, "{}"), step["id"]))
+                                 (state, next_version, self.dump_checkpoint(conn, retained), step["id"]))
             conn.execute(
                 "UPDATE runs SET updated_at = ? WHERE id = ?;", (now, run_id)
             )
@@ -1731,7 +2017,8 @@ class Database:
                 f"Invalid workspace status {status!r}; expected one of {sorted(VALID_WORKSPACE_STATUSES)}"
             )
 
-        manifest_json = _json_dumps(snapshot_manifest, "{}")
+        if isinstance(snapshot_manifest, str):
+            snapshot_manifest = json.loads(snapshot_manifest)
         norm_path = str(Path(path).resolve(strict=False))
         now = time.time()
         ws_id = workspace_id or _new_id("ws")
@@ -1747,6 +2034,7 @@ class Database:
             resolved_port = assigned_port
             if resolved_port is None and auto_allocate_port:
                 resolved_port = self._allocate_port_in_tx(conn, bounds)
+            manifest_json = self.dump_workspace_manifest(conn, snapshot_manifest)
 
             conn.execute(
                 """
@@ -1784,14 +2072,14 @@ class Database:
                 "SELECT * FROM workspaces WHERE id = ?;", (ws_id,)
             ).fetchone()
             assert row is not None
-            return _workspace_from_row(row)
+            return _workspace_from_row(row, self.manifests)
 
     def get_workspace(self, workspace_id: str) -> dict[str, Any] | None:
         with self.read_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM workspaces WHERE id = ?;", (workspace_id,)
             ).fetchone()
-            return _workspace_from_row(row) if row is not None else None
+            return _workspace_from_row(row, self.manifests) if row is not None else None
 
     def get_workspace_by_worker(
         self,
@@ -1819,14 +2107,24 @@ class Database:
                     """,
                     (run_id, worker_name),
                 ).fetchone()
-            return _workspace_from_row(row) if row is not None else None
+            return _workspace_from_row(row, self.manifests) if row is not None else None
+
+    _WORKSPACE_LIGHT_COLS = (
+        "id, run_id, worker_name, path, branch_name, base_commit, merged_commit, "
+        "merged_target_commit, mode, assigned_port, status, "
+        "CASE WHEN json_valid(snapshot_manifest_json) "
+        "THEN json_remove(snapshot_manifest_json, '$.files') "
+        "ELSE snapshot_manifest_json END AS snapshot_manifest_json, created_at, updated_at"
+    )
 
     def list_workspaces(
         self,
         *,
         run_id: str | None = None,
         status: str | None = None,
+        include_files: bool = True,
     ) -> list[dict[str, Any]]:
+        """List workspaces; ``include_files=False`` drops snapshot_manifest['files'] in SQLite."""
         clauses: list[str] = []
         params: list[Any] = []
         if run_id is not None:
@@ -1836,12 +2134,13 @@ class Database:
             clauses.append("status = ?")
             params.append(status)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cols = "*" if include_files else self._WORKSPACE_LIGHT_COLS
         with self.read_connection() as conn:
             rows = conn.execute(
-                f"SELECT * FROM workspaces {where_sql} ORDER BY created_at ASC;",
+                f"SELECT {cols} FROM workspaces {where_sql} ORDER BY created_at ASC;",
                 params,
             ).fetchall()
-            return [_workspace_from_row(r) for r in rows]
+            return [_workspace_from_row(r, self.manifests, expand_files=include_files) for r in rows]
 
     def update_workspace(
         self,
@@ -1880,7 +2179,7 @@ class Database:
                 else existing["path"]
             )
             new_manifest = (
-                _json_dumps(snapshot_manifest, "{}")
+                self.dump_workspace_manifest(conn, snapshot_manifest)
                 if snapshot_manifest is not None
                 else existing["snapshot_manifest_json"]
             )
@@ -1908,7 +2207,7 @@ class Database:
                 "SELECT * FROM workspaces WHERE id = ?;", (workspace_id,)
             ).fetchone()
             assert row is not None
-            return _workspace_from_row(row)
+            return _workspace_from_row(row, self.manifests)
 
     # ------------------------------------------------------------------
     # Workers

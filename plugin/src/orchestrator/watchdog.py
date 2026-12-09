@@ -16,11 +16,17 @@ logger = logging.getLogger(__name__)
 
 def classify_run(db: Database, run_id: str, *, now: float | None = None,
                  precomputed_native: dict[str, Any] | None = None,
-                 precomputed_readiness: dict[str, Any] | None = None) -> dict[str, Any]:
+                 precomputed_readiness: dict[str, Any] | None = None,
+                 precomputed_steps: list[dict[str, Any]] | None = None,
+                 precomputed_workers: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Read persisted facts, never infer host death or perform admission/dispatch.
 
     Planned steps are potential work, not proof of current artifact admission.
     Only the original coordinator may check that gate and perform native calls.
+
+    ``precomputed_steps`` must be workflow_steps rows ordered by (created_at, id) whose
+    ``checkpoint_json`` holds at least the keys read below (the hook projection passes a subset);
+    ``precomputed_workers`` is list_workers(run_id=run_id).
     """
     from orchestrator.db import NotFoundError
     from orchestrator.native_actions import NativeActionStore
@@ -31,9 +37,12 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
         raise NotFoundError(f'Run not found: {run_id}')
     ts = time.time() if now is None else float(now)
     flow = WorkflowService(db)
-    with db.read_connection() as conn:
-        steps = [dict(row) for row in conn.execute('SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at,id', (run_id,))]
-    workers = {w['name']: w for w in db.list_workers(run_id=run_id)}
+    if precomputed_steps is not None:
+        steps = precomputed_steps
+    else:
+        with db.read_connection() as conn:
+            steps = [dict(row) for row in conn.execute('SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at,id', (run_id,))]
+    workers = {w['name']: w for w in (precomputed_workers if precomputed_workers is not None else db.list_workers(run_id=run_id))}
     pending_steps = [s for s in steps if s['state'] != 'done']
     native = precomputed_native if precomputed_native is not None else NativeActionStore(db).project(run_id)
     readiness = precomputed_readiness if precomputed_readiness is not None else flow.plan_readiness(run_id)

@@ -57,6 +57,7 @@ REQUIRED_CAPABILITIES = frozenset({
     "compact_board_v1",
     "workflow5_direct_spawn_v1",
     "session_hooks_v1",
+    "manifest_store_v1",
 })
 
 _CONTRACT_REJECTION_MARKERS = (
@@ -443,13 +444,23 @@ def ensure_daemon_running(
             owner = json.loads(cfg.pid_path.read_text(encoding="utf-8"))
             if _is_pid_alive(int(owner["pid"])):
                 raise RuntimeError(f"Daemon pid={owner['pid']} alive but unhealthy at {cfg.base_url}")
-        require_runtime_schema(cfg.db_path)
+        # Schema 10 databases are upgraded (backup first) by the daemon itself on start.
+        from orchestrator.schema_upgrade import AUTO_UPGRADE_FROM, UPGRADE_WAIT_SEC, upgrade_in_progress
+
+        require_runtime_schema(cfg.db_path, auto_upgrade_from=AUTO_UPGRADE_FROM)
         _cleanup_stale_pid_file(cfg)
         logger.info("Daemon offline; spawning detached daemon on %s", cfg.base_url)
         proc = _spawn_detached_daemon(cfg)
 
         deadline = time.monotonic() + max(1.0, float(startup_timeout_sec))
-        while time.monotonic() < deadline:
+        upgrade_deadline: float | None = None
+        while time.monotonic() < deadline or (
+            upgrade_deadline is not None and time.monotonic() < upgrade_deadline
+        ):
+            if upgrade_deadline is None and upgrade_in_progress(cfg.data_dir) is not None:
+                # A one-time schema upgrade (backup + migration) may take longer than a normal start.
+                upgrade_deadline = time.monotonic() + UPGRADE_WAIT_SEC
+                logger.info("Daemon is upgrading the database schema; waiting up to %ss", UPGRADE_WAIT_SEC)
             try:
                 health = fetch_health(cfg, timeout_sec=0.5)
             except HealthUnavailableError:

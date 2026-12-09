@@ -300,7 +300,7 @@ def test_b1_plan_readiness_handles_drift_and_missing_contract_fields(tmp_path: P
 
 
 def test_b1_watchdog_scan_once_guards_none_run_and_isolates_broken_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_inline_writes: None
 ) -> None:
     project = tmp_path / "proj"
     project.mkdir()

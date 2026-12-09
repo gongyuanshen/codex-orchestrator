@@ -6,6 +6,8 @@ import math
 import sqlite3
 import time
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from orchestrator.artifacts import (
     recapture,
 )
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
+from orchestrator.manifest_store import ManifestBlobError, is_ref as is_manifest_ref, same_manifest
 from orchestrator.admission import ownership_scopes, overlap, contains
 from orchestrator.workspace_mgr import WorkspaceManager
 from orchestrator.native_actions import PENDING_HUMAN_SQL
@@ -272,6 +275,55 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+def uncovered_criteria_from(packet_row: Mapping[str, Any] | None, step_rows: list[dict[str, Any]]) -> list[str]:
+    """Packet acceptance criteria not covered by any decodable step (plan_readiness and hook share this).
+
+    ``packet_row`` carries the latest task packet's ``acceptance_criteria_json``; ``step_rows`` carry raw
+    ``criteria_json`` / ``dependencies_json`` columns plus either ``checkpoint_json`` or an already
+    decoded ``_cp_ok`` flag.  A step whose JSON columns cannot be decoded covers nothing (plan_readiness
+    reports it as corrupt_step_record).
+    """
+    if packet_row is None:
+        return []
+    try:
+        raw_criteria = json.loads(packet_row['acceptance_criteria_json'] or '[]')
+    except (TypeError, ValueError):
+        raw_criteria = []
+    if not isinstance(raw_criteria, list):
+        raw_criteria = []
+    packet_criteria = {c for c in raw_criteria if isinstance(c, str) and c.strip()}
+    covered: set[str] = set()
+    for row in step_rows:
+        try:
+            step_criteria = json.loads(row['criteria_json'])
+            json.loads(row['dependencies_json'])
+            if '_cp_ok' in row:
+                if not row['_cp_ok']:
+                    continue
+            else:
+                json.loads(row['checkpoint_json'])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if isinstance(step_criteria, list):
+            covered.update(c for c in step_criteria if c in packet_criteria)
+    return sorted(packet_criteria - covered)
+
+
+@dataclass(frozen=True)
+class StaleScan:
+    """stale_scan() result: ``complete`` is False when a deadline cut the scan short."""
+    entries: list[dict]
+    complete: bool
+
+
+class StaleEntries(list):
+    """stale_completion_evidence() result: a plain list of entries that also carries ``complete``."""
+
+    def __init__(self, entries: list[dict] = (), complete: bool = True):
+        super().__init__(entries)
+        self.complete = complete
+
+
 def _decode(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
     for key in tuple(result):
@@ -287,10 +339,21 @@ class WorkflowService:
         self.db = db
         self.workspaces = WorkspaceManager(db)
 
+    def _decode(self, row: sqlite3.Row, *, expand: bool = True) -> dict[str, Any]:
+        """Decode a step/artifact row; gate readers (expand=True) get every manifest reference as its dict."""
+        result = _decode(row)
+        if expand:
+            store = self.db.manifests
+            if isinstance(result.get('checkpoint'), dict):
+                result['checkpoint'] = store.expand('checkpoint', result['checkpoint'])
+            if isinstance(result.get('descriptor'), dict):
+                result['descriptor'] = store.expand('descriptor', result['descriptor'])
+        return result
+
     _LIGHT_CHECKPOINT_SQL = (
         "CASE WHEN json_valid(checkpoint_json) THEN json_remove(checkpoint_json, "
         "'$.admission.base_manifest', '$.merge.before_manifest', '$.merge.desired_manifest', "
-        "'$.merge.observed_before_manifest', '$.merge.after_manifest', "
+        "'$.merge.observed_before_manifest', '$.merge.after_manifest', '$.merge.source_manifest', "
         "'$.merge.proof.target_manifest', '$.merge.proof.source_manifest', "
         "'$.merge_history', '$.descriptor.manifest') ELSE checkpoint_json END AS checkpoint_json"
     )
@@ -303,7 +366,7 @@ class WorkflowService:
 
     def _steps(self, run_id: str) -> list[dict]:
         with self.db.read_connection() as conn:
-            return [_decode(row) for row in conn.execute(
+            return [self._decode(row) for row in conn.execute(
                 'SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at,id', (run_id,))]
 
     def _steps_light(self, run_id: str) -> list[dict]:
@@ -584,7 +647,6 @@ class WorkflowService:
 
         steps_by_id = {step['id']: step for step in steps}
         packet_criteria_set = set(packet_criteria)
-        covered: set[str] = set()
 
         for step in steps:
             step_criteria = step.get('criteria') if isinstance(step.get('criteria'), list) else []
@@ -617,7 +679,6 @@ class WorkflowService:
                         'reason': 'missing_criteria',
                         'criteria': missing_criteria,
                     })
-                covered.update(c for c in step_criteria if c in packet_criteria_set)
                 owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
                 if (
                     not isinstance(owner_paths, list)
@@ -649,7 +710,7 @@ class WorkflowService:
                         'reason': 'missing_dependency',
                     })
 
-        uncovered = sorted(packet_criteria_set - covered) if packet is not None else []
+        uncovered = uncovered_criteria_from(packet_row, [dict(row) for row in step_rows])
         conflicts: list[dict[str, Any]] = []
 
         if len(steps) > 1 and run['workflow_version'] in {4, 5}:
@@ -878,7 +939,7 @@ class WorkflowService:
             row = conn.execute('SELECT * FROM workflow_steps WHERE id=?', (step_id,)).fetchone()
         if row is None:
             raise NotFoundError(f'Workflow step not found: {step_id}')
-        return _decode(row)
+        return self._decode(row)
 
     def _worker(self, run_id: str, name: str) -> dict:
         worker = self.db.get_worker_by_name(run_id, name)
@@ -1030,7 +1091,7 @@ class WorkflowService:
                 (step['id'], step['packet_version'], step['attempt'], step['contract_revision'], step['verifier_agent_id'])).fetchone()
         if row is None:
             raise WorkflowConflictError('Integrated verification requires a matching approved candidate')
-        return _decode(row)
+        return self._decode(row)
 
     def _required_capture_scope(self, step: dict, scope: str) -> list[str]:
         packet = self._packet(step)
@@ -1194,7 +1255,7 @@ class WorkflowService:
                 conn.execute('''UPDATE workflow_steps SET kind=?,owner=?,verifier=?,owner_agent_id=?,verifier_agent_id=?,
                                 workspace_id=?,packet_version=?,dependencies_json=?,criteria_json=?,handoff_required=?,updated_at=?,
                                 state='planned',checkpoint_json=?,revision=revision+1,contract_revision=contract_revision+1 WHERE id=?''',
-                             (*values, _json(checkpoint), sid))
+                             (*values, self.db.dump_checkpoint(conn, checkpoint), sid))
                 if revising_rework:
                     conn.execute("UPDATE workflow_steps SET state='rework' WHERE id=?", (sid,))
             else:
@@ -1214,7 +1275,7 @@ class WorkflowService:
                         if gate_aid:
                             init_cp['frozen_verifier_binding'] = {'verifier': verifier, 'verifier_agent_id': gate_aid}
                     conn.execute('UPDATE workflow_steps SET checkpoint_json=? WHERE id=?',
-                                 (_json(init_cp), sid))
+                                 (self.db.dump_checkpoint(conn, init_cp), sid))
             step = self.get_step(sid)
             self._log(step, 'saved')
             return step
@@ -1226,7 +1287,7 @@ class WorkflowService:
                 checkpoint['state_entered_at'] = time.time()
             changed = conn.execute('''UPDATE workflow_steps SET state=?,checkpoint_json=?,attempt=?,
                 revision=revision+1,updated_at=? WHERE id=? AND revision=?''',
-                (state, _json(checkpoint),
+                (state, self.db.dump_checkpoint(conn, checkpoint),
                  step['attempt'] if attempt is None else attempt, time.time(), step['id'], step['revision']))
             if changed.rowcount != 1:
                 raise WorkflowConflictError('Workflow revision conflict')
@@ -1526,17 +1587,27 @@ class WorkflowService:
                 if not merge.get('proof'):
                     raise WorkflowConflictError('Integrated capture requires actual merge proof')
                 descriptor['merge_proof_digest'] = digest(merge['proof'])
-            conn.execute('''INSERT INTO workflow_artifacts VALUES(?,?,?,?,?,?,?,?,?)''',
-                         (identity, step_id, scope, step['packet_version'], step['attempt'],
-                          _json(descriptor), digest(descriptor), time.time(), step['contract_revision']))
+            self._insert_artifact(conn, identity, step, scope, descriptor)
             return self._artifact(identity)
+
+    def _insert_artifact(self, conn: sqlite3.Connection, identity: str, step: dict, scope: str,
+                         descriptor: dict) -> None:
+        """Insert an artifact row (capture and workflow_verifier_turn share this).
+
+        The stored digest is always computed over the expanded descriptor, so it is the same value
+        the inline format produced; only the persisted text references the content-addressed manifest.
+        """
+        conn.execute('''INSERT INTO workflow_artifacts VALUES(?,?,?,?,?,?,?,?,?)''',
+                     (identity, step['id'], scope, step['packet_version'], step['attempt'],
+                      self.db.dump_descriptor(conn, descriptor), digest(descriptor), time.time(),
+                      step['contract_revision']))
 
     def _artifact(self, artifact_id: str) -> dict:
         with self.db.read_connection() as conn:
             row = conn.execute('SELECT * FROM workflow_artifacts WHERE id=?', (artifact_id,)).fetchone()
         if row is None:
             raise NotFoundError(f'Artifact not found: {artifact_id}')
-        result = _decode(row)
+        result = self._decode(row)
         if 'verification_manifest' in result['descriptor']:
             result['manifest_path'] = result['descriptor']['verification_manifest_path']
             result['manifest_digest'] = result['descriptor']['verification_manifest_digest']
@@ -1601,14 +1672,22 @@ class WorkflowService:
                 raise ValueError('Frozen verification manifest binding mismatch: ' + key)
         return manifest
 
-    def _receipt_evidence(self, artifact: dict, receipt_files: list[str], *, require_success: bool) -> list[str]:
+    def _receipt_evidence(
+        self,
+        artifact: dict,
+        receipt_files: list[str],
+        *,
+        require_success: bool,
+        recapture_fn: Any = None,
+    ) -> list[str]:
         from orchestrator.verify_runner import validate_receipt
         if not isinstance(receipt_files, list) or not receipt_files or any(not isinstance(p, str) for p in receipt_files):
             raise ValueError('workflow3 requires receipt_files')
         manifest = self._frozen_manifest(artifact)
         paths = [artifact['descriptor']['verification_manifest_path']]
         for receipt in receipt_files:
-            paths.extend(str(p) for p in validate_receipt(manifest, Path(receipt), require_success=require_success))
+            paths.extend(str(p) for p in validate_receipt(
+                manifest, Path(receipt), require_success=require_success, recapture_fn=recapture_fn))
         return list(dict.fromkeys(paths))
 
     def review(self, step_id: str, expected_revision: int, agent_id: str, criterion: str, evidence: str) -> dict:
@@ -1821,8 +1900,15 @@ class WorkflowService:
                 raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
             if self.db.get_run(step['run_id'])['workflow_version'] in {3, 4, 5}:
                 receipts = [item['path'] for item in v['evidence_manifest'] if item.get('kind') == 'verification_receipt']
+                # Advisory/bounded callers share one scan per capture scope and honour the deadline
+                # (CaptureDeadlineExceeded propagates); the authoritative gates keep the plain recapture.
+                recapture_fn = (
+                    (lambda art: self._recapture(art, recaptures, deadline=deadline))
+                    if recaptures is not None or deadline is not None else None
+                )
                 try:
-                    paths = self._receipt_evidence(artifact, receipts, require_success=True)
+                    paths = self._receipt_evidence(artifact, receipts, require_success=True,
+                                                   recapture_fn=recapture_fn)
                 except (ValueError, OSError) as exc:
                     raise WorkflowConflictError('Approved receipt is stale: ' + str(exc)) from exc
                 if not set(paths) <= {item['path'] for item in v['evidence_manifest']}:
@@ -1944,6 +2030,12 @@ class WorkflowService:
             return []
         return sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
 
+    def _manifest_value(self, value: Any) -> Any:
+        """Expand one manifest value read without expansion (reference -> dict; inline unchanged)."""
+        if is_manifest_ref(value):
+            return self.db.manifests.get(value['$manifest'], expected_count=value['n'])
+        return value
+
     @classmethod
     def _stale_entry(cls, step: dict, changed_paths: list[str] | None = None) -> dict:
         entry = {'step_id': step['id'], **{key: step[key] for key in ('step_key', 'state', 'revision', 'verifier')}}
@@ -1964,6 +2056,17 @@ class WorkflowService:
         exclude: frozenset[str] | set[str] = frozenset(),
         deadline: float | None = None,
     ) -> list[dict]:
+        """stale_scan() entries (see there), as a list that also carries the scan's ``complete`` flag."""
+        scan = self.stale_scan(run_id, exclude=exclude, deadline=deadline)
+        return StaleEntries(scan.entries, complete=scan.complete)
+
+    def stale_scan(
+        self,
+        run_id: str,
+        *,
+        exclude: frozenset[str] | set[str] = frozenset(),
+        deadline: float | None = None,
+    ) -> StaleScan:
         """Non-raising: done/integrated_review steps whose recorded integrated PASS no longer matches live bytes.
 
         First runs a fast DB-only pass (zero disk tree walk) over STALE_CHECK_STATES steps to catch
@@ -1976,29 +2079,34 @@ class WorkflowService:
         the DB-only pass, nothing is proven and [] is returned (the closeout/complete gates still 409
         with the full stale list), so this advisory check never pushes a hook past its client timeout;
         the live pass re-checks it before every step.
+
+        ``complete`` is False when the deadline cut the scan short (on entry, during the DB-only pass,
+        or during the live pass); the entries are then only the already-proven stale steps.
         """
         def expired() -> bool:
             return deadline is not None and time.monotonic() >= deadline
 
         if expired():
-            return []
+            return StaleScan([], False)
         all_steps = self._steps_light(run_id)
         candidates = [
             step for step in all_steps
             if step['state'] in self.STALE_CHECK_STATES and step['id'] not in exclude
         ]
         if not candidates:
-            return []
+            return StaleScan([], True)
 
         # Pass 1: fast DB-only pass (zero disk tree walk).
         artifact_rows: dict[str, tuple[dict, dict, int]] = {}
-        newest_whole_tree: dict[tuple[str, str], tuple[tuple[float, int], dict[str, str]]] = {}
+        # Values are inline manifests or content-addressed references (compared by digest, expanded only
+        # when they differ, to name the changed paths).
+        newest_whole_tree: dict[tuple[str, str], tuple[tuple[float, int], Any]] = {}
         with self.db.read_connection() as conn:
             for step in all_steps:
                 if step['state'] not in self.STALE_CHECK_STATES:
                     continue
                 if expired():
-                    return []
+                    return StaleScan([], False)
                 try:
                     self._packet(step)
                     self._bindings(step)
@@ -2064,10 +2172,15 @@ class WorkflowService:
                 if newest is not None and (float(artifact['created_at']), art_rowid) < newest[0]:
                     before = descriptor['manifest']
                     after = newest[1]
-                    if before != after:
-                        changed_paths = sorted(
-                            p for p in set(before) | set(after) if before.get(p) != after.get(p)
-                        )
+                    if not same_manifest(before, after):
+                        try:
+                            before = self._manifest_value(before)
+                            after = self._manifest_value(after)
+                            changed_paths = sorted(
+                                p for p in set(before) | set(after) if before.get(p) != after.get(p)
+                            )
+                        except ManifestBlobError:
+                            changed_paths = []  # advisory detail only: the digests already differ
             try:
                 evidence_ok = evidence_current(v['evidence_manifest'])
             except OSError:
@@ -2090,6 +2203,7 @@ class WorkflowService:
         checked_live: set[str] = set()
         remaining = [step for step in candidates if step['id'] not in db_proven]
         proven_steps = [step for step in candidates if step['id'] in db_proven]
+        complete = True
         try:
             for step in remaining:
                 _check_deadline(deadline)
@@ -2122,7 +2236,7 @@ class WorkflowService:
                     pass
                 checked_live.add(step['id'])
         except CaptureDeadlineExceeded:
-            pass
+            complete = False
 
         stale: list[dict] = []
         for step in candidates:
@@ -2132,7 +2246,7 @@ class WorkflowService:
                     stale.append(live_stale[sid])
             elif sid in db_proven:
                 stale.append(db_proven[sid])
-        return stale
+        return StaleScan(stale, complete)
 
     def find_step_for_workspace(self, workspace_id: str) -> dict | None:
         ws = self.db.get_workspace(workspace_id)
@@ -2146,7 +2260,7 @@ class WorkflowService:
             rows = conn.execute('SELECT * FROM workflow_steps WHERE workspace_id=?', (workspace_id,)).fetchall()
         if len(rows) != 1:
             raise WorkflowConflictError('A strict workspace requires exactly one owning workflow step')
-        return _decode(rows[0])
+        return self._decode(rows[0])
 
     def require_candidate(self, workspace_id: str, *, source_commit: str | None = None,
                            manifest: dict | None = None) -> dict | None:

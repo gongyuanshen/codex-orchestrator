@@ -229,15 +229,164 @@ def no_active(snapshot: dict) -> None:
         raise UpgradeError(f"Finish all active tasks before upgrade: {snapshot['active_runs']}")
 
 
-def require_old_rows(data: Path, before: dict) -> None:
+# ---------------------------------------------------------------------------
+# Schema 11 content-addressed manifests: an expander independent of the package under test.
+# ---------------------------------------------------------------------------
+MANIFEST_COLUMNS = {"workflow_steps": ("checkpoint_json", "checkpoint"),
+                    "workflow_artifacts": ("descriptor_json", "descriptor"),
+                    "workspaces": ("snapshot_manifest_json", "workspace")}
+MANIFEST_PATHS = {
+    "checkpoint": [("admission", "base_manifest")]
+    + [("merge", k + "_manifest") for k in ("before", "desired", "observed_before", "after", "source")]
+    + [("merge", "proof", k + "_manifest") for k in ("source", "target")]
+    + [("merge_history", "*", k + "_manifest") for k in ("before", "after")]
+    + [("merge_history", "*", "proof", k + "_manifest") for k in ("source", "target")]
+    + [("descriptor", "manifest")],
+    "descriptor": [("manifest",), ("verification_manifest", "artifact", "manifest")],
+    "workspace": [("files",)],
+}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _canonical(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _is_ref(value) -> bool:
+    return (type(value) is dict and set(value) == {"$manifest", "n"} and type(value["$manifest"]) is str
+            and _HEX64.fullmatch(value["$manifest"]) is not None and type(value["n"]) is int)
+
+
+class BlobReader:
+    """Resolve {"$manifest": sha256, "n": count} from manifest_blobs, verifying codec, sha256 and count."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn, self.cache = conn, {}
+
+    def get(self, ref: dict) -> dict:
+        key = ref["$manifest"]
+        if key not in self.cache:
+            row = self.conn.execute("SELECT codec, raw_len, file_count, body FROM manifest_blobs WHERE digest=?",
+                                    (key,)).fetchone()
+            if row is None:
+                raise UpgradeError(f"Missing manifest blob {key}")
+            codec, raw_len, count, body = row
+            if codec not in ("zlib", "raw"):
+                raise UpgradeError(f"Unknown manifest codec {codec!r} for {key}")
+            raw = __import__("zlib").decompress(body) if codec == "zlib" else bytes(body)
+            if len(raw) != raw_len or digest(raw) != key:
+                raise UpgradeError(f"Manifest blob digest mismatch: {key}")
+            value = json.loads(raw.decode("utf-8"))
+            if not isinstance(value, dict) or len(value) != count:
+                raise UpgradeError(f"Manifest blob file count mismatch: {key}")
+            self.cache[key] = value
+        value = self.cache[key]
+        if len(value) != ref["n"]:
+            raise UpgradeError(f"Manifest reference count mismatch: {key}")
+        return dict(value)
+
+    def expand(self, kind: str, value):
+        def walk(node, paths):
+            if isinstance(node, dict):
+                node = dict(node)
+                for key in {p[0] for p in paths if p and p[0] != "*"}:
+                    if key in node:
+                        rest = [p[1:] for p in paths if p and p[0] == key]
+                        child = walk(node[key], [r for r in rest if r])
+                        node[key] = self.get(child) if any(not r for r in rest) and _is_ref(child) else child
+                return node
+            if isinstance(node, list):
+                rest = [p[1:] for p in paths if p and p[0] == "*"]
+                return [walk(item, [r for r in rest if r]) for item in node] if rest else node
+            return node
+        return walk(value, MANIFEST_PATHS[kind])
+
+
+def _manifest_cell_matches(kind: str, old, new, blobs: BlobReader) -> bool:
+    """A rewritten manifest column equals the old value once expanded (byte-equal for canonical old rows)."""
+    if old == new:
+        return True
+    if not isinstance(old, str) or not isinstance(new, str):
+        return False
+    try:
+        old_value = json.loads(old)
+    except ValueError:
+        return False  # undecodable rows must be left byte-identical
+    expanded = blobs.expand(kind, json.loads(new))
+    if _canonical(expanded) != _canonical(old_value) or expanded != old_value:
+        return False
+    if kind != "workspace" and old == _canonical(old_value):
+        return _canonical(expanded) == old
+    return True
+
+
+def require_old_rows(data: Path, before: dict, state_before: Path | None = None) -> None:
+    """Every preexisting row survived: whole-table digests, except the three manifest tables, which are
+    compared row by row against ``state_before`` (manifest columns after an independent expansion)."""
     with closing(sqlite3.connect(data.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        has_blobs = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='manifest_blobs'").fetchone())
         for name, table in before["tables"].items():
             quoted = '"' + name.replace('"', '""') + '"'
-            columns = ",".join('"' + c[1].replace('"', '""') + '"' for c in table["columns"])
+            names = [c[1] for c in table["columns"]]
+            columns = ",".join('"' + c.replace('"', '""') + '"' for c in names)
+            if name in MANIFEST_COLUMNS and has_blobs and state_before is not None:
+                column, kind = MANIFEST_COLUMNS[name]
+                index = names.index(column)
+                blobs = BlobReader(db)
+                with closing(sqlite3.connect(Path(state_before).resolve().as_uri() + "?mode=ro", uri=True)) as old_db:
+                    old_rows = old_db.execute(f"SELECT rowid, {columns} FROM {quoted} ORDER BY rowid")
+                    new_rows = db.execute(f"SELECT rowid, {columns} FROM {quoted} ORDER BY rowid LIMIT ?", (table["count"],))
+                    count = 0
+                    for old_row, new_row in zip(old_rows, new_rows):
+                        count += 1
+                        if old_row[0] != new_row[0] or any(
+                                o != n for i, (o, n) in enumerate(zip(old_row[1:], new_row[1:])) if i != index):
+                            raise UpgradeError(f"Migration changed preexisting rows in {name}")
+                        if not _manifest_cell_matches(kind, old_row[1 + index], new_row[1 + index], blobs):
+                            raise UpgradeError(f"Migration changed a manifest in {name} (rowid {old_row[0]})")
+                    if count != table["count"]:
+                        raise UpgradeError(f"Migration lost preexisting rows in {name}")
+                continue
             rows = db.execute(f"SELECT {columns} FROM {quoted} ORDER BY rowid LIMIT ?", (table["count"],)).fetchall()
             encoded = json.dumps(rows, ensure_ascii=False, separators=(",", ":"), default=lambda x: {"blob": x.hex()}).encode()
             if digest(encoded) != table["sha256"]:
                 raise UpgradeError(f"Migration changed preexisting rows in {name}")
+
+
+def _vacuum(path: Path) -> None:
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.execute("VACUUM")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def _db_bytes(path: Path) -> int:
+    return sum(p.stat().st_size for p in (path, Path(f"{path}-wal")) if p.exists())
+
+
+MIB = 1 << 20
+# prepare keeps a full state-before.db; apply adds a full state-candidate.db, compacts it (new blob rows
+# and WAL) and VACUUMs it: about 2.5x the live database must fit on the --backup-dir volume.
+PREPARE_SPACE_FACTOR = 2.5
+APPLY_SPACE_FACTOR = 1.5
+
+
+def _free_bytes(path: Path) -> int:
+    probe = Path(path)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    return int(shutil.disk_usage(probe).free)
+
+
+def require_free_space(path: Path, db_bytes: int, factor: float, what: str) -> None:
+    needed = int(factor * db_bytes) + 64 * MIB
+    free = _free_bytes(path)
+    if free < needed:
+        raise UpgradeError(
+            f"Not enough free disk space for {what} on the volume of {path}: {free // MIB} MiB free, "
+            f"{needed // MIB} MiB needed (about {factor:g}x the {db_bytes // MIB} MiB database plus 64 MiB). "
+            "Free space there or choose a --backup-dir on another drive; nothing was changed."
+        )
 
 
 def checked_path(root: Path, relative: str) -> Path:
@@ -330,6 +479,7 @@ def prepare(source_plugin: Path, target_plugin: Path, data_dir: Path, backup_dir
         raise UpgradeError("Database schema is newer than the staged package supports")
     if backup.exists():
         raise UpgradeError(f"Backup must be a new directory: {backup}")
+    require_free_space(backup, _db_bytes(data / "state.db"), PREPARE_SPACE_FACTOR, "upgrade.py prepare + apply")
     source_files, target_files = package_files(source), package_files(target)
     backup.mkdir(parents=True)
     copy_package(source, backup / "staged", source_files)
@@ -371,6 +521,17 @@ def apply(backup_dir: Path, *, database_only: bool = False) -> dict:
     if (not database_only and re.fullmatch(r"\d+\.\d+\.\d+(?:[-+].+)?", target.name)
             and target.name != manifest["source_identity"]["version"]):
         raise UpgradeError("Versioned managed cache belongs to the old release; use apply --database-only, then install the new version through its host")
+    if (not database_only and re.fullmatch(r"\d+\.\d+\.\d+(?:[-+].+)?", target.name)
+            and target.name == manifest["source_identity"]["version"]):
+        try:
+            installed_schema = supported_schema(target)
+        except (OSError, SyntaxError, ValueError, UpgradeError):
+            installed_schema = None
+        if installed_schema != manifest["supported_schema"]:
+            raise UpgradeError(
+                f"Versioned managed cache {target.name} holds schema {installed_schema} but the staged package of the "
+                f"same version needs schema {manifest['supported_schema']}; use apply --database-only, then install "
+                "a release with a new version number through its host")
     staged = backup / "staged"
     state_before = backup / "state-before.db"
     candidate = backup / "state-candidate.db"
@@ -379,6 +540,7 @@ def apply(backup_dir: Path, *, database_only: bool = False) -> dict:
         raise UpgradeError("The staged package changed after preparation")
     if database_snapshot(state_before) != before:
         raise UpgradeError("The database backup changed after preparation")
+    require_free_space(backup, _db_bytes(state_before), APPLY_SPACE_FACTOR, "upgrade.py apply (candidate copy)")
     with offline(data, manifest["port"]):
         if package_files(target) != manifest["target_files"] or database_snapshot(data / "state.db") != before:
             raise UpgradeError("Package or database changed since preparation; prepare a new backup")
@@ -387,19 +549,21 @@ def apply(backup_dir: Path, *, database_only: bool = False) -> dict:
         try:
             # Prove the migration preserves every old row before touching the runtime database.
             atomic_copy(state_before, candidate)
-            code = "import sys; sys.path.insert(0,sys.argv[1]); from orchestrator.db import Database; d=Database(sys.argv[2]); d.close()"
+            code = ("import sys; sys.path.insert(0,sys.argv[1]); from orchestrator.db import Database; d=Database(sys.argv[2]); "
+                    "c=getattr(d,'compact_manifests',None); c and c(budget_sec=None); d.close()")
             result = subprocess.run([sys.executable, "-B", "-c", code, str(staged / "src"), str(candidate)],
-                                    capture_output=True, text=True, encoding="utf-8", timeout=60,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=900,
                                     env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"),
                                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             write_json(backup / "migration.json", {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr})
             if result.returncode:
                 raise UpgradeError(f"Staged package migration failed: {result.stderr}")
+            _vacuum(candidate)
             after = database_snapshot(candidate)
             if after["schema_version"] != manifest["supported_schema"]:
                 raise UpgradeError("Migration did not reach the staged schema version")
             no_active(after)
-            require_old_rows(candidate, before)
+            require_old_rows(candidate, before, state_before)
             if database_snapshot(data / "state.db") != before or package_files(target) != manifest["target_files"]:
                 raise UpgradeError("Package or database changed during migration; retain the candidate and prepare a new backup")
             if not database_only:
@@ -480,6 +644,8 @@ def verify(
         required.update({"macro_rpc_v1", "compact_board_v1", "workflow5_direct_spawn_v1", "session_hooks_v1"})
     if manifest["supported_schema"] >= 10:
         required.add("agent_model_tracking_v1")
+    if manifest["supported_schema"] >= 11:
+        required.add("manifest_store_v1")
     if (health.get("status") != "ok" or health.get("ok") is not True
             or type(health.get("pid")) is not int or not process_alive(health["pid"])
             or health.get("software_version") != manifest["source_identity"]["version"]
@@ -519,6 +685,104 @@ def verify(
             protect_current=(keep_backups > 0),
         )
     return report
+
+
+def _backup_live_db(data: Path, label: str) -> Path:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target_dir = data / "backups" / f"{label}-{stamp}"
+    target_dir.mkdir(parents=True, exist_ok=False)
+    target = target_dir / "state.db"
+    with closing(sqlite3.connect(data / "state.db")) as src, closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
+    with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)) as check:
+        if check.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise UpgradeError(f"Backup failed quick_check: {target}")
+        version = check.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0]
+    write_json(target_dir / "backup.json", {"label": label, "schema": version, "created_at": time.time(),
+                                            "size": target.stat().st_size, "sha256": digest(target.read_bytes())})
+    return target_dir
+
+
+def _live_schema(path: Path) -> int:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return int(db.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0])
+
+
+def compact(data_dir: Path, *, port: int = 18790) -> dict:
+    """Offline: finish the schema-11 manifest compaction, then VACUUM (daemon must be stopped)."""
+    data = Path(data_dir).resolve()
+    path = data / "state.db"
+    with offline(data, port):
+        if _live_schema(path) != 11:
+            raise UpgradeError("compact requires a schema 11 database; start the new daemon or run apply first")
+        size_before = _db_bytes(path)
+        from orchestrator.db import Database
+        database = Database(path)
+        try:
+            result = database.compact_manifests(budget_sec=None)
+        finally:
+            database.close()
+        _vacuum(path)
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            check = db.execute("PRAGMA quick_check").fetchone()[0]
+        if check != "ok":
+            raise UpgradeError(f"Database integrity failed after compaction: {check}")
+        return {"status": "compacted_service_stopped", "compaction": result,
+                "size_before": size_before, "size_after": _db_bytes(path)}
+
+
+def downgrade(data_dir: Path, *, port: int = 18790, to_schema: int = 10) -> dict:
+    """Offline: expand every manifest reference back inline and return the database to schema 10."""
+    if to_schema != 10:
+        raise UpgradeError("Only --to-schema 10 is supported")
+    data = Path(data_dir).resolve()
+    path = data / "state.db"
+    with offline(data, port):
+        if _live_schema(path) != 11:
+            raise UpgradeError("downgrade requires a schema 11 database")
+        size_before = _db_bytes(path)
+        backup_dir = _backup_live_db(data, "schema11-before-downgrade")
+        rewritten = 0
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                blobs = BlobReader(db)
+                for table, (column, kind) in MANIFEST_COLUMNS.items():
+                    rows = db.execute(f"SELECT rowid, {column} FROM {table} WHERE instr({column}, ?) > 0",
+                                      ('"$manifest"',)).fetchall()
+                    for rowid, text in rows:
+                        try:
+                            value = json.loads(text)
+                        except ValueError:
+                            continue
+                        expanded = blobs.expand(kind, value)
+                        if kind == "workspace":
+                            new_text = json.dumps(expanded, ensure_ascii=False, separators=(",", ":"))
+                        else:
+                            new_text = _canonical(expanded)
+                        if new_text != text:
+                            db.execute(f"UPDATE {table} SET {column}=? WHERE rowid=?", (new_text, rowid))
+                            rewritten += 1
+                db.execute("DROP TABLE IF EXISTS manifest_blobs")
+                db.execute("DROP TABLE IF EXISTS manifest_compaction")
+                db.execute("DELETE FROM schema_migrations WHERE version >= 11")
+                # A database created fresh at schema 11 never recorded version 10.
+                db.execute("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (10, ?)", (time.time(),))
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            check = db.execute("PRAGMA quick_check").fetchone()[0]
+            leftovers = sum(db.execute(f"SELECT COUNT(*) FROM {t} WHERE instr({c}, ?) > 0", ('"$manifest"',)).fetchone()[0]
+                            for t, (c, _k) in MANIFEST_COLUMNS.items())
+            version = db.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0]
+        if check != "ok" or leftovers or version != 10:
+            raise UpgradeError(f"Downgrade readback failed: quick_check={check}, references={leftovers}, schema={version}")
+        return {"status": "downgraded_service_stopped", "schema_version": version, "rows_rewritten": rewritten,
+                "backup_dir": str(backup_dir), "size_before": size_before, "size_after": _db_bytes(path),
+                "next": "Install the schema 10 release (v1.0.3) before starting the daemon"}
 
 
 def _rotation_created_at(bundle: Path) -> float:
@@ -740,6 +1004,13 @@ def main() -> int:
     ver.add_argument("--keep-backups", type=int, default=3)
     ver.add_argument("--no-prune", action="store_false", dest="prune_backups")
     ver.add_argument("--plugin-cache-dir", type=Path, default=None)
+    cmp_ = sub.add_parser("compact", help="Offline: finish schema-11 manifest compaction and VACUUM")
+    cmp_.add_argument("--data-dir", type=Path, required=True)
+    cmp_.add_argument("--port", type=int, default=18790)
+    dwn = sub.add_parser("downgrade", help="Offline: expand manifest references and return state.db to schema 10")
+    dwn.add_argument("--data-dir", type=Path, required=True)
+    dwn.add_argument("--port", type=int, default=18790)
+    dwn.add_argument("--to-schema", type=int, required=True)
     prn = sub.add_parser("prune", help="Rotate old upgrade backups and expired plugin-backup-* staging dirs")
     prn.add_argument("--backup-root", type=Path, default=None)
     prn.add_argument("--plugin-cache-dir", type=Path, default=None)
@@ -750,7 +1021,12 @@ def main() -> int:
     prn.add_argument("--dry-run", action="store_true")
     args = vars(parser.parse_args())
     action = args.pop("action")
-    print(json.dumps(globals()[action](**args), ensure_ascii=False, indent=2))
+    try:
+        result = globals()[action](**args)
+    except UpgradeError as exc:
+        print(json.dumps({"ok": False, "action": action, "error": str(exc)}, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

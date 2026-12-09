@@ -475,3 +475,79 @@ def test_initial_stage_without_completed_totals_shows_current_work():
       const html = renderStageTimings();
       assert.ok(html.includes('stage-one') && html.includes('当前：'));
     })()''')
+
+
+def test_upgrade_backups_are_shown_and_their_pruning_is_announced() -> None:
+    """Regression: backups/ was dropped from the 未归类 list but still counted in the totals, and GC deleted
+    the pre-upgrade DB copy with only a bare 'freed N MB' message."""
+    run_dashboard(r'''(async () => {
+      const toasts = [];
+      el.toastContainer.appendChild = (n) => toasts.push(n);
+      const MB = 1024 * 1024;
+      const report = {
+        data_dir: 'C:\data',
+        total_bytes: 400 * MB,
+        runtime: { state_db_bytes: 30 * MB, logs_bytes: 0, results_bytes: 0, results_count: 0, receipts_bytes: 0,
+                   unaccounted_bytes: 0, unaccounted_items: [], upgrade_backups_bytes: 368 * MB, total_bytes: 398 * MB },
+        workspaces: { total_bytes: 0, cleanable_bytes: 0, cleanable_count: 0, dirty_review_count: 0, active_count: 0, items: [] },
+      };
+      state.storageModalOpen = true;
+      state.storageReport = report;
+      renderStorageModal();
+      let html = el.storageModalBody.innerHTML;
+      assert.ok(html.includes('升级备份（backups/）'));
+      assert.ok(html.includes('368.00 MB'));
+
+      // Older daemons do not report the field: no empty card.
+      state.storageReport = { ...report, runtime: { ...report.runtime, upgrade_backups_bytes: undefined } };
+      renderStorageModal();
+      assert.ok(!el.storageModalBody.innerHTML.includes('升级备份（backups/）'));
+
+      // Manual GC: banner and toast both name the deleted backup.
+      state.storageReport = report;
+      const gc = runStorageGc();
+      const request = requests.at(-1);
+      assert.equal(request.url, '/api/storage/gc');
+      request.resolve({
+        ok: true, dry_run: false, freed_bytes: 368 * MB, cleaned_results: [], cleaned_workspaces: [],
+        skipped_dirty_workspaces: [], pruned_upgrade_backups: ['C:\data\backups\schema10-to-11-20261201T000000Z'],
+        report_after: { ...report, runtime: { ...report.runtime, upgrade_backups_bytes: 0 } },
+      });
+      await gc;
+      html = el.storageModalBody.innerHTML;
+      assert.ok(html.includes('已删除过期的升级备份 1 个'));
+      assert.ok(toasts.at(-1).innerHTML.includes('已删除过期的升级备份 1 个'));
+
+      // Hourly GC (SSE storage_updated) also announces it.
+      connectGlobalEvents();
+      const globalStream = streams.find((s) => s.url === '/api/events');
+      const before = toasts.length;
+      globalStream.events.storage_updated({ data: JSON.stringify({
+        freed_bytes: 368 * MB, cleaned_results: [], cleaned_workspaces: [],
+        pruned_upgrade_backups: ['C:\data\backups\schema10-to-11-x'], report,
+      }) });
+      assert.equal(toasts.length, before + 1);
+      assert.ok(toasts.at(-1).innerHTML.includes('已删除过期的升级备份 1 个'));
+      // Ordinary GC events stay silent.
+      globalStream.events.storage_updated({ data: JSON.stringify({ freed_bytes: 10, cleaned_results: ['r'], cleaned_workspaces: [], report }) });
+      assert.equal(toasts.length, before + 1);
+    })()''')
+
+
+def test_gc_storage_event_carries_pruned_upgrade_backups(tmp_path) -> None:
+    from orchestrator import daemon as daemon_mod
+
+    published = []
+
+    class Bus:
+        def publish(self, event, payload, run_id=None):
+            published.append((event, payload))
+
+    daemon_mod._publish_gc_events(None, Bus(), {
+        "dry_run": False, "freed_bytes": 100, "cleaned_results": [], "cleaned_workspaces": [],
+        "pruned_upgrade_backups": ["x"], "report_after": {},
+    })
+    assert published == [("storage_updated", {
+        "freed_bytes": 100, "cleaned_results": [], "cleaned_workspaces": [],
+        "pruned_upgrade_backups": ["x"], "report": {},
+    })]

@@ -220,7 +220,7 @@ def test_p0_1_single_primary_binding_ordering_and_migration_immutability(env):
         "FROM session_run_bindings ORDER BY rowid;"
     ).fetchall()
     before_tuples = [tuple(r) for r in before_rows]
-    assert db.migrate() == 10
+    assert db.migrate() == 11
     after_rows = db.connect().execute(
         "SELECT session_id, run_id, project_root, last_stop_blocked_key, updated_at, is_primary "
         "FROM session_run_bindings ORDER BY rowid;"
@@ -1004,7 +1004,7 @@ def test_b5_prepare_dispatch_prepares_workspace_outside_tx_and_cleans_on_failure
 # ---------------------------------------------------------------------------
 
 
-def test_b6_save_task_packet_retains_source_root_and_admission_fallback(env):
+def test_b6_save_task_packet_retains_source_root_and_admission_fallback(env, legacy_inline_writes):
     project, db, _mgr, _disp, _bus, rpc = env
     slice_dir = project / "subslice"
     slice_dir.mkdir()

@@ -20,11 +20,12 @@ def _check_deadline(deadline: float | None) -> None:
         raise CaptureDeadlineExceeded('Content capture exceeded deadline')
 
 
-_BOUNDED_HASH_CHUNK = 1 << 20
+# 64 KiB: a deadline is checked between chunks, so a large file cannot overrun it by a full MiB read.
+_BOUNDED_HASH_CHUNK = 1 << 16
 
 
 def _sha256_file_bounded(path: Path, deadline: float | None) -> str:
-    """Same digest as workspace_mgr._sha256_file, checking ``deadline`` between 1 MiB chunks."""
+    """Same digest as workspace_mgr._sha256_file, checking ``deadline`` between 64 KiB chunks."""
     h = hashlib.sha256()
     with path.open('rb') as fh:
         while True:

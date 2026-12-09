@@ -11,7 +11,7 @@ uv run --locked --project ./plugin python scripts/upgrade.py prepare --source-pl
 uv run --locked --project ./plugin python scripts/upgrade.py apply --database-only --backup-dir "<backup-dir>"
 ```
 
-`--database-only` 在备份目录内迁移并核对历史数据，通过后才更新 `state.db`；不会复制文件到旧版托管缓存。冷启动不会自动做这一步。
+`--database-only` 在备份目录内迁移并核对历史数据，通过后才更新 `state.db`；不会复制文件到旧版托管缓存。早于 schema 10 的库冷启动不会自动迁移；schema 10 到 11 由新后台启动时自动完成（见下文）。
 
 若做过离线迁移，在新后台启动**之后**再运行：
 
@@ -20,6 +20,27 @@ uv run --locked --project ./plugin python scripts/upgrade.py verify --backup-dir
 ```
 
 > 需要回滚时，先停止新后台，再用目标版本源码执行 `uv run --locked --project ./plugin python scripts/upgrade.py rollback --backup-dir "<backup-dir>"`。回滚通过后按 [README 的换标签步骤](../README.md#从旧版升级)安装旧插件，再启动后台。若新版本已有数据写入，脚本会拒绝覆盖，保留当前数据供修复。
+
+### schema 11：清单去重、压缩、VACUUM 与降级
+
+v1.0.4 候选（包版本仍为 `1.0.3`）把整树文件清单改为按内容哈希存储（`manifest_blobs` 表，行内只留 `{"$manifest": sha256, "n": 文件数}` 引用），数据库升到 schema 11。
+
+- **自动迁移**：新后台第一次打开 schema 10 的库时，先检查剩余磁盘（≥ 原库加 WAL 的 1.2 倍再加 64 MiB；不足时拒绝启动并写明还差多少，离线的 `upgrade.py` 在 `--backup-dir` 所在磁盘上需要约 2.5 倍再加 64 MiB，`prepare`/`apply` 会先检查），写 `upgrade-progress.json`，用 SQLite 备份接口复制到 `<数据目录>/backups/schema10-to-11-<UTC>/state.db`（附 `backup.json`，经 `quick_check` 并确认是 schema 10），然后在一个事务内建表并登记 schema 11。旧行按小批量事务改写为引用：启动时最多 `TRI_ORCH_STARTUP_COMPACT_SEC`（默认 4 秒），其余在后台每批约 100 ms 继续，进度保存在 `manifest_compaction` 表，中断后从断点续做。每批都会把改写结果展开回来与原值比对，不一致则整批回滚。`/api/health` 的 `manifest_compaction` 显示 `{done, remaining_rows}`。schema 8、9 仍必须先用 `upgrade.py` 离线迁移；`tri-orchestrator-daemon --gc` 不会自动迁移。
+- **VACUUM**：运行期间从不执行。只在三种情况下做：`upgrade.py apply`/`compact` 处理的库；后台启动时（改写已完成、空闲页 ≥ 16 MiB 且 ≥ 25%、剩余磁盘 ≥ 有效数据两倍加 64 MiB），失败或被占用只记日志，下次启动再试；后台停止时手动执行 `tri-orchestrator-daemon --gc --vacuum`。
+- **清单回收**：每次存储清理（含 `--gc`）删除创建超过 10 分钟且没有任何行引用的清单。引用用保守的正则在三列中查找，误匹配只会多保留，不会误删。
+- **自动备份保留**：`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`（默认 14 天，`0` 永久保留）；只删除带 `backup.json` 的目录，清理报告的 `pruned_upgrade_backups` 列出删除项，`report_after.runtime.upgrade_backups_bytes` 是剩余占用。
+- **离线命令**（都要求后台已停止）：
+  - `python scripts/upgrade.py compact --data-dir <数据目录> [--port <端口>]`：做完剩余改写并 `VACUUM`。
+  - `python scripts/upgrade.py downgrade --data-dir <数据目录> --to-schema 10 [--port <端口>]`：先备份到 `backups/schema11-before-downgrade-<时间>/`，再在一个事务内把所有引用展开回行内（步骤和产物用规范 JSON，工作区清单的文件按路径排序），删除两张新表并回到 schema 10。之后可以装回 v1.0.3。
+- **`apply` 的核对**：三张含清单的表按 rowid 逐行比对：非清单列逐字节相等，清单列用脚本内独立实现的展开（校验 zlib、sha256 与文件数）后与旧值相等；步骤和产物中原本是规范 JSON 的行还要求逐字节相等。其余表仍按整表摘要比对。
+- **同版本保护**：目标是版本号目录（如 `.../1.0.3`）且与待装包版本号相同、但 schema 不同时，不带 `--database-only` 的 `apply` 会被拒绝，避免把 schema 11 的代码写进已安装的 1.0.3 缓存。
+
+| 回退情况 | 做法 |
+| --- | --- |
+| `upgrade.py apply` 升级后没有新写入 | `upgrade.py rollback --backup-dir <备份目录>` |
+| 自动迁移，或迁移后已有写入 | 停后台，用本版执行 `upgrade.py downgrade --to-schema 10`，再装回 v1.0.3 |
+| 可以放弃迁移后的写入 | 停后台，把 `backups/schema10-to-11-*/state.db` 复制回去，删除 `state.db-wal`、`state.db-shm` |
+| 误装回 v1.0.3 | v1.0.3 的后台、MCP 入口和 `--gc` 都会以 "newer than supported" 拒绝 schema 11，不改动数据 |
 
 ## Web 控制台（`http://127.0.0.1:18790`）
 
@@ -138,7 +159,7 @@ python -m orchestrator.gc --dry-run
 
 ## 运行时环境变量
 
-> `plugin/.mcp.json` 的 `env_vars` 白名单会将 `CODEX_HOME`、`LOCALAPPDATA`、`USERPROFILE`、`HOME`、`PATH` 以及下表中所有 MCP/守护进程配置变量（`TRI_ORCH_HOST`、`TRI_ORCH_PORT`、`TRI_ORCH_DATA_DIR`、`TRI_ORCH_STALL_SEC`、`TRI_ORCH_WATCHDOG_INTERVAL_SEC`、`TRI_ORCH_PORT_RANGE`、`TRI_ORCH_MAX_SNAPSHOT_MB`、`TRI_ORCH_GC_INTERVAL_SEC`、`TRI_ORCH_RESULT_TTL_SEC`、`TRI_ORCH_RESULT_MAX_FILES`、`TRI_ORCH_WORKSPACE_RETENTION_SEC`、`TRI_ORCH_GIT_BACKEND`、`TRI_ORCH_TOOL_TIER`、`TRI_ORCH_HOST_WAKE`）透传给 `mcp_shim` 与守护进程；`TRI_ORCH_HOOK_TIMEOUT_SEC` 与 `TRI_ORCH_BASE_URL` 仅作用于 `hooks.json` 拉起的 `tri-orchestrator-hook`；`CODEX_BIN` 作用于宿主侧 `tri-orchestrator-challenge` CLI。
+> `plugin/.mcp.json` 的 `env_vars` 白名单会将 `CODEX_HOME`、`LOCALAPPDATA`、`USERPROFILE`、`HOME`、`PATH` 以及下表中所有 MCP/守护进程配置变量（`TRI_ORCH_HOST`、`TRI_ORCH_PORT`、`TRI_ORCH_DATA_DIR`、`TRI_ORCH_STALL_SEC`、`TRI_ORCH_WATCHDOG_INTERVAL_SEC`、`TRI_ORCH_PORT_RANGE`、`TRI_ORCH_MAX_SNAPSHOT_MB`、`TRI_ORCH_GC_INTERVAL_SEC`、`TRI_ORCH_RESULT_TTL_SEC`、`TRI_ORCH_RESULT_MAX_FILES`、`TRI_ORCH_WORKSPACE_RETENTION_SEC`、`TRI_ORCH_GIT_BACKEND`、`TRI_ORCH_TOOL_TIER`、`TRI_ORCH_HOST_WAKE`、`TRI_ORCH_STALE_BACKGROUND`、`TRI_ORCH_STARTUP_COMPACT_SEC`、`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`）透传给 `mcp_shim` 与守护进程；`TRI_ORCH_HOOK_TIMEOUT_SEC` 与 `TRI_ORCH_BASE_URL` 仅作用于 `hooks.json` 拉起的 `tri-orchestrator-hook`；`CODEX_BIN` 作用于宿主侧 `tri-orchestrator-challenge` CLI。
 
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
@@ -155,6 +176,9 @@ python -m orchestrator.gc --dry-run
 | `TRI_ORCH_WORKSPACE_RETENTION_SEC` | `86400` | 已完结轮次中已合入且无脏改动的 `.swarm-workspaces` 工作区保留时长（秒）。 |
 | `TRI_ORCH_TOOL_TIER` | `core` | MCP `tools/list` 暴露档位：`core` 只列核心工具与 `tool_advanced` 代理，`full` 列出全部公开工具（所有工具在两档下都可按名调用）。 |
 | `TRI_ORCH_HOST_WAKE` | `off` | 预留的宿主唤醒开关。`off` 时子代理之间的 `@mention` 交接一律由协调者中转（`followup_task` / `send_message`）。`auto` 时守护进程读取 `codex features list`（缓存 5 分钟），只有 `agent_message_board` 与 `wake_on_agent_messages` 都已开启，`board_post` 返回的 `wake_route` 才会变成 `host_message_board`；否则仍是 `coordinator_relay`。`/api/health` 的 `host_wake` 字段显示当前判断。仅为路由提示，不改变任何门禁。 |
+| `TRI_ORCH_STALE_BACKGROUND` | 空（真实后台开启） | 所有步骤完成后，钩子的证据新鲜度复核是否用后台线程和缓存；`0` 关闭，恢复 v1.0.3 的行为（每次钩子在 0.55 秒内复核），`1` 强制开启。 |
+| `TRI_ORCH_STARTUP_COMPACT_SEC` | `4` | schema 10 → 11 自动迁移时，开始服务前用于改写旧清单的时间预算（秒），剩余部分在后台继续。 |
+| `TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS` | `14` | `<数据目录>/backups/` 中自动升级备份的保留天数，`0` 表示永久保留。 |
 | `TRI_ORCH_GIT_BACKEND` | `clone` | 新启动的守护进程为 `git_backend="auto"` 使用的 Git 工作区后端（`clone` 或 `worktree`）。 |
 | `TRI_ORCH_HOOK_TIMEOUT_SEC` | `1.2` | `tri-orchestrator-hook` 本地 RPC 默认超时（秒，硬上限 `1.5`）。 |
 | `TRI_ORCH_BASE_URL` | 空（按 `HOST`/`PORT` 拼装） | 可选显式覆盖 `tri-orchestrator-hook` 请求的守护进程基础 URL。 |

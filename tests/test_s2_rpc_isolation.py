@@ -344,7 +344,8 @@ def test_t3_nested_snapshot_admits_only_execution_root(env, monkeypatch, create_
     admission = db.connect().execute(
         "SELECT checkpoint_json FROM workflow_steps WHERE id = ?", (prep["step"]["id"],),
     ).fetchone()
-    recorded = json.loads(admission["checkpoint_json"])["admission"]
+    # Schema 11 may store the whole-tree baseline as a content-addressed reference; compare it expanded.
+    recorded = db.manifests.expand("checkpoint", json.loads(admission["checkpoint_json"]))["admission"]
     assert recorded["base_manifest"] == workspace["snapshot_manifest"]["files"]
     assert recorded["allowed_scopes"] == ["app.py"]
     assert run["source_root"] == prep["workspace"]["source_root"] == recorded["source_root"] == str(execution)
@@ -507,13 +508,14 @@ def test_t5_stop_walks_only_matching_active_runs_and_dedupes_per_binding(env, mo
             msg_type="human", mentions=["coder"], summary="pending", body_md="@coder continue",
         )
     seen = []
-    original = BoardService.board_status
+    # The session hook reads the run through BoardService.hook_projection (v1.0.4 fast path).
+    original = BoardService.hook_projection
 
     def record(self, run_id, *args, **kwargs):
         seen.append(run_id)
         return original(self, run_id, *args, **kwargs)
 
-    monkeypatch.setattr(BoardService, "board_status", record)
+    monkeypatch.setattr(BoardService, "hook_projection", record)
 
     def stop(session, cwd=root):
         return rpc("session_hook_check", session_id=session, event_name="Stop", cwd=str(cwd), mark_stop_blocked=True)

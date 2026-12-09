@@ -104,8 +104,8 @@ def test_apply_rechecks_live_state_after_staged_migration(fixture, monkeypatch):
     prepare(fixture)
     require_old_rows = upgrade.require_old_rows
 
-    def check_then_write(candidate, before):
-        require_old_rows(candidate, before)
+    def check_then_write(candidate, before, *rest):
+        require_old_rows(candidate, before, *rest)
         with closing(sqlite3.connect(fixture[2] / "state.db")) as db, db:
             db.execute("INSERT INTO receipts VALUES('concurrent write')")
 

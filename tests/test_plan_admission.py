@@ -77,7 +77,7 @@ def finish(s, step):
 
 def test_new_contract(flow):
     db, s, run, *_ = flow
-    assert SCHEMA_VERSION == 10
+    assert SCHEMA_VERSION == 11
     assert run['workflow_version'] == 5
 
 
@@ -322,7 +322,7 @@ def test_local_packet_then_step_revision_then_original_repair_with_changed_crite
 
 
 @pytest.mark.parametrize('historical_checkpoint', [True, False], ids=['historical', 'frozen'])
-def test_executed_workspace_free_admission_keeps_its_source_after_revision(flow, historical_checkpoint):
+def test_executed_workspace_free_admission_keeps_its_source_after_revision(flow, historical_checkpoint, legacy_inline_writes):
     db, s, run, root, _ = flow
     slice_root = root / 'slice'
     slice_root.mkdir()
@@ -441,7 +441,7 @@ def test_real_serial_merge_fail_rework_and_original_final_reverification(flow):
 
 
 @pytest.mark.parametrize('mutation', ['foreign', 'missing_proof', 'changed_contract', 'ended', 'budget'])
-def test_serial_rework_rejects_unproven_or_changed_chain(flow, mutation):
+def test_serial_rework_rejects_unproven_or_changed_chain(flow, mutation, legacy_inline_writes):
     db, s, run, root, _ = flow
     a, b, ws, manager = serial_merge(flow)
     if mutation == 'foreign':

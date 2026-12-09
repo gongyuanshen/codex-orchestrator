@@ -14,7 +14,7 @@ from orchestrator.workflow import WorkflowService
 
 
 @pytest.fixture
-def case(tmp_path):
+def case(tmp_path, legacy_inline_writes):
     project = tmp_path / 'project'
     project.mkdir()
     (project / 'source.txt').write_text('original', encoding='utf-8')

@@ -502,7 +502,7 @@ def _timestamp(value, label):
     return result
 
 
-def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: bool):
+def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: bool, recapture_fn=None):
     validate_manifest(manifest)
     path = Path(receipt_path)
     if not path.is_absolute():
@@ -598,7 +598,7 @@ def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: boo
     if require_success:
         if not finished or not all_success:
             raise ValueError('receipt does not prove complete successful command collection')
-        if digest(recapture(manifest['artifact'])) != expected:
+        if digest((recapture_fn or recapture)(manifest['artifact'])) != expected:
             raise ValueError('current source checkpoint mismatch')
     return evidence
 

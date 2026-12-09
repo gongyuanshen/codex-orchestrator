@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import cache
@@ -30,7 +31,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from orchestrator.board import BoardService
-from orchestrator import __version__, codex_bridge, gc, host_features
+from orchestrator import __version__, codex_bridge, gc, host_features, schema_upgrade
 from orchestrator.config import Settings, get_settings
 from orchestrator.db import (
     ENDED_RUN_STATUSES, Database, NotFoundError, SCHEMA_VERSION, VALID_RUN_MODES, VALID_WORKER_ROLES,
@@ -39,6 +40,7 @@ from orchestrator.db import (
 from orchestrator.inbox import InboxConflictError, request_wait
 from orchestrator.workflow import WorkflowConflictError
 from orchestrator.rpc_handlers import EventBus, RpcDispatcher, _compact_workspace_payload
+from orchestrator.stale_monitor import StaleEvidenceMonitor
 from orchestrator.watchdog import StallWatchdog
 from orchestrator.workspace_mgr import (
     WORKSPACES_DIRNAME,
@@ -847,6 +849,7 @@ def _publish_gc_events(
             "freed_bytes": freed_bytes,
             "cleaned_results": cleaned_results,
             "cleaned_workspaces": cleaned_workspaces,
+            "pruned_upgrade_backups": list(result.get("pruned_upgrade_backups") or []),
             "report": result.get("report_after"),
         },
         run_id=None,
@@ -863,8 +866,14 @@ def create_app(
     codex_watch_interval_sec: float | None = None,
     start_gc: bool = True,
     gc_interval_sec: float | None = None,
+    stale_background: bool | None = None,
 ) -> Starlette:
-    """Build the Starlette HTTP/SSE application for tri-orchestrator."""
+    """Build the Starlette HTTP/SSE application for tri-orchestrator.
+
+    ``stale_background`` (default: the real daemon, i.e. ``manage_pid_file``; env
+    TRI_ORCH_STALE_BACKGROUND=0/1 overrides) gives the session hooks' stale-evidence check a cache and
+    one background scan thread, so large trees never push a hook past its client timeout.
+    """
     cfg = settings or get_settings()
     owns_db = db is None
     watch_interval = (
@@ -882,21 +891,55 @@ def create_app(
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         started_at = time.time()
         cfg.ensure_data_dir()
+        upgrade_info: dict[str, Any] | None = None
         if owns_db:
-            require_runtime_schema(cfg.db_path)
-        database = db if db is not None else Database.from_settings(cfg)
+            if require_runtime_schema(
+                cfg.db_path, auto_upgrade_from=schema_upgrade.AUTO_UPGRADE_FROM
+            ) == "auto":
+                upgrade_info = await asyncio.to_thread(
+                    schema_upgrade.begin_auto_upgrade, cfg.db_path, cfg.data_dir
+                )
+        try:
+            database = db if db is not None else Database.from_settings(cfg)
+        except BaseException:
+            if upgrade_info is not None:
+                schema_upgrade.abandon_auto_upgrade(cfg.db_path, cfg.data_dir, upgrade_info)
+            raise
+        compactor: schema_upgrade.BackgroundCompactor | None = None
         if owns_db:
+            maintenance = await asyncio.to_thread(schema_upgrade.startup_maintenance, database, cfg.data_dir)
+            if upgrade_info is not None:
+                logger.info("Automatic schema upgrade: %s; startup maintenance: %s", upgrade_info, maintenance)
+            if not maintenance["compaction"]["done"]:
+                compactor = schema_upgrade.BackgroundCompactor(database)
+                compactor.start()
             database.reconcile_codex_projects()
         board = BoardService(database, cfg)
         workspace_mgr = WorkspaceManager(database, cfg)
         event_bus = EventBus()
         dispatcher = RpcDispatcher(database, board, workspace_mgr, event_bus)
+        env_bg = os.environ.get("TRI_ORCH_STALE_BACKGROUND", "").strip()
+        use_stale_bg = (
+            env_bg == "1" if env_bg in {"0", "1"}
+            else (manage_pid_file if stale_background is None else bool(stale_background))
+        )
+        stale_executor: ThreadPoolExecutor | None = None
+        if use_stale_bg:
+            stale_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tri-stale")
+            dispatcher.stale_monitor = StaleEvidenceMonitor(
+                dispatcher.workflow,
+                board.stale_fingerprint,
+                executor=stale_executor,
+                closeout_due_fn=dispatcher._closeout_due,
+            )
         dispatcher.native_actions.recover()
         watchdog = StallWatchdog(database, board, event_bus)
         shutdown_event = asyncio.Event()
 
         app.state.settings = cfg
         app.state.started_at = started_at
+        app.state.schema_upgrade = upgrade_info
+        app.state.manifest_compactor = compactor
         app.state.db = database
         app.state.board = board
         app.state.workspace_mgr = workspace_mgr
@@ -1008,6 +1051,11 @@ def create_app(
                         await bg_task
                     except asyncio.CancelledError:
                         pass
+            dispatcher.stale_monitor.shutdown()
+            if stale_executor is not None:
+                stale_executor.shutdown(wait=False, cancel_futures=True)
+            if compactor is not None:
+                await asyncio.to_thread(compactor.stop)
             if manage_pid_file:
                 _remove_pid_file_if_owner(cfg)
             if owns_db:
@@ -1058,6 +1106,7 @@ def create_app(
                 "software_version": __version__,
                 "stale_role_contracts": await asyncio.to_thread(_stale_role_contracts),
                 "schema_version": SCHEMA_VERSION,
+                "manifest_compaction": await asyncio.to_thread(state.db.manifest_compaction_status),
                 "host_wake": host_features.host_wake_status(probe=host_features.cached_probe),
                 "capabilities": [
                     "durable_inbox_v1",
@@ -1077,6 +1126,7 @@ def create_app(
                     "session_hooks_v1",
                     "agent_model_tracking_v1",
                     "codex_catalog_sync_v1",
+                    "manifest_store_v1",
                 ],
             }
         )
@@ -2261,6 +2311,7 @@ def _run_gc_cli(
     *,
     dry_run: bool,
     include_all_completed: bool,
+    vacuum: bool = False,
 ) -> dict[str, Any]:
     """Execute one-shot safe garbage collection on cfg.data_dir (offline or online WAL)."""
     if dry_run and not cfg.db_path.exists():
@@ -2276,13 +2327,28 @@ def _run_gc_cli(
             )
     with Database(cfg.db_path, settings=cfg, init_schema=not has_existing_schema) as db:
         ws_mgr = WorkspaceManager(db, cfg)
-        return gc.run_gc(
+        report = gc.run_gc(
             db,
             ws_mgr,
             cfg,
             include_all_completed=include_all_completed,
             dry_run=dry_run,
         )
+    if vacuum and not dry_run:
+        report["vacuum"] = _offline_vacuum(cfg)
+    return report
+
+
+def _offline_vacuum(cfg: Settings) -> dict[str, Any]:
+    """`--gc --vacuum`: VACUUM only while no daemon owns this data dir (never under a live service)."""
+    if cfg.pid_path.exists():
+        try:
+            owner = json.loads(cfg.pid_path.read_text(encoding="utf-8"))
+            if schema_upgrade._pid_alive(int(owner.get("pid", -1))):
+                return {"vacuumed": False, "reason": "daemon is running; stop it before --gc --vacuum"}
+        except (OSError, ValueError, TypeError):
+            pass
+    return schema_upgrade.vacuum_if_worthwhile(cfg.db_path, force=True)
 
 
 def run_daemon(settings: Settings | None = None) -> None:
@@ -2327,13 +2393,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Preview GC deletions without deleting files or updating state.db (requires --gc)",
     )
     parser.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="With --gc and the daemon stopped: VACUUM state.db afterwards (requires --gc)",
+    )
+    parser.add_argument(
         "--gc-all-completed",
         action="store_true",
         help="Include clean merged workspaces from completed/archived runs regardless of retention age (requires --gc)",
     )
     args = parser.parse_args(argv)
-    if not args.gc and (args.gc_dry_run or args.gc_all_completed):
-        parser.error("--gc-dry-run and --gc-all-completed require --gc")
+    if not args.gc and (args.gc_dry_run or args.gc_all_completed or args.vacuum):
+        parser.error("--gc-dry-run, --gc-all-completed and --vacuum require --gc")
 
     cfg = get_settings(data_dir=args.data_dir)
     if args.host is not None or args.port is not None:
@@ -2347,6 +2418,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg,
             dry_run=bool(args.gc_dry_run),
             include_all_completed=bool(args.gc_all_completed),
+            vacuum=bool(args.vacuum),
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

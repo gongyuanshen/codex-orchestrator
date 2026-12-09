@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from orchestrator import codex_bridge, host_features
 from orchestrator.artifacts import capture_content, digest as artifact_digest
 from orchestrator.board import BoardService, _strip_artifact_manifests, _strip_step_manifests
 from orchestrator.native_actions import NativeActionStore, digest as native_digest
+from orchestrator.stale_monitor import COMPLETE_CHECKS, StaleEvidenceMonitor, StaleVerdict
 from orchestrator.inbox import INBOX_TOOL_DEFINITIONS, InboxConflictError, InboxStore
 from orchestrator.workflow import (
     ENV_PROFILES,
@@ -59,6 +61,8 @@ from orchestrator.workspace_mgr import (
     WorkspaceManager,
     _is_reparse_or_symlink,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _discover_cli_executables() -> dict[str, str | None]:
@@ -1212,6 +1216,11 @@ class RpcDispatcher:
         self.native_actions = NativeActionStore(db)
         self.inbox = InboxStore(db, board)
         self.workflow = WorkflowService(db)
+        # Without an executor this is the v1.0.3 bounded inline scan; the daemon injects one that caches
+        # complete results per DB fingerprint and finishes slow scans in the background.
+        self.stale_monitor = StaleEvidenceMonitor(
+            self.workflow, self.board.stale_fingerprint, closeout_due_fn=self._closeout_due
+        )
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "run_create": self._handle_run_create,
             "run_update": self._handle_run_update,
@@ -1268,7 +1277,28 @@ class RpcDispatcher:
         args = self.validate_arguments(tool_name, arguments)
         result = self._handlers[tool_name](args)
         self.record_activity(tool_name, args)
+        if tool_name in self._STALE_KICK_TOOLS:
+            self._kick_stale_monitor(args, result)
         return result
+
+    # Handlers that rewrite step checkpoints inside their own transaction: prewarm the hook's
+    # stale-evidence verdict once they have committed (no-op without the daemon's executor).
+    _STALE_KICK_TOOLS = frozenset({"workflow_prepare_dispatch", "workflow_author_turn"})
+
+    def _kick_stale_monitor(self, args: dict[str, Any], result: Any) -> None:
+        if self.stale_monitor.executor is None:
+            return
+        try:
+            run_id = args.get("run_id") if isinstance(args.get("run_id"), str) else None
+            if run_id is None and isinstance(result, dict):
+                step = result.get("step")
+                run_id = result.get("run_id") or (step.get("run_id") if isinstance(step, dict) else None)
+            if run_id is None and isinstance(args.get("step_id"), str):
+                run_id = self.workflow.get_step(args["step_id"])["run_id"]
+            if isinstance(run_id, str) and run_id:
+                self.stale_monitor.kick(run_id)
+        except Exception:  # advisory prewarm only
+            logger.debug("stale monitor kick skipped for %s", args, exc_info=True)
 
     # Tool argument naming the *calling* worker (never the target of a coordinator action).
     _CALLER_FIELDS: dict[str, tuple[str, ...]] = {
@@ -2064,6 +2094,8 @@ class RpcDispatcher:
     def _handle_workflow_step_advance(self, args: dict[str, Any]) -> dict[str, Any]:
         step = _strip_step_manifests(self.workflow.step_advance(**args))
         self._emit("workflow_updated", {"run_id": step["run_id"], "step": step}, run_id=step["run_id"])
+        if step.get("state") == "done":
+            self.stale_monitor.kick(step["run_id"])
         return step
 
     def _handle_artifact_capture(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -2189,6 +2221,8 @@ class RpcDispatcher:
             if step is not None:
                 wf_payload["step"] = _strip_step_manifests(step)
             self._emit("workflow_updated", wf_payload, run_id=ws["run_id"])
+            if isinstance(res, dict) and res.get("merged"):
+                self.stale_monitor.kick(ws["run_id"])
             if step is not None and isinstance(res, dict) and res.get("merged"):
                 # Post-commit, outside any write transaction: rehash earlier approved steps' integrated scope.
                 # Advisory only; the merge already committed, so a failure here must not look like a failed merge.
@@ -2250,7 +2284,7 @@ class RpcDispatcher:
     def run_residuals(self, run_id: str) -> dict[str, Any]:
         """Leftovers that a finished run still holds: unremoved workspaces, unresolved native actions, and working workers."""
         workspaces = []
-        for ws in self.db.list_workspaces(run_id=run_id):
+        for ws in self.db.list_workspaces(run_id=run_id, include_files=False):
             if ws["status"] == "cleaned" and not Path(ws["path"]).exists():
                 continue
             try:
@@ -2666,7 +2700,7 @@ class RpcDispatcher:
                         cp_data["pending_verifier_path"] = worker["pending_agent_path"]
                         conn.execute(
                             "UPDATE workflow_steps SET checkpoint_json = ? WHERE id = ?;",
-                            (json.dumps(cp_data, ensure_ascii=False, sort_keys=True, separators=(",", ":")), st_row["id"]),
+                            (self.db.dump_checkpoint(conn, cp_data), st_row["id"]),
                         )
                     if existing_step is not None:
                         existing_step = self.workflow.get_step(existing_step["id"])
@@ -2745,7 +2779,7 @@ class RpcDispatcher:
                     cp_meta["suggested_commands"] = args["commands"]
                     conn.execute(
                         "UPDATE workflow_steps SET checkpoint_json = ? WHERE id = ?;",
-                        (json.dumps(cp_meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")), step["id"]),
+                        (self.db.dump_checkpoint(conn, cp_meta), step["id"]),
                     )
                     step = self.workflow.get_step(step["id"])
 
@@ -3195,7 +3229,7 @@ class RpcDispatcher:
                     }
                     conn.execute(
                         "UPDATE workflow_steps SET checkpoint_json = ? WHERE id = ?;",
-                        (json.dumps(cp, ensure_ascii=False, sort_keys=True, separators=(",", ":")), step_id),
+                        (self.db.dump_checkpoint(conn, cp), step_id),
                     )
                     step = self.workflow.get_step(step_id)
 
@@ -3429,20 +3463,7 @@ class RpcDispatcher:
                             status="working", heartbeat_at=time.time(),
                         )
 
-                    conn.execute(
-                        "INSERT INTO workflow_artifacts VALUES(?,?,?,?,?,?,?,?,?)",
-                        (
-                            identity,
-                            step_id,
-                            scope,
-                            step["packet_version"],
-                            step["attempt"],
-                            _wf_json(descriptor),
-                            artifact_digest(descriptor),
-                            time.time(),
-                            step["contract_revision"],
-                        ),
-                    )
+                    self.workflow._insert_artifact(conn, identity, step, scope, descriptor)
                     raw_artifact = self.workflow._artifact(identity)
             except BaseException:
                 if created_manifest is not None:
@@ -3654,6 +3675,8 @@ class RpcDispatcher:
         if packet is None:
             raise WorkflowConflictError("Task packet is required before closeout")
 
+        # Taken before the precheck reads anything, so a stale result can seed the hook's monitor cache.
+        stale_fp = self.stale_monitor.fingerprint(run_id)
         # Step 1: Read-only precheck of all step gates, acceptance criteria coverage, and merged workspace cleanliness.
         steps_by_id = {s["id"]: s for s in self.workflow.completion_steps(run_id)}
         stale_steps: list[dict[str, Any]] = []
@@ -3695,10 +3718,12 @@ class RpcDispatcher:
                     f"step_id={step['id']}, owner @{step['owner']}, verifier @{step['verifier']})"
                 )
         if stale_steps:
+            entries = self.workflow.stale_entries(stale_steps, recaptures)
+            # This precheck was a full, unbounded rehash: hand its stale list to the hook monitor rather than
+            # dropping the cache (which would turn the next Stop into a contradictory "pending" block).
+            self.stale_monitor.record_complete(run_id, stale_fp, entries)
             # Read-only precheck (no write transaction): name every stale step, its drift and the exact recovery.
-            raise StaleVerificationEvidence(
-                stale_evidence_message(self.workflow.stale_entries(stale_steps, recaptures))
-            )
+            raise StaleVerificationEvidence(stale_evidence_message(entries))
 
         covered = {criterion for step in steps_by_id.values() for criterion in step["criteria"]}
         if covered != set(packet["acceptance_criteria"]):
@@ -3722,7 +3747,7 @@ class RpcDispatcher:
         for sid in steps_by_id:
             _visit(sid)
 
-        workspaces = self.db.list_workspaces(run_id=run_id)
+        workspaces = self.db.list_workspaces(run_id=run_id, include_files=False)
         merged_ws = [ws for ws in workspaces if ws["status"] == "merged"]
         for ws in merged_ws:
             ws_status = self.workspace_mgr.workspace_status(ws["id"])
@@ -4225,7 +4250,10 @@ class RpcDispatcher:
     ) -> dict[str, Any]:
         started = time.monotonic() if hook_started is None else hook_started
         run_id = run["id"]
-        status_compact = self.board.board_status(run_id, compact=True)
+        # Hook fast path: the board_status(compact) fields the hook reads, without decoding manifests.
+        status_compact = self.board.hook_projection(run_id)
+        if os.environ.get("TRI_ORCH_HOOK_PROJECTION_CHECK") == "1":
+            self._assert_hook_projection_matches(run_id, status_compact)
         pkt = status_compact.get("latest_task_packet")
         pkt_ver = pkt["version"] if pkt else 0
         wf = status_compact["workflow"]
@@ -4248,11 +4276,15 @@ class RpcDispatcher:
         all_steps_done = bool(wf["steps"]) and all(s["state"] == "done" for s in wf["steps"])
         closeout_due = all_steps_done and not uncovered_criteria and run["status"] == "active"
         # Rehash only once every step is done: a later whole-tree merge can leave earlier PASSes stale.
-        stale_evidence = (
-            self.workflow.stale_completion_evidence(run_id, deadline=started + 0.55)
+        # The monitor bounds the rehash by the hook budget; "pending" keeps the closeout reminder, whose
+        # 409 names every stale step, and a later hook delivers the reverify list once it is proven.
+        verdict = (
+            self.stale_monitor.evaluate(run_id, status_compact["stale_fingerprint"], hook_started=started)
             if closeout_due
-            else []
+            else StaleVerdict([], "skipped", None)
         )
+        stale_evidence = verdict.entries
+        stale_pending = verdict.check == "pending"
         awaiting_closeout = closeout_due and not stale_evidence
         all_steps_done_with_uncovered = all_steps_done and bool(uncovered_criteria) and run["status"] == "active"
 
@@ -4336,6 +4368,8 @@ class RpcDispatcher:
                 resume_parts.append(
                     f"stale_evidence={','.join(e['step_key'] for e in stale_evidence)}(reverify+fresh integrated PASS)"
                 )
+        if closeout_due and verdict.check in {"pending", "partial"}:
+            resume_parts.append("stale_check=pending")
         if stuck_steps:
             resume_parts.append(
                 f"stuck={','.join(e['step_key'] + '@' + e['worker'] + '(' + e['cause'] + ')' for e in stuck_steps)}"
@@ -4475,6 +4509,11 @@ class RpcDispatcher:
                     "再 request_verify 由原验收者重做 scope=\"integrated\" PASS，然后 workflow_closeout_run"
                     f"（{targets}）"
                 )
+            elif awaiting_closeout and stale_pending:
+                actionable_transitions.append(
+                    "workflow_closeout_run -> 所有步骤已完成，等待 closeout 收尾；证据新鲜度复核未在时限内完成（后台复核中）。"
+                    "直接调用 workflow_closeout_run：它会完整重新哈希，若返回 409 stale evidence，按返回列表逐个 reverify。"
+                )
             elif awaiting_closeout:
                 actionable_transitions.append(
                     "workflow_closeout_run -> 所有步骤已完成，等待 closeout 收尾"
@@ -4552,4 +4591,78 @@ class RpcDispatcher:
             "awaiting_closeout": awaiting_closeout,
             "stale_evidence": stale_evidence,
             "stuck_steps": stuck_steps,
+            "stale_check": verdict.check,
+            "stale_check_complete": verdict.check in COMPLETE_CHECKS,
+            "stale_check_age_sec": verdict.age_sec,
+            "hook_elapsed_ms": round((time.monotonic() - started) * 1000.0, 3),
         }
+
+    def _closeout_due(self, run_id: str) -> bool:
+        """Every step done, every criterion covered and the run still active (background-scan gate)."""
+        try:
+            projection = self.board.hook_projection(run_id)
+        except NotFoundError:
+            return False
+        steps = projection["workflow"]["steps"]
+        return (
+            bool(steps)
+            and all(s["state"] == "done" for s in steps)
+            and not projection["plan_readiness"]["uncovered_criteria"]
+            and projection["run"]["status"] == "active"
+        )
+
+    @staticmethod
+    def _hook_projection_view(status: dict[str, Any]) -> dict[str, Any]:
+        """The fields _session_run_hook_result reads, normalised for projection/board_status comparison."""
+        step_fields = ("id", "step_key", "state", "attempt", "revision", "owner", "verifier", "workspace_id",
+                       "owner_agent_id", "verifier_agent_id", "created_at")
+        hook_keys = (
+            "state_entered_at", "owner_last_dispatch_at", "native_observations", "findings",
+            "integrated_generation", "integrated_reuse",
+        )
+        steps = []
+        for s in status["workflow"]["steps"]:
+            cp = s.get("checkpoint")
+            steps.append({
+                **{k: s.get(k) for k in step_fields},
+                "checkpoint": (
+                    {k: cp[k] for k in hook_keys if k in cp} if isinstance(cp, dict) else cp
+                ),
+            })
+        native = status["native_actions"]
+        progress = dict(status["progress_status"])
+        progress.pop("plan_readiness", None)
+        pkt = status.get("latest_task_packet")
+        return {
+            "steps": steps,
+            "verifications": [(v["id"], v["verdict"]) for v in status["workflow"].get("verifications", [])],
+            "uncovered_criteria": list((status.get("plan_readiness") or {}).get("uncovered_criteria") or []),
+            "progress_status": progress,
+            "latest_seq": status["latest_seq"],
+            "packet_version": pkt["version"] if pkt else None,
+            "native": {
+                "next_actions": native.get("next_actions"),
+                **{k: v for k, v in native.items() if k.startswith("needs_")},
+            },
+            "workers": [(w["name"], w["status"], w.get("agent_id"), w.get("is_stalled"))
+                        for w in status.get("workers", [])],
+            "control_requests": [c["status"] for c in status.get("control_requests", [])],
+        }
+
+    def _assert_hook_projection_matches(self, run_id: str, projection: dict[str, Any]) -> None:
+        """TRI_ORCH_HOOK_PROJECTION_CHECK=1: the projection must equal board_status(compact) where the hook reads."""
+        try:
+            # Same "now" as the projection, so stall flags and heartbeat-expiry blockers are comparable.
+            full = self.board.board_status(run_id, compact=True, now=projection["computed_at"])
+        except (TypeError, ValueError, AttributeError):
+            # board_status raises on any undecodable / non-object step JSON (even a done step); the projection only
+            # decodes what the hook needs, so such a run is expected to differ.
+            if any(not isinstance(s.get("checkpoint"), dict) or s.get("criteria") is None
+                   or s.get("dependencies") is None for s in projection["workflow"]["steps"]):
+                return
+            raise
+        mine = self._hook_projection_view(projection)
+        theirs = self._hook_projection_view(full)
+        for key, value in mine.items():
+            if value != theirs[key]:
+                raise AssertionError(f"hook_projection mismatch for {run_id} in {key}: {value!r} != {theirs[key]!r}")

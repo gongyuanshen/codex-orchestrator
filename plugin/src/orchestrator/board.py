@@ -8,12 +8,14 @@ import time
 from typing import Any
 
 from orchestrator.config import Settings
+from orchestrator.manifest_store import file_count
 from orchestrator.db import (
     VALID_MSG_TYPES,
     VALID_WORKER_ROLES,
     VALID_WORKER_STATUSES,
     Database,
     NotFoundError,
+    _run_from_row,
 )
 
 ALL_CHANNELS_CURSOR = "__all__"
@@ -139,7 +141,7 @@ def _strip_manifest_dict(mapping: dict[str, Any]) -> dict[str, Any]:
     for k in _MANIFEST_KEYS:
         manifest = out.get(k)
         if isinstance(manifest, dict):
-            out[k + '_file_count'] = len(manifest)
+            out[k + '_file_count'] = file_count(manifest)
             del out[k]
     return out
 
@@ -195,7 +197,7 @@ def _strip_step_manifests(step: dict[str, Any]) -> dict[str, Any]:
         descriptor_clean = dict(descriptor)
         manifest = descriptor_clean.get('manifest')
         if isinstance(manifest, dict):
-            descriptor_clean['manifest_file_count'] = len(manifest)
+            descriptor_clean['manifest_file_count'] = file_count(manifest)
             del descriptor_clean['manifest']
         cleaned_cp['descriptor'] = descriptor_clean
 
@@ -211,7 +213,7 @@ def _strip_artifact_manifests(artifact: dict[str, Any]) -> dict[str, Any]:
         desc_clean = dict(descriptor)
         manifest = desc_clean.get('manifest')
         if isinstance(manifest, dict):
-            desc_clean['manifest_file_count'] = len(manifest)
+            desc_clean['manifest_file_count'] = file_count(manifest)
             del desc_clean['manifest']
         vm = desc_clean.get('verification_manifest')
         if isinstance(vm, dict):
@@ -219,7 +221,7 @@ def _strip_artifact_manifests(artifact: dict[str, Any]) -> dict[str, Any]:
             vm_art = vm_clean.get('artifact')
             if isinstance(vm_art, dict) and isinstance(vm_art.get('manifest'), dict):
                 vm_art_clean = dict(vm_art)
-                vm_art_clean['manifest_file_count'] = len(vm_art_clean['manifest'])
+                vm_art_clean['manifest_file_count'] = file_count(vm_art_clean['manifest'])
                 del vm_art_clean['manifest']
                 vm_clean['artifact'] = vm_art_clean
             desc_clean['verification_manifest'] = vm_clean
@@ -235,6 +237,116 @@ def _strip_workflow_manifests(wf_summary: dict[str, Any]) -> dict[str, Any]:
     # Stage timings are a dashboard aid; keep compact coordinator polls small.
     result.pop('stage_timings', None)
     return result
+
+
+def _enrich_worker_core(w: dict[str, Any], run: dict[str, Any], ts: float) -> dict[str, Any]:
+    """Worker plus heartbeat age and stall flag (shared by board_status and the hook projection)."""
+    hb_age = round(max(0.0, ts - float(w["last_heartbeat_at"])), 3)
+    is_stalled = run["status"] == "active" and (
+        w["status"] == "working"
+        and (ts - float(w["last_heartbeat_at"])) > float(w["stall_threshold_sec"])
+    )
+    return {**w, "heartbeat_age_sec": hb_age, "is_stalled": is_stalled}
+
+
+# Small checkpoint keys the Stop/UserPromptSubmit/SessionStart hook (classify_run, stuck-step and
+# stale-fingerprint logic) reads; the giant per-file manifests are never decoded on that path.
+HOOK_CHECKPOINT_KEYS = (
+    "state_entered_at",
+    "owner_last_dispatch_at",
+    "native_observations",
+    "findings",
+    "integrated_generation",
+    "integrated_reuse",
+)
+_FP_CHECKPOINT_KEYS = ("findings", "integrated_generation", "integrated_reuse")
+_HOOK_STEP_COLS = (
+    "id, run_id, step_key, kind, owner, verifier, owner_agent_id, verifier_agent_id, "
+    "workspace_id, packet_version, dependencies_json, criteria_json, state, attempt, "
+    "revision, contract_revision, created_at"
+)
+# A canonical JSON object goes through SQLite's json_each; anything else (corrupt text, JSON5,
+# non-object JSON) yields the sentinel key so Python decodes the raw text exactly like the old path.
+_CP_INVALID_SENTINEL = "__tri_orch_checkpoint_not_an_object__"
+_CP_SUBSET_SQL = (
+    "SELECT j.key, j.value, j.type FROM json_each(("
+    "SELECT CASE WHEN json_valid(checkpoint_json) AND json_type(checkpoint_json) = 'object' "
+    "THEN checkpoint_json ELSE json_object(?, 1) END FROM workflow_steps WHERE id = ?)) j "
+    "WHERE j.key IN (?, " + ", ".join("?" for _ in HOOK_CHECKPOINT_KEYS) + ")"
+)
+
+
+def _json_each_value(value: Any, kind: str) -> Any:
+    if kind in ("object", "array"):
+        return json.loads(value)
+    if kind == "null":
+        return None
+    if kind == "true":
+        return True
+    if kind == "false":
+        return False
+    return value
+
+
+def _checkpoint_subset(conn: Any, step_id: str) -> tuple[dict[str, Any] | None, bool, str | None, Any]:
+    """Return (subset, decodable, raw_text_if_not_an_object, decoded_non_object).
+
+    subset is None when the checkpoint is not a canonical JSON object; then ``raw`` carries the stored
+    text (for classify_run to raise exactly as before) and ``decoded`` its Python value when decodable.
+    """
+    rows = conn.execute(
+        _CP_SUBSET_SQL, (_CP_INVALID_SENTINEL, step_id, _CP_INVALID_SENTINEL, *HOOK_CHECKPOINT_KEYS)
+    ).fetchall()
+    if not any(row[0] == _CP_INVALID_SENTINEL for row in rows):
+        subset: dict[str, Any] = {}
+        for key, value, kind in rows:
+            subset[key] = _json_each_value(value, kind)
+        return subset, True, None, None
+    raw = conn.execute("SELECT checkpoint_json FROM workflow_steps WHERE id = ?", (step_id,)).fetchone()[0]
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, False, raw, None
+    if isinstance(decoded, dict):
+        # JSON5-ish text SQLite rejects but Python accepts (e.g. NaN): same keys as the old decode.
+        return {k: decoded[k] for k in HOOK_CHECKPOINT_KEYS if k in decoded}, True, None, None
+    return None, True, raw, decoded
+
+
+def _fp_step_tuple(row: Any, subset: dict[str, Any] | None, raw: str | None) -> list[Any]:
+    from orchestrator.native_actions import digest as native_digest
+
+    marker = (
+        native_digest({k: subset[k] for k in _FP_CHECKPOINT_KEYS if k in subset})
+        if subset is not None
+        else native_digest(["raw", raw])
+    )
+    return [
+        row["id"], row["state"], row["revision"], row["attempt"], row["packet_version"],
+        row["contract_revision"], row["verifier_agent_id"], marker,
+    ]
+
+
+def _fp_counters(conn: Any, run_id: str) -> tuple[int, int, int]:
+    vr_max = conn.execute(
+        "SELECT COALESCE(MAX(v.rowid), 0) FROM verification_records v "
+        "JOIN workflow_steps s ON s.id = v.step_id WHERE s.run_id = ?",
+        (run_id,),
+    ).fetchone()[0]
+    art = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(a.rowid), 0) FROM workflow_artifacts a "
+        "JOIN workflow_steps s ON s.id = a.step_id WHERE s.run_id = ?",
+        (run_id,),
+    ).fetchone()
+    return int(vr_max), int(art[0]), int(art[1])
+
+
+def _stale_fingerprint(run_status: str, packet_version: int | None, step_tuples: list[list[Any]],
+                       counters: tuple[int, int, int]) -> str:
+    from orchestrator.native_actions import digest as native_digest
+
+    vr_max, art_count, art_max = counters
+    return native_digest([run_status, packet_version, step_tuples, vr_max, art_count, art_max])[:32]
 
 
 class BoardService:
@@ -421,7 +533,7 @@ class BoardService:
         workspaces = [
             {key: value for key, value in ws.items()
              if key not in {"snapshot_manifest", "snapshot_manifest_json"}}
-            for ws in self.db.list_workspaces(run_id=run_id)
+            for ws in self.db.list_workspaces(run_id=run_id, include_files=False)
         ]
         channels_info = self.board_channel_list(run_id)["channels"]
         cursors = self.db.list_read_cursors(run_id)
@@ -473,12 +585,8 @@ class BoardService:
         stalled_workers: list[str] = []
 
         for w in workers:
-            hb_age = round(max(0.0, ts - float(w["last_heartbeat_at"])), 3)
-            is_stalled = run["status"] == "active" and (
-                w["status"] == "working"
-                and (ts - float(w["last_heartbeat_at"])) > float(w["stall_threshold_sec"])
-            )
-            if is_stalled:
+            core = _enrich_worker_core(w, run, ts)
+            if core["is_stalled"]:
                 stalled_workers.append(w["name"])
 
             worker_unread = _compute_reader_unread(w["name"])
@@ -492,9 +600,7 @@ class BoardService:
 
             enriched_workers.append(
                 {
-                    **w,
-                    "heartbeat_age_sec": hb_age,
-                    "is_stalled": is_stalled,
+                    **core,
                     "unread_count": worker_unread["total"],
                     "unread_mentions": worker_unread["mentions"],
                     "unread_by_channel": worker_unread["by_channel"],
@@ -597,6 +703,144 @@ class BoardService:
         if include_workspaces is not False:
             result["workspaces"] = workspaces
         return result
+
+    # ------------------------------------------------------------------
+    # Hook projection (Stop / UserPromptSubmit / SessionStart fast path)
+    # ------------------------------------------------------------------
+
+    def hook_projection(self, run_id: str, *, now: float | None = None) -> dict[str, Any]:
+        """The subset of board_status(compact=True) the session hook reads, without decoding manifests.
+
+        Step rows, verification ids/verdicts, the latest seq, native projection, workers, control
+        requests, uncovered criteria and progress_status match board_status(compact=True) field for
+        field; step checkpoints carry only HOOK_CHECKPOINT_KEYS.  Also returns ``stale_fingerprint``,
+        a digest of every DB fact the stale-evidence scan depends on (the advisory cache key).
+        """
+        from orchestrator.native_actions import NativeActionStore
+        from orchestrator.watchdog import classify_run
+        from orchestrator.workflow import uncovered_criteria_from
+
+        t0 = time.perf_counter()
+        ts = float(now) if now is not None else time.time()
+        with self.db.read_connection() as conn:
+            started_snapshot = False
+            if not conn.in_transaction:
+                conn.execute("BEGIN DEFERRED;")
+                started_snapshot = True
+            try:
+                run_row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
+                if run_row is None:
+                    raise NotFoundError(f"Run not found: {run_id}")
+                run = _run_from_row(run_row)
+                packet_row = conn.execute(
+                    "SELECT version, acceptance_criteria_json FROM task_packets "
+                    "WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+                    (run_id,),
+                ).fetchone()
+                # Same WHERE / ORDER BY as WorkflowService.summary() so ties keep the same order.
+                step_rows = conn.execute(
+                    f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
+                    (run_id,),
+                ).fetchall()
+                subsets = [_checkpoint_subset(conn, row["id"]) for row in step_rows]
+                verifications = [
+                    {"id": r["id"], "verdict": r["verdict"]}
+                    for r in conn.execute(
+                        "SELECT v.id, v.verdict FROM verification_records v JOIN workflow_steps s "
+                        "ON s.id=v.step_id WHERE s.run_id=? ORDER BY v.created_at",
+                        (run_id,),
+                    )
+                ]
+                latest_seq = int(conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE run_id = ?;", (run_id,)
+                ).fetchone()[0])
+                counters = _fp_counters(conn, run_id)
+            finally:
+                if started_snapshot and conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+
+        workers_raw = self.db.list_workers(run_id=run_id)
+        controls = self.db.list_worker_controls(run_id)
+        native = NativeActionStore(self.db).project(run_id)
+
+        steps: list[dict[str, Any]] = []
+        classify_steps: list[dict[str, Any]] = []
+        uncovered_rows: list[dict[str, Any]] = []
+        fp_steps: list[list[Any]] = []
+        for row, (subset, cp_ok, raw, decoded) in zip(step_rows, subsets):
+            base = dict(row)
+            step = {k: v for k, v in base.items() if not k.endswith("_json")}
+            for col in ("dependencies_json", "criteria_json"):
+                try:
+                    step[col[:-5]] = json.loads(base[col])
+                except (TypeError, ValueError):
+                    step[col[:-5]] = None
+            step["checkpoint"] = subset if subset is not None else decoded
+            steps.append(step)
+            classify_steps.append({
+                **base,
+                "checkpoint_json": json.dumps(subset, ensure_ascii=False) if subset is not None else raw,
+            })
+            uncovered_rows.append({**base, "_cp_ok": cp_ok})
+            fp_steps.append(_fp_step_tuple(row, subset, raw))
+        classify_steps.sort(key=lambda s: (s["created_at"], s["id"]))
+
+        uncovered = uncovered_criteria_from(packet_row, uncovered_rows)
+        progress_status = classify_run(
+            self.db,
+            run_id,
+            now=ts,
+            precomputed_native=native,
+            precomputed_readiness={"uncovered_criteria": uncovered},
+            precomputed_steps=classify_steps,
+            precomputed_workers=workers_raw,
+        )
+        packet_version = int(packet_row["version"]) if packet_row is not None else None
+        return {
+            "run_id": run_id,
+            "run": _strip_raw_json_fields(run),
+            "latest_task_packet": {"version": packet_version} if packet_row is not None else None,
+            "latest_seq": latest_seq,
+            "control_requests": controls,
+            "workers": [_strip_raw_json_fields(_enrich_worker_core(w, run, ts)) for w in workers_raw],
+            "native_actions": _compact_native_projection(native),
+            "workflow": {"steps": steps, "verifications": verifications},
+            "plan_readiness": {"uncovered_criteria": uncovered},
+            "progress_status": progress_status,
+            "stale_fingerprint": _stale_fingerprint(run["status"], packet_version, fp_steps, counters),
+            "computed_at": ts,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+
+    def stale_fingerprint(self, run_id: str) -> str | None:
+        """hook_projection()'s stale_fingerprint alone (no native/worker projection); None if no run."""
+        with self.db.read_connection() as conn:
+            started_snapshot = False
+            if not conn.in_transaction:
+                conn.execute("BEGIN DEFERRED;")
+                started_snapshot = True
+            try:
+                run_row = conn.execute("SELECT status FROM runs WHERE id = ?;", (run_id,)).fetchone()
+                if run_row is None:
+                    return None
+                packet_row = conn.execute(
+                    "SELECT version FROM task_packets WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+                    (run_id,),
+                ).fetchone()
+                step_rows = conn.execute(
+                    f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
+                    (run_id,),
+                ).fetchall()
+                fp_steps = []
+                for row in step_rows:
+                    subset, _ok, raw, _decoded = _checkpoint_subset(conn, row["id"])
+                    fp_steps.append(_fp_step_tuple(row, subset, raw))
+                counters = _fp_counters(conn, run_id)
+            finally:
+                if started_snapshot and conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+        packet_version = int(packet_row["version"]) if packet_row is not None else None
+        return _stale_fingerprint(run_row["status"], packet_version, fp_steps, counters)
 
     # ------------------------------------------------------------------
     # Worker State Machine

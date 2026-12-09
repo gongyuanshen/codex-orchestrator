@@ -110,7 +110,7 @@ def test_schema8_upgrade_keeps_old_column_hashes_and_order(tmp_path):
     assert before["schema_version"] == 8
 
     with db_module.Database(path, settings=Settings(data_dir=tmp_path)) as db:
-        assert db.migrate() == db_module.SCHEMA_VERSION == 10
+        assert db.migrate() == db_module.SCHEMA_VERSION == 11
         upgrade.require_old_rows(path, before)
         with db.read_connection() as conn:
             _assert_schema9(conn)
@@ -135,7 +135,7 @@ def test_schema8_upgrade_keeps_old_column_hashes_and_order(tmp_path):
         assert db.get_session_binding("z-session")["run_id"] == new["id"]
         assert db.get_session_binding("z-session", "old-run")["last_stop_blocked_key"] == "  blocked  "
         after = upgrade.database_snapshot(path)
-        assert db.migrate() == 10
+        assert db.migrate() == 11
         assert upgrade.database_snapshot(path) == after
         upgrade.require_old_rows(path, before)
 
@@ -234,11 +234,11 @@ def test_schema8_reader_rejects_schema9_without_changes(tmp_path, monkeypatch):
     path = tmp_path / "state.db"
     settings = Settings(data_dir=tmp_path)
     with db_module.Database(path, settings=settings) as db:
-        assert db.migrate() == 10
+        assert db.migrate() == 11
     upgrade = _upgrade_script()
     before = upgrade.database_snapshot(path)
     monkeypatch.setattr(db_module, "SCHEMA_VERSION", 8)
-    with pytest.raises(ValueError, match="Database schema 10 is newer than supported 8"):
+    with pytest.raises(ValueError, match="Database schema 11 is newer than supported 8"):
         db_module.Database(path, settings=settings)
     assert upgrade.database_snapshot(path) == before
 

@@ -78,7 +78,10 @@ def test_hook_skips_stale_scan_work_when_board_status_used_the_budget(env, stale
     project, db, rpc = env
     board = rpc.dispatcher.board
     flow_calls: list[str] = []
-    original_status = board.board_status
+    # Counts internal reads: the debug equivalence check would add a board_status call.
+    monkeypatch.delenv("TRI_ORCH_HOOK_PROJECTION_CHECK", raising=False)
+    # The hook reads the run through hook_projection (v1.0.4 fast path, formerly board_status).
+    original_status = board.hook_projection
 
     def slow_board_status(*a, **k):
         result = original_status(*a, **k)
@@ -86,7 +89,7 @@ def test_hook_skips_stale_scan_work_when_board_status_used_the_budget(env, stale
         flow_calls.clear()
         return result
 
-    monkeypatch.setattr(board, "board_status", slow_board_status)
+    monkeypatch.setattr(board, "hook_projection", slow_board_status)
     original_steps_light = WorkflowService._steps_light
 
     def counting_steps_light(self, run_id):

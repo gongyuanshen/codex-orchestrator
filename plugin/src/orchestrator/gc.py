@@ -17,11 +17,16 @@ from orchestrator.workspace_mgr import (
     WorkspaceCleanupGuardError,
     WorkspaceManager,
     _is_reparse_or_symlink,
+    _rmtree_safe,
 )
 
 logger = logging.getLogger(__name__)
 
 _RECEIPT_SUBDIRS = ("receipts", "verification-receipts", "verification-manifests")
+# Schema-upgrade backups (<data>/backups/<label>-<UTC>/{state.db,backup.json}) and the upgrade marker.
+_BACKUPS_DIRNAME = "backups"
+_UPGRADE_PROGRESS_FILENAME = "upgrade-progress.json"
+_BACKUP_MARKER = "backup.json"
 
 
 def _is_reparse_entry(entry: os.DirEntry[str]) -> bool:
@@ -111,7 +116,7 @@ def _collect_runtime_report(settings: Settings) -> dict[str, Any]:
     )
 
     unaccounted = []
-    known = {"logs", settings.results_dir.name, *_RECEIPT_SUBDIRS,
+    known = {"logs", settings.results_dir.name, *_RECEIPT_SUBDIRS, _BACKUPS_DIRNAME, _UPGRADE_PROGRESS_FILENAME,
              *(db_path.name + suffix for suffix in ("", "-wal", "-shm", "-journal"))}
     logs_bytes = 0
     data_dir = settings.data_dir
@@ -157,8 +162,9 @@ def _collect_runtime_report(settings: Settings) -> dict[str, Any]:
         for subdir in _RECEIPT_SUBDIRS
     )
 
+    backups_bytes = _dir_size_bytes(data_dir / _BACKUPS_DIRNAME)
     unaccounted_bytes = sum(item["bytes"] for item in unaccounted)
-    runtime_total = state_db_bytes + logs_bytes + results_bytes + receipts_bytes + unaccounted_bytes
+    runtime_total = state_db_bytes + logs_bytes + results_bytes + receipts_bytes + unaccounted_bytes + backups_bytes
     return {
         "unaccounted_items": sorted(unaccounted, key=lambda item: item["name"]),
         "unaccounted_bytes": unaccounted_bytes,
@@ -167,6 +173,7 @@ def _collect_runtime_report(settings: Settings) -> dict[str, Any]:
         "results_bytes": int(results_bytes),
         "results_count": int(results_count),
         "receipts_bytes": int(receipts_bytes),
+        "upgrade_backups_bytes": int(backups_bytes),
         "total_bytes": int(runtime_total),
     }
 
@@ -189,7 +196,7 @@ def _storage_report(
     runs_by_id = {run["id"]: run for run in db.list_runs(limit=None)}
 
     items: list[dict[str, Any]] = []
-    for ws in db.list_workspaces():
+    for ws in db.list_workspaces(include_files=False):
         ws_path = Path(ws["path"])
         is_reparse = _is_reparse_or_symlink(ws_path)
         exists = ws_path.exists() or is_reparse
@@ -356,7 +363,7 @@ def run_gc(
         runs_by_id = {run["id"]: run for run in db.list_runs(limit=None)}
         retention_sec = int(settings.workspace_retention_sec)
 
-        for ws in db.list_workspaces():
+        for ws in db.list_workspaces(include_files=False):
             ws_path = Path(ws["path"])
             is_reparse = _is_reparse_or_symlink(ws_path)
             exists = ws_path.exists() or is_reparse
@@ -464,6 +471,15 @@ def run_gc(
             cleaned_workspaces.append(ws["id"])
             freed_bytes += ws_bytes
 
+    pruned_backups, backup_freed = _prune_upgrade_backups(settings, current_now=current_now, dry_run=dry_run)
+    freed_bytes += backup_freed
+    manifest_blobs_deleted = 0
+    if not dry_run:
+        try:
+            manifest_blobs_deleted = db.gc_manifest_blobs(now=current_now)
+        except Exception:  # storage housekeeping only; never blocks the workspace GC report
+            logger.exception("Manifest blob GC failed")
+
     report_after = _storage_report(db, settings, workspace_mgr, preview_checks)
     return {
         "ok": True,
@@ -472,8 +488,44 @@ def run_gc(
         "cleaned_results": cleaned_results,
         "cleaned_workspaces": cleaned_workspaces,
         "skipped_dirty_workspaces": skipped_dirty_workspaces,
+        "pruned_upgrade_backups": pruned_backups,
+        "manifest_blobs_deleted": int(manifest_blobs_deleted),
         "report_after": report_after,
     }
+
+
+def _prune_upgrade_backups(settings: Settings, *, current_now: float, dry_run: bool) -> tuple[list[str], int]:
+    """Remove automatic schema-upgrade backups older than TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS (0 = keep)."""
+    from orchestrator.schema_upgrade import backup_retention_days
+
+    days = backup_retention_days()
+    root = settings.data_dir / _BACKUPS_DIRNAME
+    if days <= 0 or not root.is_dir() or _is_reparse_or_symlink(root):
+        return [], 0
+    pruned: list[str] = []
+    freed = 0
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        marker = entry / _BACKUP_MARKER
+        if _is_reparse_or_symlink(entry) or not entry.is_dir() or _is_reparse_or_symlink(marker) or not marker.is_file():
+            continue  # only directories this tool wrote (with backup.json) are ever removed
+        try:
+            created = float(json.loads(marker.read_text(encoding="utf-8")).get("created_at") or 0.0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if created <= 0 or current_now - created < days * 86400.0:
+            continue
+        size = _dir_size_bytes(entry)
+        if not dry_run:
+            try:
+                _rmtree_safe(entry)
+            except OSError as exc:
+                logger.warning("Failed to remove upgrade backup %s: %s", entry, exc)
+                continue
+        if not dry_run:
+            logger.info("Removed upgrade backup %s (%d bytes, older than %g days)", entry, size, days)
+        pruned.append(str(entry))
+        freed += size
+    return pruned, freed
 
 
 def _empty_dry_run_without_db(settings: Settings) -> dict[str, Any]:

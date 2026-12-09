@@ -51,3 +51,24 @@ def test_local_verification_collector_console_entry():
     assert 'TRI_ORCH_GIT_BACKEND' in env_vars
     assert 'TRI_ORCH_TOOL_TIER' in env_vars
     assert 'TRI_ORCH_HOST_WAKE' in env_vars
+
+
+def test_every_daemon_env_setting_is_forwarded_by_the_mcp_allow_list():
+    """Codex starts the shim with only ``env_vars``; the shim-spawned daemon inherits that filtered env."""
+    import re
+
+    plugin = Path(__file__).parents[1] / 'plugin'
+    src = plugin / 'src' / 'orchestrator'
+    read = set()
+    for path in src.glob('*.py'):
+        read |= set(re.findall(r'TRI_ORCH_[A-Z0-9_]+', path.read_text(encoding='utf-8')))
+    # Hook-only (hooks.json launches tri-orchestrator-hook) and test/debug-only switches.
+    not_forwarded = {
+        'TRI_ORCH_BASE_URL', 'TRI_ORCH_HOOK_TIMEOUT_SEC',
+        'TRI_ORCH_HOOK_PROJECTION_CHECK', 'TRI_ORCH_MANIFEST_AUDIT', 'TRI_ORCH_MANIFEST_INLINE_THRESHOLD',
+    }
+    mcp_cfg = json.loads((plugin / '.mcp.json').read_text(encoding='utf-8'))
+    env_vars = set(mcp_cfg['mcpServers']['tri_orchestrator']['env_vars'])
+    assert {'TRI_ORCH_STALE_BACKGROUND', 'TRI_ORCH_STARTUP_COMPACT_SEC',
+            'TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS'} <= read
+    assert sorted(read - not_forwarded - env_vars) == []

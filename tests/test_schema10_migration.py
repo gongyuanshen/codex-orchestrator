@@ -165,7 +165,7 @@ def test_schema9_upgrade_preserves_old_rows_and_is_idempotent(tmp_path):
     assert before["schema_version"] == 9
 
     with db_module.Database(path, settings=Settings(data_dir=tmp_path)) as db:
-        assert db.migrate() == db_module.SCHEMA_VERSION == 10
+        assert db.migrate() == db_module.SCHEMA_VERSION == 11
         upgrade.require_old_rows(path, before)
         with db.read_connection() as conn:
             _assert_schema10(conn)
@@ -189,8 +189,8 @@ def test_schema9_upgrade_preserves_old_rows_and_is_idempotent(tmp_path):
         assert old_turn["reasoning_effort"] is None
 
         after = upgrade.database_snapshot(path)
-        assert after["schema_version"] == 10
-        assert db.migrate() == 10
+        assert after["schema_version"] == 11
+        assert db.migrate() == 11
         assert upgrade.database_snapshot(path) == after
         upgrade.require_old_rows(path, before)
 
@@ -199,13 +199,13 @@ def test_schema9_reader_rejects_schema10_without_changes(tmp_path, monkeypatch):
     path = tmp_path / "state.db"
     settings = Settings(data_dir=tmp_path)
     with db_module.Database(path, settings=settings) as db:
-        assert db.migrate() == 10
+        assert db.migrate() == 11
     upgrade = _upgrade_script()
     before = upgrade.database_snapshot(path)
     monkeypatch.setattr(db_module, "SCHEMA_VERSION", 9)
-    with pytest.raises(RuntimeError, match="Database schema 10 is newer than supported 9"):
+    with pytest.raises(RuntimeError, match="Database schema 11 is newer than supported 9"):
         db_module.require_runtime_schema(path)
-    with pytest.raises(ValueError, match="Database schema 10 is newer than supported 9"):
+    with pytest.raises(ValueError, match="Database schema 11 is newer than supported 9"):
         db_module.Database(path, settings=settings)
     assert upgrade.database_snapshot(path) == before
 

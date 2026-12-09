@@ -2007,6 +2007,10 @@
         const storageData = parsedStorage && typeof parsedStorage === 'object'
           ? (parsedStorage.data && typeof parsedStorage.data === 'object' ? parsedStorage.data : parsedStorage)
           : null;
+        const prunedNote = describePrunedUpgradeBackups(storageData?.pruned_upgrade_backups);
+        if (prunedNote) {
+          showToast('已删除过期的升级备份', prunedNote, 'warning', 8000);
+        }
         if (storageData?.report && typeof storageData.report === 'object') {
           state.storageReport = storageData.report;
           state.storageLoadError = '';
@@ -5855,6 +5859,12 @@ ${situation}
     el.storageManageBtn.title = titleParts.join(' · ');
   }
 
+  function describePrunedUpgradeBackups(pruned) {
+    const count = Array.isArray(pruned) ? pruned.length : 0;
+    if (count === 0) return '';
+    return `已删除过期的升级备份 ${count} 个（升级前的数据库副本；此后回退只能用 upgrade.py downgrade）`;
+  }
+
   function renderStorageModal() {
     renderStorageBadge();
     if (!el.storageModalBody) return;
@@ -5913,6 +5923,7 @@ ${situation}
         `已清理结果缓存 ${cleanedResults} 项`,
         `已清理安全工作区 ${cleanedWs} 个`,
         skippedDirty.length > 0 ? `已跳过待核查工作区 ${skippedDirty.length} 个（保留磁盘文件待核查）` : '',
+        describePrunedUpgradeBackups(res.pruned_upgrade_backups),
       ].filter(Boolean);
       banners.push(`
         <div class="banner banner-${variant}" role="status">
@@ -5972,6 +5983,12 @@ ${situation}
             <div class="storage-metric-value mono tabular">${escapeHtml(formatBytes(runtime.receipts_bytes ?? 0))}</div>
             <div class="storage-metric-sub">工作流验收与归档记录</div>
           </div>
+          ${runtime.upgrade_backups_bytes != null ? `
+          <div class="storage-metric-card">
+            <div class="storage-metric-label">升级备份（backups/）</div>
+            <div class="storage-metric-value mono tabular">${escapeHtml(formatBytes(runtime.upgrade_backups_bytes ?? 0))}</div>
+            <div class="storage-metric-sub">数据库升级前的完整副本，可用于回退；保留期满后由清理自动删除</div>
+          </div>` : ''}
           <div class="storage-metric-card">
             <div class="storage-metric-label">其他顶层文件和目录（只读盘点）</div>
             <div class="storage-metric-value mono tabular">${escapeHtml(formatBytes(runtime.unaccounted_bytes ?? 0))}</div>
@@ -6111,7 +6128,8 @@ ${situation}
         await loadStorageReport({ silent: false });
       }
       const freed = Number(resp?.freed_bytes ?? 0);
-      showToast('存储清理完成', `本次已释放 ${formatBytesDetailed(freed)}`, 'success', 4500);
+      const prunedNote = describePrunedUpgradeBackups(resp?.pruned_upgrade_backups);
+      showToast('存储清理完成', `本次已释放 ${formatBytesDetailed(freed)}${prunedNote ? ` · ${prunedNote}` : ''}`, 'success', prunedNote ? 8000 : 4500);
       return resp;
     } catch (err) {
       state.storageGcError = err.message;

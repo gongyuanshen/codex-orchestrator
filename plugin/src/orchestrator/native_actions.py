@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from orchestrator.db import Database, NotFoundError
+from orchestrator.manifest_store import dump_checkpoint
 from orchestrator.inbox import InboxStore, InboxConflictError
 
 # In-flight messages are suppressed separately by the projection; they still block completion.
@@ -540,7 +541,7 @@ class NativeActionStore:
                         cp['original_bindings']['owner_agent_id'] = bound_agent_id
                     conn.execute(
                         'UPDATE workflow_steps SET owner_agent_id=?, checkpoint_json=?, updated_at=? WHERE id=?',
-                        (bound_agent_id, json.dumps(cp, ensure_ascii=False, sort_keys=True, separators=(',', ':')), now, step['id']),
+                        (bound_agent_id, dump_checkpoint(conn, cp), now, step['id']),
                     )
         elif kind == 'review':
             steps = conn.execute(
@@ -560,7 +561,7 @@ class NativeActionStore:
                 cp['frozen_verifier_binding'] = {'verifier': recipient, 'verifier_agent_id': bound_agent_id}
                 conn.execute(
                     'UPDATE workflow_steps SET verifier_agent_id=?, checkpoint_json=?, updated_at=? WHERE id=?',
-                    (bound_agent_id, json.dumps(cp, ensure_ascii=False, sort_keys=True, separators=(',', ':')), now, step['id']),
+                    (bound_agent_id, dump_checkpoint(conn, cp), now, step['id']),
                 )
         run_status = conn.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()['status']
         note = None
@@ -620,7 +621,7 @@ class NativeActionStore:
                         cp.pop('original_bindings', None)
                     conn.execute(
                         "UPDATE workflow_steps SET state='planned', checkpoint_json=?, revision=revision+1, updated_at=? WHERE id=?",
-                        (json.dumps(cp, ensure_ascii=False, sort_keys=True, separators=(',', ':')), now, step['id']),
+                        (dump_checkpoint(conn, cp), now, step['id']),
                     )
 
     @staticmethod

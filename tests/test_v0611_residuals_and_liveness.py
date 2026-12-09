@@ -319,7 +319,7 @@ def test_effort_columns_are_added_to_existing_databases(tmp_path):
     try:
         columns = {r["name"] for r in reopened.connect().execute("PRAGMA table_info(workers)")}
         assert {"effort_plan_json", "effort_observation_json"} <= columns
-        assert reopened.migrate() == 10
+        assert reopened.migrate() == 11
     finally:
         reopened.close()
 
