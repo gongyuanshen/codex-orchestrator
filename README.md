@@ -7,7 +7,7 @@ Tri Orchestrator 是一个在本机运行的 Codex 插件。它把一项任务�
 需要 Git、uv、Python 3.12 或更高版本，以及支持 `codex plugin`、`multi_agent` 和 `multi_agent_v2` 的 Codex CLI。首次安装执行：
 
 ```sh
-codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.3
+codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.4
 codex plugin add tri-orchestrator@tri-orchestrator
 codex features enable multi_agent
 codex features enable multi_agent_v2
@@ -15,14 +15,14 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.3`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.4`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
 只装插件也能使用三种模式：没有专用角色时，技能会在派单时给出角色要求。要让 Codex 使用独立的角色配置，从与插件相同标签的**完整仓库源码**运行安装脚本。插件发行 ZIP 和 Python wheel 不包含这些脚本。
 
 ```sh
-git clone --branch v1.0.3 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
+git clone --branch v1.0.4 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
 cd codex-orchestrator
 ```
 
@@ -109,29 +109,30 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
 ## 从旧版升级
 
-**从 v1.0.2 到 v1.0.3 不需要迁移数据库**：两版都是 schema 10，保留 `state.db`。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
+**从 v1.0.3 升级到 v1.0.4 会把数据库从 schema 10 升到 schema 11，由新后台自动完成，保留 `state.db` 中的全部任务。** 插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
 
-**v1.0.4 候选（包版本仍标为 1.0.3）使用 schema 11。** 新后台第一次打开 schema 10 的 `state.db` 时会自动迁移，不必先跑离线脚本，也不要求先结束活跃任务（迁移只改变清单的存储方式，不改动任何步骤的 revision）：
+新后台第一次打开 schema 10 的 `state.db` 时会自动迁移，不必先跑离线脚本，迁移本身也不要求先结束活跃任务（只改变清单的存储方式，不改动任何步骤的 revision）。不过新插件不会替换仍在运行的 v1.0.3 后台，仍需按下面第 1 步停掉它；停后台会打断正在执行的成员调用，所以仍建议先等活跃任务结束。如果漏了这一步，新会话里的 `tri_orchestrator` 会启动失败，原因写在数据目录的 `shim.log` 里（`Daemon upgrade required … An older daemon is still running (pid=…)`）。升级后仍开着的旧会话会报 `This plugin session (v1.0.3) is older than the running daemon`，重开会话即可：
 
 - 迁移前先用 SQLite 备份接口把原库复制到数据目录下的 `backups/schema10-to-11-<UTC 时间>/state.db`，同目录的 `backup.json` 记录来源版本、校验和与恢复方法；备份通过 `quick_check` 并确认仍是 schema 10 后才开始迁移。剩余磁盘空间不足（少于原库加 WAL 的 1.2 倍再加 64 MiB）时后台拒绝启动，`daemon.log` 会写明还差多少空间；请先腾出空间再启动。离线脚本不能绕开这个限制：`scripts/upgrade.py` 要在 `--backup-dir` 所在磁盘上保留完整的升级前副本和候选副本，大约需要原库 2.5 倍再加 64 MiB 的剩余空间（`prepare` 和 `apply` 会先检查）；把 `--backup-dir` 放在另一块磁盘上时，数据目录所在磁盘只需容纳压缩后的结果。
-- 自动备份默认保留 14 天，由每小时的存储清理删除；`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS=0` 表示永久保留。「存储与清理」报告中的 `upgrade_backups_bytes` 是这些备份占用的空间，网页控制台单独显示为「升级备份（backups/）」；清理删除过期备份时，控制台会弹出提示并在清理结果中列出。
-- 迁移分两步：建表并写入 schema 11 的部分在一个事务里瞬间完成；把旧行里的整树清单改写为引用的部分按小批量事务进行，启动时最多占用 `TRI_ORCH_STARTUP_COMPACT_SEC`（默认 4 秒），剩余部分在后台每批约 100 毫秒继续，可随时中断，下次启动从断点续做。全部改写完成后，下一次启动在开始服务前执行一次 `VACUUM` 回收空间。
+- 自动备份默认保留 14 天，由存储清理删除（后台启动时和之后每小时各一次）；`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS=0` 表示永久保留。「存储与清理」报告中的 `upgrade_backups_bytes` 是这些备份占用的空间，网页控制台单独显示为「升级备份（backups/）」；清理删除过期备份时，控制台会弹出提示并在清理结果中列出。
+- 迁移分两步：建表并写入 schema 11 的部分在一个事务里瞬间完成；把旧行里的整树清单改写为引用的部分按小批量事务进行，启动时最多占用 `TRI_ORCH_STARTUP_COMPACT_SEC`（默认 4 秒），剩余部分在后台每批约 100 毫秒继续，可随时中断，下次启动从断点续做。改写在启动预算内做完时，本次启动就在开始服务前执行一次 `VACUUM`；否则要等改写在后台做完后的下一次后台启动。
+- **第一次启动后空间不会马上释放。** 在一份 368 MB 的实际库上，首次启动约 6–8 秒，后台再用约 7 秒做完改写；这时 `state.db` 仍约 368 MB，`backups/` 里另有一份约 368 MB 的升级前副本，合计约 740 MB。后台常驻，不会自行重启：等 `/api/health` 的 `manifest_compaction.done` 为 `true` 后，按第 1 步的核对方法再停一次后台，再调用一次插件工具让它重新启动；启动时的 `VACUUM` 不到 1 秒，`state.db` 降到约 30 MB（`daemon.log` 会记录 `Startup maintenance reclaimed space`）。升级前副本按上一条的期限保留。
 - 迁移期间插件的 MCP 入口最多等待 120 秒（数据目录中有 `upgrade-progress.json` 且对应进程仍在运行时）。`/api/health` 新增 `manifest_compaction: {done, remaining_rows}`。
 - 一旦迁移，v1.0.3 及更早版本会以 "newer than supported" 拒绝打开这份数据库；回退方法见下方「旧数据库：离线迁移与回滚」。
-- 专用角色的版本标记变为 `1.0.3/schema11`，已安装的六个角色会出现在 `stale_role_contracts` 中，需要按第 3 步重新安装。
-- `scripts/upgrade.py` 仍可用于离线升级（要求没有活跃任务）。在包版本号正式改为新版本之前，不要用不带 `--database-only` 的 `apply` 覆盖已安装的 `1.0.3` 缓存目录，脚本会拒绝这种同版本号、不同 schema 的覆盖。
+- 专用角色的版本标记变为 `1.0.4/schema11`，已安装的六个角色会出现在 `stale_role_contracts` 中，需要按第 3 步重新安装。
+- `scripts/upgrade.py` 仍可用于离线升级（要求没有活跃任务）。
 
-1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
+1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录（新后台迁移前还会在数据目录里自动另做一份；手动备份最好放到另一块磁盘，以免挤占迁移所需的空间）；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
 2. **更新插件。** 固定在旧标签时，依次运行下面三条命令。若原来跟踪默认分支，改用 `codex plugin marketplace upgrade tri-orchestrator`，然后运行第三条；若登记的是本地源码市场，则检出目标标签并重跑该版本的安装脚本。
 
    ```sh
    codex plugin marketplace remove tri-orchestrator
-   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.3
+   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.4
    codex plugin add tri-orchestrator@tri-orchestrator
    ```
 
 3. **同步角色。** 只在装过专用角色时需要：从新标签的完整源码执行前面对应平台的角色安装命令。检查四个钩子的信任状态。
-4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。v1.0.3 应返回 `software_version` 为 `1.0.3`、`schema_version` 为 `10`；v1.0.4 候选返回 `schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`manifest_compaction.done` 最终为 `true`。`data_dir` 应仍是原目录。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
+4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.4`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`manifest_compaction.done` 最终为 `true`；变为 `true` 后再停一次后台并调用一次插件工具，重新启动时会执行 `VACUUM`，`state.db` 这时才会变小。`data_dir` 应仍是原目录。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
 
 ### 旧数据库：离线迁移与回滚
 
@@ -171,8 +172,8 @@ uv run --locked --project ./plugin python scripts/upgrade.py downgrade --data-di
 | 情况 | 做法 |
 | --- | --- |
 | 用 `upgrade.py apply` 升级，之后没有新写入 | `upgrade.py rollback --backup-dir "$backup"` |
-| 后台自动迁移，或迁移后已有新写入 | 停后台，用本版源码执行 `upgrade.py downgrade --to-schema 10`，再装回 v1.0.3。降级后数据库体积会恢复到迁移前的大小 |
-| 可以放弃迁移后的写入 | 停后台，把 `backups/schema10-to-11-*/state.db` 复制回数据目录，并删除 `state.db-wal` 和 `state.db-shm` |
+| 后台自动迁移，或迁移后已有新写入 | 停后台，用本版源码执行 `upgrade.py downgrade --to-schema 10`，再装回 v1.0.3。降级把清单展开回行内，数据库会长回迁移前的大小（实际库上从 30 MB 回到约 384 MB），另在 `backups/` 留一份降级前副本；脚本不检查剩余空间，请先在数据目录所在磁盘留出不少于迁移前数据库大小的空间 |
+| 可以放弃迁移后的写入，且升级备份仍在（默认保留 14 天） | 停后台，把 `backups/schema10-to-11-*/state.db` 复制回数据目录，删除 `state.db-wal` 和 `state.db-shm`，再装回 v1.0.3；仍装着本版就启动的话会再次自动迁移 |
 | 误装回 v1.0.3 | v1.0.3 的后台、MCP 入口和 `--gc` 都会拒绝 schema 11，不会改动数据；按上面任一方式回退即可 |
 
 `tri-orchestrator-daemon --gc --vacuum` 会在清理后对 `state.db` 执行 `VACUUM`，只在后台未运行时生效。
@@ -184,7 +185,7 @@ uv run --locked --project ./plugin python scripts/upgrade.py downgrade --data-di
 | Windows：`%LOCALAPPDATA%\tri-orchestrator`；macOS / Linux：`~/.local/share/tri-orchestrator` | `state.db` 保存任务历史，`receipts/` 保存回执，`daemon.log` 和 `shim.log` 用于排错。`results/` 存放过大而未直接返回的工具结果；收到 `delivery: "file"` 时按返回路径读取，不要重新执行写操作。 |
 | 源码根下的 `.swarm-workspaces/` | 作者的隔离副本。清理前确认已合入且没有未合入改动。被 Git 或快照规则忽略的文件不计入改动，不要把唯一副本放在这里。 |
 | `CODEX_HOME/backups/` | 安装前基线和配置、角色备份，默认保留基线和最近三份安装备份；不是运行数据库的备份。 |
-| 数据目录下的 `backups/` | schema 自动升级前的数据库备份（`schema10-to-11-*`）和 `upgrade.py downgrade` 前的备份。自动升级备份默认保留 14 天（`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`，`0` 为永久保留），只有带 `backup.json` 的目录才会被清理。 |
+| 数据目录下的 `backups/` | schema 自动升级前的数据库备份（`schema10-to-11-*`，实际库约 368 MB）和 `upgrade.py downgrade` 前的备份（`schema11-before-downgrade-*`）。两者都带 `backup.json`，本版后台的存储清理在 14 天后删除（`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`，`0` 为永久保留）；没有 `backup.json` 的目录不会被清理。装回 v1.0.3 后不再自动清理，需要时手动删除。 |
 
 正常收尾不会把仍在工作的成员标为已停：任务可以完成，收尾结果会列出这些成员，并保留他们正在使用的工作区。有待投递或待澄清的人类指令时，先处理并留下回执，再完成任务。手工归档或标记失败时，如果已核对的成员或控制请求发生变化，控制台会重新加载名单，要求再次确认。
 
@@ -218,7 +219,7 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 | --- | --- |
 | `TRI_ORCH_HOST`、`TRI_ORCH_PORT`、`TRI_ORCH_DATA_DIR` | 监听 `127.0.0.1:18790`；数据目录按上表选择。`TRI_ORCH_PORT_RANGE` 默认 `18800..18999`，是工作区测试端口池，不是控制台端口。 |
 | `TRI_ORCH_GIT_BACKEND`、`TRI_ORCH_MAX_SNAPSHOT_MB` | Git 后端默认 `clone`，可选 `worktree`。非 Git 快照上限默认 `500` MB，`0` 表示不限制。 |
-| `TRI_ORCH_GC_INTERVAL_SEC`、`TRI_ORCH_WORKSPACE_RETENTION_SEC` | 默认每 `3600` 秒清理一次；符合条件的已合入工作区默认保留 `86400` 秒。 |
+| `TRI_ORCH_GC_INTERVAL_SEC`、`TRI_ORCH_WORKSPACE_RETENTION_SEC` | 后台启动时清理一次，之后默认每 `3600` 秒一次；符合条件的已合入工作区默认保留 `86400` 秒。 |
 | `TRI_ORCH_RESULT_TTL_SEC`、`TRI_ORCH_RESULT_MAX_FILES` | 大结果缓存默认保留 `86400` 秒，最多保留最近 `50` 份。 |
 | `TRI_ORCH_STALL_SEC`、`TRI_ORCH_WATCHDOG_INTERVAL_SEC` | 心跳停滞基准默认 `300` 秒，实际阈值按角色调整；后台每 `15` 秒检查一次。 |
 | `TRI_ORCH_TOOL_TIER`、`TRI_ORCH_HOST_WAKE` | 工具默认 `core`，设为 `full` 可展开全部 37 项。唤醒默认 `off`，由协调者中转；`auto` 只在宿主支持且启用对应功能时返回宿主唤醒提示，不证明消息已送达。 |
@@ -228,12 +229,13 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 
 后台配置在进程启动时读取。只开一个新会话会复用健康的旧后台；要更换端口、数据目录或默认工作区后端，先结束活跃任务、按升级步骤核对并停止旧后台，再从设好变量的环境启动。
 
-## v1.0.4 候选的变化（未发布，包版本仍为 1.0.3）
+## v1.0.4 的变化
 
 - **钩子快速路径。** Stop / UserPromptSubmit / SessionStart 钩子改用 `hook_projection`：只读取钩子用到的步骤列、验收记录和 checkpoint 中的少数小字段，不再解码整树文件清单，也不再调用完整的 `board_status`，因此耗时不再随仓库文件数和合入次数增长。返回给钩子的字段、提醒文本和 `blocked_key` 与 v1.0.3 相同；设置 `TRI_ORCH_HOOK_PROJECTION_CHECK=1` 时，每次钩子都会与 `board_status(compact=True)` 逐项比对，不一致即报错（仅用于测试）。
 - **过期证据复核分三态。** 所有步骤完成后，钩子的证据新鲜度复核结果为 `fresh`、`stale`、`pending` 之一（另有 `partial`、`skipped`），写入新增字段 `stale_check`、`stale_check_complete`、`stale_check_age_sec` 和 `hook_elapsed_ms`。后台进程会按数据库指纹缓存完整复核结果：干净结果缓存 10 秒，过期结果缓存 60 秒；钩子时限内做不完的复核交给单独的后台线程完成。复核未完成时，Stop 仍会拦截，提示「等待 closeout 收尾；证据新鲜度复核未在时限内完成（后台复核中）」，提醒不会丢失。后台查实过期后，下一次 Stop 会换一个拦截键，并点名需要 `reverify` 的步骤。`workflow_closeout_run` 和 `complete` 仍会完整重新哈希，门禁不受缓存影响。设置 `TRI_ORCH_STALE_BACKGROUND=0` 可关闭后台复核和缓存，恢复 v1.0.3 的行为（每次钩子在 0.55 秒内复核）。
 - 修复：钩子在受时限约束的复核中校验回执时，复用同一次扫描且遵守时限，不再无限时重新扫描整棵树；按块哈希的块大小从 1 MiB 改为 64 KiB；轻量步骤读取时也去掉 `merge.source_manifest`。
 - **数据库体积大幅缩小（schema 11）。** 合入记录、准入基线和验收产物中的整树文件清单（`{路径: sha256}`）以前按行内 JSON 保存，同一份清单常在一行里重复五六次，每次合入还会再存一遍；用户实际库 368 MB 中约 360 MB 是这些重复清单。现在每份不同的清单只按内容哈希存一次（zlib 压缩），行内只留 `{"$manifest": "<sha256>", "n": 文件数}` 引用；只有白名单路径上不少于 1024 字节的清单会被外置，其余字段保持原样。读取门禁数据时引用会被展开成与原来逐键相等的字典，所有已存摘要（产物 digest、验收清单 digest、合入证明 digest）无需重算，验收、过期检测、合入证明、工作区清理和收尾门禁的行为不变；控制台和 RPC 返回的内容也不变。在用户实际库的副本上，自动迁移并 `VACUUM` 后体积从 368 MB 降到约 30 MB。已不被引用的清单在存储清理时删除（保留 10 分钟宽限）。
+- **版本不一致时报错更清楚。** 新插件遇到仍在运行的旧后台时，在 stderr 和 `shim.log` 中写明旧后台的 `pid`、数据目录和处理方法；旧会话遇到新后台时提示重开会话。`scripts/upgrade.py` 出错时输出一行 JSON 错误，不再打印 Python 堆栈。
 - 数据库升级到 schema 11（见「从旧版升级」），迁移后不能再与 v1.0.3 互换使用；回退请用 `upgrade.py downgrade --to-schema 10`。
 
 ## v1.0.3 的变化

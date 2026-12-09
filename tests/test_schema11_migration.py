@@ -657,7 +657,10 @@ def test_upgrade_apply_fails_when_a_blob_is_tampered(built, legacy, tmp_path, mo
 def test_same_version_cache_guard(built, legacy, tmp_path):
     upgrade = _upgrade()
     data = _offline_data(legacy, tmp_path)
-    target = _target_package(tmp_path, version="1.0.3", schema=10, name="1.0.3")
+    from orchestrator import __version__ as staged_version
+
+    # The installed cache dir carries the same version number as the package being staged, but an older schema.
+    target = _target_package(tmp_path, version=staged_version, schema=10, name=staged_version)
     upgrade.prepare(REPO / "plugin", target, data, tmp_path / "backup", port=_free_port())
     with pytest.raises(upgrade.UpgradeError, match="same version needs schema 11"):
         upgrade.apply(tmp_path / "backup")

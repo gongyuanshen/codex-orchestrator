@@ -4,7 +4,7 @@
 
 ## 离线迁移与回滚
 
-**数据库结构较旧**（例如 `0.6.0 / 0.6.1 → schema 10`）时，先检出**目标版本**的源码，从仓库根目录用该版本的 Python 环境准备备份并离线迁移。将命令中的目录替换为实际路径；`<old-plugin-dir>` 是旧版已安装缓存，`<backup-dir>` 是一个新目录。使用非默认端口时为 `prepare` 加上 `--port`：
+**数据库结构较旧**（例如 0.6.0 / 0.6.1，早于 schema 10；本版的 `upgrade.py apply` 会直接迁到 schema 11）时，先检出**目标版本**的源码，从仓库根目录用该版本的 Python 环境准备备份并离线迁移。将命令中的目录替换为实际路径；`<old-plugin-dir>` 是旧版已安装缓存，`<backup-dir>` 是一个新目录。使用非默认端口时为 `prepare` 加上 `--port`：
 
 ```bash
 uv run --locked --project ./plugin python scripts/upgrade.py prepare --source-plugin ./plugin --target-plugin "<old-plugin-dir>" --data-dir "<data-dir>" --backup-dir "<backup-dir>"
@@ -23,23 +23,23 @@ uv run --locked --project ./plugin python scripts/upgrade.py verify --backup-dir
 
 ### schema 11：清单去重、压缩、VACUUM 与降级
 
-v1.0.4 候选（包版本仍为 `1.0.3`）把整树文件清单改为按内容哈希存储（`manifest_blobs` 表，行内只留 `{"$manifest": sha256, "n": 文件数}` 引用），数据库升到 schema 11。
+v1.0.4 把整树文件清单改为按内容哈希存储（`manifest_blobs` 表，行内只留 `{"$manifest": sha256, "n": 文件数}` 引用），数据库升到 schema 11。
 
 - **自动迁移**：新后台第一次打开 schema 10 的库时，先检查剩余磁盘（≥ 原库加 WAL 的 1.2 倍再加 64 MiB；不足时拒绝启动并写明还差多少，离线的 `upgrade.py` 在 `--backup-dir` 所在磁盘上需要约 2.5 倍再加 64 MiB，`prepare`/`apply` 会先检查），写 `upgrade-progress.json`，用 SQLite 备份接口复制到 `<数据目录>/backups/schema10-to-11-<UTC>/state.db`（附 `backup.json`，经 `quick_check` 并确认是 schema 10），然后在一个事务内建表并登记 schema 11。旧行按小批量事务改写为引用：启动时最多 `TRI_ORCH_STARTUP_COMPACT_SEC`（默认 4 秒），其余在后台每批约 100 ms 继续，进度保存在 `manifest_compaction` 表，中断后从断点续做。每批都会把改写结果展开回来与原值比对，不一致则整批回滚。`/api/health` 的 `manifest_compaction` 显示 `{done, remaining_rows}`。schema 8、9 仍必须先用 `upgrade.py` 离线迁移；`tri-orchestrator-daemon --gc` 不会自动迁移。
-- **VACUUM**：运行期间从不执行。只在三种情况下做：`upgrade.py apply`/`compact` 处理的库；后台启动时（改写已完成、空闲页 ≥ 16 MiB 且 ≥ 25%、剩余磁盘 ≥ 有效数据两倍加 64 MiB），失败或被占用只记日志，下次启动再试；后台停止时手动执行 `tri-orchestrator-daemon --gc --vacuum`。
+- **VACUUM**：运行期间从不执行。只在三种情况下做：`upgrade.py apply`/`compact` 处理的库；后台启动时（改写已完成、空闲页 ≥ 16 MiB 且 ≥ 25%、剩余磁盘 ≥ 有效数据两倍加 64 MiB），失败或被占用只记日志，下次启动再试；后台停止时手动执行 `tri-orchestrator-daemon --gc --vacuum`。首次自动迁移的改写超出启动预算时（368 MB 的实际库即如此），这次启动不会 VACUUM，要等改写在后台完成后的下一次启动；后台常驻不会自行重启，可手动停一次后台再触发启动，或停后台后运行 `upgrade.py compact`。
 - **清单回收**：每次存储清理（含 `--gc`）删除创建超过 10 分钟且没有任何行引用的清单。引用用保守的正则在三列中查找，误匹配只会多保留，不会误删。
-- **自动备份保留**：`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`（默认 14 天，`0` 永久保留）；只删除带 `backup.json` 的目录，清理报告的 `pruned_upgrade_backups` 列出删除项，`report_after.runtime.upgrade_backups_bytes` 是剩余占用。
+- **自动备份保留**：`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS`（默认 14 天，`0` 永久保留）；只删除带 `backup.json` 的目录（自动升级备份和 `downgrade` 前的备份都带），清理报告的 `pruned_upgrade_backups` 列出删除项，`report_after.runtime.upgrade_backups_bytes` 是剩余占用。
 - **离线命令**（都要求后台已停止）：
   - `python scripts/upgrade.py compact --data-dir <数据目录> [--port <端口>]`：做完剩余改写并 `VACUUM`。
   - `python scripts/upgrade.py downgrade --data-dir <数据目录> --to-schema 10 [--port <端口>]`：先备份到 `backups/schema11-before-downgrade-<时间>/`，再在一个事务内把所有引用展开回行内（步骤和产物用规范 JSON，工作区清单的文件按路径排序），删除两张新表并回到 schema 10。之后可以装回 v1.0.3。
 - **`apply` 的核对**：三张含清单的表按 rowid 逐行比对：非清单列逐字节相等，清单列用脚本内独立实现的展开（校验 zlib、sha256 与文件数）后与旧值相等；步骤和产物中原本是规范 JSON 的行还要求逐字节相等。其余表仍按整表摘要比对。
-- **同版本保护**：目标是版本号目录（如 `.../1.0.3`）且与待装包版本号相同、但 schema 不同时，不带 `--database-only` 的 `apply` 会被拒绝，避免把 schema 11 的代码写进已安装的 1.0.3 缓存。
+- **同版本保护**：目标是版本号目录（如 `.../1.0.4`）且与待装包版本号相同、但 schema 不同时，不带 `--database-only` 的 `apply` 会被拒绝，避免把新 schema 的代码写进已安装的同版本号缓存。
 
 | 回退情况 | 做法 |
 | --- | --- |
 | `upgrade.py apply` 升级后没有新写入 | `upgrade.py rollback --backup-dir <备份目录>` |
 | 自动迁移，或迁移后已有写入 | 停后台，用本版执行 `upgrade.py downgrade --to-schema 10`，再装回 v1.0.3 |
-| 可以放弃迁移后的写入 | 停后台，把 `backups/schema10-to-11-*/state.db` 复制回去，删除 `state.db-wal`、`state.db-shm` |
+| 可以放弃迁移后的写入，且升级备份仍在（默认保留 14 天） | 停后台，把 `backups/schema10-to-11-*/state.db` 复制回去，删除 `state.db-wal`、`state.db-shm`，再装回 v1.0.3（仍用本版启动会再次自动迁移） |
 | 误装回 v1.0.3 | v1.0.3 的后台、MCP 入口和 `--gc` 都会以 "newer than supported" 拒绝 schema 11，不改动数据 |
 
 ## Web 控制台（`http://127.0.0.1:18790`）
@@ -103,7 +103,7 @@ v1.0.4 候选（包版本仍为 `1.0.3`）把整树文件清单改为按内容�
 
 > **作废从未合入的残留工作区（v0.6.11）**：GC 与 `workspace_cleanup` 只回收**已合入**的工作区。run 失败、归档或完成后，如果某个工作区从未合入且与基线完全一致（快照 +A:0 / ~M:0 / -D:0；Git 检出停在基线提交、分支未变、工作树干净，且独立克隆没有仅存本地的 stash 或分支提交），且该成员的原生动作已全部对账、作者也不在 `working` 状态，就可以用 `workspace_discard(workspace_id, reason)` 作废（`dry_run=True` 只做检查）。只要有任何改动、未决动作或作者仍在工作，一律拒绝，"未合入不删"护栏不变。控制台「存储与清理」面板把这类工作区单独列为「已废弃（可安全作废）」，提供需要二次确认的「作废」按钮；自动 GC 不会删除它们。`run_update(status="archived"|"failed")` 的返回值附带 `residuals`：残留工作区（含能否作废及原因）和未对账的原生动作。概况页的「原生转交」区在有 `needs_reconciliation` 时会显示对账步骤。
 
-1. **后台定时自动 GC**：守护进程内嵌周期 GC 任务（默认每隔 `TRI_ORCH_GC_INTERVAL_SEC=3600` 秒执行一次），仅清理过期 `results/` 缓存以及所属轮次已完成/归档、状态为 `merged` 且静态无未合入变更、超过保留期的隔离工作区。
+1. **后台定时自动 GC**：守护进程内嵌周期 GC 任务（后台启动时立即执行一次，之后每隔 `TRI_ORCH_GC_INTERVAL_SEC`，默认 3600 秒，执行一次），仅清理过期 `results/` 缓存以及所属轮次已完成/归档、状态为 `merged` 且静态无未合入变更、超过保留期的隔离工作区。
 2. **Web 控制台「存储与清理」面板**：打开 `http://127.0.0.1:18790` 点击顶栏「**存储与清理**」按钮，可实时查看运行时目录各子项占用、逐条区分 `.swarm-workspaces` 状态（「可安全清理」、「含未合入变更待核查」、「进行中」），并一键执行安全清理。
 3. **离线 / 手动运行 CLI**：无需打开浏览器或启动 Web 服务，可在终端直接执行垃圾回收（支持在线或离线 SQLite WAL）：
 
@@ -170,7 +170,7 @@ python -m orchestrator.gc --dry-run
 | `TRI_ORCH_WATCHDOG_INTERVAL_SEC` | `15` | 看门狗巡检间隔（秒）。 |
 | `TRI_ORCH_PORT_RANGE` | `18800..18999` | 隔离工作区测试端口池范围。 |
 | `TRI_ORCH_MAX_SNAPSHOT_MB` | `500` | 非 Git 目录 `snapshot` 模式允许复制的最大估算体积（MB），`0` 表示不限制。 |
-| `TRI_ORCH_GC_INTERVAL_SEC` | `3600.0` | 守护进程后台定时 GC 轮询间隔（秒）。 |
+| `TRI_ORCH_GC_INTERVAL_SEC` | `3600.0` | 守护进程后台定时 GC 的间隔（秒）；启动时总会先执行一次。 |
 | `TRI_ORCH_RESULT_TTL_SEC` | `86400` | `results/` 下 MCP 大结果缓存文件的保留时长（秒）。 |
 | `TRI_ORCH_RESULT_MAX_FILES` | `50` | `results/` 目录下最多保留的近期缓存文件数量。 |
 | `TRI_ORCH_WORKSPACE_RETENTION_SEC` | `86400` | 已完结轮次中已合入且无脏改动的 `.swarm-workspaces` 工作区保留时长（秒）。 |

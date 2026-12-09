@@ -910,6 +910,8 @@ def create_app(
             maintenance = await asyncio.to_thread(schema_upgrade.startup_maintenance, database, cfg.data_dir)
             if upgrade_info is not None:
                 logger.info("Automatic schema upgrade: %s; startup maintenance: %s", upgrade_info, maintenance)
+            elif (maintenance.get("vacuum") or {}).get("vacuumed"):
+                logger.info("Startup maintenance reclaimed space: %s", maintenance["vacuum"])
             if not maintenance["compaction"]["done"]:
                 compactor = schema_upgrade.BackgroundCompactor(database)
                 compactor.start()

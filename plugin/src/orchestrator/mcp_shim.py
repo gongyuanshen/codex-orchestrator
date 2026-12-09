@@ -271,14 +271,41 @@ def fetch_health(settings: Settings, *, timeout_sec: float = 0.8, _probe_first: 
             or not isinstance(capabilities, list)
             or not all(isinstance(item, str) for item in capabilities)
             or not REQUIRED_CAPABILITIES.issubset(capabilities)):
+        observed_schema = data.get("schema_version")
+        daemon_is_newer = (isinstance(observed_schema, int) and observed_schema > SCHEMA_VERSION) or (
+            _version_key(data.get("software_version")) > _version_key(__version__)
+        )
+        if daemon_is_newer:
+            guidance = (
+                f"This plugin session (v{__version__}) is older than the running daemon; "
+                "open a new Codex session to load the updated plugin."
+            )
+        else:
+            guidance = (
+                f"An older daemon is still running (pid={data.get('pid')}, data_dir={data.get('data_dir')}). "
+                "Stop it as described in README '从旧版升级' step 1 after active tasks finish, then open a new "
+                "Codex session; this client will not restart the live daemon."
+            )
         raise UpgradeRequiredError(
             f"Daemon upgrade required at {url}: expected software={__version__}, "
             f"schema={SCHEMA_VERSION}, capabilities={sorted(REQUIRED_CAPABILITIES)}; "
             f"observed software={data.get('software_version')!r}, "
-            f"schema={data.get('schema_version')!r}, capabilities={capabilities!r}. "
-            "Finish the controlled upgrade after active tasks stop; this client will not restart the live daemon."
+            f"schema={observed_schema!r}, capabilities={capabilities!r}. {guidance}"
         )
     return data
+
+
+def _version_key(value: Any) -> tuple[int, ...]:
+    """Numeric key for dotted versions; anything unparsable sorts lowest."""
+    if not isinstance(value, str):
+        return ()
+    parts: list[int] = []
+    for piece in value.split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -972,6 +999,15 @@ def main() -> int:
         return 0
     except KeyboardInterrupt:
         return 0
+    except UpgradeRequiredError as exc:
+        # Codex only shows a failed handshake; put the actionable reason on stderr as well as in shim.log.
+        logger.exception("mcp_shim fatal error")
+        try:
+            sys.stderr.write(f"tri-orchestrator: {exc} (details: {cfg.shim_log_path})\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+        return 1
     except Exception:
         logger.exception("mcp_shim fatal error")
         return 1

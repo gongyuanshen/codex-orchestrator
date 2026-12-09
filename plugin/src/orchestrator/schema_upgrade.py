@@ -183,6 +183,9 @@ def _write_verified_backup(db_path: Path, target_dir: Path, *, from_version: int
     target = target_dir / "state.db"
     with closing(sqlite3.connect(str(db_path), timeout=30.0)) as src, closing(sqlite3.connect(str(target))) as dst:
         src.backup(dst)
+        # The copy inherits WAL mode; switch it to a rollback journal so the read-only check below
+        # does not leave empty -wal/-shm files next to the backup.
+        dst.execute("PRAGMA journal_mode=DELETE")
     with closing(sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)) as check:
         result = check.execute("PRAGMA quick_check").fetchone()[0]
         version = check.execute("SELECT COALESCE(MAX(version),0) FROM schema_migrations").fetchone()[0]

@@ -9,7 +9,7 @@ from orchestrator.mcp_shim import create_mcp_server
 
 
 def test_mode_enhancement_release_identity():
-    assert __version__ == '1.0.3'
+    assert __version__ == '1.0.4'
 
 
 def test_package_and_mcp_release_versions_match(tmp_path):
