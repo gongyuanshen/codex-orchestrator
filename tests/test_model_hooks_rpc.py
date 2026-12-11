@@ -27,6 +27,10 @@ from orchestrator.rpc_handlers import (
 from orchestrator.verify_runner import collect
 from orchestrator.workspace_mgr import WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 def _create_state5_db(
     codex_home: Path,

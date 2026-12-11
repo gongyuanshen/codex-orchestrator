@@ -36,6 +36,10 @@ from orchestrator.rpc_handlers import EventBus, RpcDispatcher
 from orchestrator.workflow import WorkflowService
 from orchestrator.workspace_mgr import WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 REPO = Path(__file__).resolve().parents[1]
 FIXED_NOW = 1_900_000_000.0
 
@@ -79,6 +83,8 @@ def built(tmp_path_factory):
         mp.setenv("TRI_ORCH_HOST", "127.0.0.1")
         mp.setenv("TRI_ORCH_PORT", str(_free_port()))
         mp.setenv("TRI_ORCH_MANIFEST_AUDIT", "1")
+        # Module scope runs before the per-test per_step_default fixture.
+        mp.setattr("orchestrator.db.DEFAULT_INTEGRATION_GATE", "per_step")
         project = root / "project"
         (project / "pkg").mkdir(parents=True)
         (project / "app.py").write_text("VALUE = 1\n", encoding="utf-8")

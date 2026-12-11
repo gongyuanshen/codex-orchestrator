@@ -105,6 +105,38 @@ def _json_dumps(value: Any, default_empty: str) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+INTEGRATION_GATE_KEY = "integration_gate"
+DEFAULT_INTEGRATION_GATE = "run_final"
+
+
+def _with_integration_gate(metadata: dict[str, Any] | str | None) -> dict[str, Any]:
+    """New runs default to the run-level final integration gate; an explicit value must be a known gate."""
+    if metadata is None:
+        metadata = {}
+    meta = json.loads(metadata) if isinstance(metadata, str) else metadata
+    if not isinstance(meta, dict):
+        raise ValueError("Run metadata must be a JSON object")
+    gate = meta.get(INTEGRATION_GATE_KEY, DEFAULT_INTEGRATION_GATE)
+    if gate not in ("run_final", "per_step"):
+        raise ValueError(f"Invalid {INTEGRATION_GATE_KEY} {gate!r}; expected 'run_final' or 'per_step'")
+    return {**meta, INTEGRATION_GATE_KEY: gate}
+
+
+def _keep_integration_gate(metadata: dict[str, Any] | str, existing_json: str | None) -> dict[str, Any]:
+    """The gate is frozen at run creation: a metadata update keeps it and cannot change it."""
+    existing = _json_loads(existing_json, {})
+    meta = json.loads(metadata) if isinstance(metadata, str) else metadata
+    if not isinstance(meta, dict):
+        raise ValueError("Run metadata must be a JSON object")
+    old = existing.get(INTEGRATION_GATE_KEY) if isinstance(existing, dict) else None
+    new = meta.get(INTEGRATION_GATE_KEY, old)
+    if new != old:
+        raise ValueError(f"{INTEGRATION_GATE_KEY} is frozen when the run is created")
+    if old is None:
+        return meta
+    return {**meta, INTEGRATION_GATE_KEY: old}
+
+
 def _json_loads(raw: str | None, fallback: Any) -> Any:
     if not raw:
         return fallback
@@ -1321,7 +1353,7 @@ class Database:
         clean_session = session_id.strip() if session_id is not None else None
         clean_trigger_model = _clean_opt_str(trigger_model)
         clean_trigger_effort = _clean_opt_str(trigger_reasoning_effort)
-        meta_json = _json_dumps(metadata, "{}")
+        meta_json = _json_dumps(_with_integration_gate(metadata), "{}")
         rid = run_id or _new_id("run")
         prefetched_codex_roots: frozenset[Path] | None = None
         if project_id is None:
@@ -1531,7 +1563,7 @@ class Database:
             WorkflowService.require_handled_human_messages(conn, run_id)
         new_title = title if title is not None else existing["title"]
         new_meta = (
-            _json_dumps(metadata, "{}")
+            _json_dumps(_keep_integration_gate(metadata, existing["metadata_json"]), "{}")
             if metadata is not None
             else existing["metadata_json"]
         )

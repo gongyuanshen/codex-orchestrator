@@ -26,6 +26,10 @@ from orchestrator.workflow import WorkflowService
 
 from test_fix1_stale_evidence import _STEPS, _deliver_and_merge, _integrate_and_complete, env  # noqa: F401
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 HOOK_EVENTS = ("Stop", "UserPromptSubmit", "SessionStart")
 CLIENT_TIMEOUT_SEC = 1.2
 

@@ -20,6 +20,10 @@ from orchestrator.rpc_handlers import INTERNAL_RPC_DEFINITIONS, RpcDispatcher, T
 from orchestrator.verify_runner import collect
 from orchestrator.workspace_mgr import WORKSPACES_DIRNAME, WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):

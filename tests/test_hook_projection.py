@@ -28,6 +28,10 @@ from orchestrator.workspace_mgr import _sha256_file
 from test_fix1_stale_evidence import _sequential_run, env, stale_run  # noqa: F401  (pytest fixtures)
 from test_fix2_stuck_implementing import _expire_heartbeat, stuck_run  # noqa: F401
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 view = RpcDispatcher._hook_projection_view
 
 

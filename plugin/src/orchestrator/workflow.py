@@ -28,6 +28,51 @@ from orchestrator.native_actions import PENDING_HUMAN_SQL
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
 
+# Run-level final integration gate (integration_gate="run_final", the default for runs created by 1.0.5+).
+# Each step is accepted on its own delivery (candidate PASS; a merged workspace step reuses it with its merge
+# proof), and one independent verification of the whole merged tree against every criterion closes the run,
+# so a later merge no longer invalidates the acceptance of earlier steps.  Runs created before keep
+# integration_gate="per_step" (absent metadata): every step's integrated PASS is rechecked at closeout.
+INTEGRATION_GATES = ('run_final', 'per_step')
+INTEGRATION_KIND = 'integration'
+FINAL_INTEGRATION_KEY = 'final-integration'
+INTEGRATION_OWNER = 'coordinator'
+INTEGRATION_ACTIONS = frozenset({'complete', 'reverify', 'observe'})
+
+
+def run_integration_gate(run: Mapping[str, Any] | None) -> str:
+    """The run's frozen integration gate; anything but an explicit run_final is the legacy per-step gate."""
+    if not run:
+        return 'per_step'
+    meta = run.get('metadata')
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    return 'run_final' if isinstance(meta, dict) and meta.get('integration_gate') == 'run_final' else 'per_step'
+
+
+def is_integration_step(step: Mapping[str, Any]) -> bool:
+    return step.get('kind') == INTEGRATION_KIND
+
+
+def final_integration_required(run: Mapping[str, Any] | None, steps: list[dict]) -> bool:
+    """run_final runs with more than one step, or any workspace step, close on one whole-tree verification.
+
+    A single workspace-less step keeps its own gate: its candidate was already verified on the live tree.
+    """
+    if run is None or run.get('workflow_version') != 5 or run_integration_gate(run) != 'run_final':
+        return False
+    members = [s for s in steps if not is_integration_step(s)]
+    return len(members) >= 2 or any(s.get('workspace_id') for s in members)
+
+
+def final_verify_hint(verifier: str | None = None) -> str:
+    who = f'verifier="{verifier}"' if verifier else 'verifier=<an independent verifier, not a step author>'
+    return (f'workflow_prepare_dispatch(dispatch_action="request_final_verify", {who}, verifier_task_name=...) -> '
+            'workflow_verifier_turn(scope="integrated", verification_commands covering every acceptance criterion) PASS')
+
 MAX_REWORKS = 3
 STEP_ACTIONS = frozenset({'dispatch', 'accept', 'submit', 'challenge', 'start_rework',
                           'begin_integrated_review', 'complete', 'handoff', 'ack_handoff',
@@ -150,6 +195,9 @@ def stale_evidence_recovery(entries: list[dict]) -> str:
     """Exact per-step recovery for steps whose integrated PASS went stale (a done step must reopen first)."""
     parts = []
     for entry in entries:
+        if entry.get('kind') == INTEGRATION_KIND:
+            parts.append(f'{entry["step_key"]}: {final_verify_hint(entry["verifier"])}')
+            continue
         fresh = (f'workflow_prepare_dispatch(dispatch_action="request_verify", step_id="{entry["step_id"]}") -> '
                  f'workflow_verifier_turn(scope="integrated") PASS by {entry["verifier"]}')
         if entry['state'] == 'done':
@@ -169,12 +217,18 @@ def stale_evidence_message(entries: list[dict]) -> str:
             more = entry.get('changed_count', len(changed)) - min(len(changed), 5)
             detail += '; changed: ' + ', '.join(changed[:5]) + (f' +{more} more' if more > 0 else '')
         names.append(detail + ')')
-    return (f'{STALE_EVIDENCE_PREFIX} for step(s): {"; ".join(names)}. Their integrated PASS no longer matches the '
-            'live tree or evidence files (a workspace step\'s integrated scope is the whole tree, so any later merge '
-            f'makes it stale). Recover each: {stale_evidence_recovery(entries)}; then workflow_closeout_run.')
+    if all(entry.get('kind') == INTEGRATION_KIND for entry in entries):
+        why = ('The final integration PASS no longer matches the live tree or evidence files (the tree changed after '
+               'it was verified)')
+    else:
+        why = ('Their integrated PASS no longer matches the live tree or evidence files (a per-step workspace '
+               'integrated scope is the whole tree, so any later merge makes it stale)')
+    return (f'{STALE_EVIDENCE_PREFIX} for step(s): {"; ".join(names)}. {why}. '
+            f'Recover each: {stale_evidence_recovery(entries)}; then workflow_closeout_run.')
 
 
 SETTLED_WORK_PREFIX = 'Missing workflow steps or unresolved inbox work'
+FINAL_INTEGRATION_PREFIX = 'Final integration verification required'
 _INBOX_ROLE = {'task': 'owner', 'rework': 'owner', 'review': 'verifier'}
 
 
@@ -294,6 +348,8 @@ def uncovered_criteria_from(packet_row: Mapping[str, Any] | None, step_rows: lis
     packet_criteria = {c for c in raw_criteria if isinstance(c, str) and c.strip()}
     covered: set[str] = set()
     for row in step_rows:
+        if row.get('kind') == INTEGRATION_KIND:
+            continue  # the final review checks every criterion; it does not plan any of them
         try:
             step_criteria = json.loads(row['criteria_json'])
             json.loads(row['dependencies_json'])
@@ -451,7 +507,7 @@ class WorkflowService:
         scopes = self._scopes(step)
         ancestors = self._ancestors(step)
         for other in self._steps(step['run_id']):
-            if other['id'] == step['id']:
+            if other['id'] == step['id'] or is_integration_step(other):
                 continue
             if other['state'] == 'planned':
                 # A revised contract may no longer describe the old native writer's scope.
@@ -680,7 +736,9 @@ class WorkflowService:
                         'criteria': missing_criteria,
                     })
                 owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
-                if (
+                if is_integration_step(step):
+                    pass  # verifier-only: it owns no paths and edits nothing
+                elif (
                     not isinstance(owner_paths, list)
                     or not owner_paths
                     or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
@@ -811,7 +869,8 @@ class WorkflowService:
                 root = roots[step['id']]
                 owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
                 if (
-                    root is None
+                    is_integration_step(step)
+                    or root is None
                     or not isinstance(owner_paths, list)
                     or not owner_paths
                     or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
@@ -894,7 +953,7 @@ class WorkflowService:
         workers = {worker['name']: worker for worker in self.db.list_workers(run_id=run_id)}
         binding_issues = []
         for step in steps:
-            for role in ('owner', 'verifier'):
+            for role in ('verifier',) if is_integration_step(step) else ('owner', 'verifier'):
                 worker = workers.get(step[role])
                 expected_aid = step[role + '_agent_id']
                 if wf_ver == 5 and expected_aid == '':
@@ -975,6 +1034,9 @@ class WorkflowService:
     ) -> None:
         run = self.db.get_run(step['run_id'])
         wf_ver = run['workflow_version'] if run else 0
+        if is_integration_step(step):
+            self._integration_bindings(step, dispatch=dispatch, allow_lazy_verifier=allow_lazy_verifier)
+            return
         if wf_ver != 5:
             owner = self._worker(step['run_id'], step['owner'])
             verifier = self._worker(step['run_id'], step['verifier'])
@@ -1040,6 +1102,33 @@ class WorkflowService:
         if any(x['status'] == 'pending' for x in self.db.list_worker_controls(step['run_id'])):
             raise WorkflowConflictError('Acknowledge pending controls before workflow progress')
 
+    def _integration_bindings(self, step: dict, *, dispatch: bool = False, allow_lazy_verifier: bool = False) -> None:
+        """The final integration step has no author: only its independent verifier binding is checked."""
+        verifier = self.db.get_worker_by_name(step['run_id'], step['verifier'])
+        if verifier is None:
+            raise NotFoundError(f"Worker not found: {step['verifier']}")
+        with self.db.read_connection() as conn:
+            fenced = conn.execute(
+                "SELECT action_id FROM native_actions WHERE run_id=? AND recipient=? AND status='needs_reconciliation' LIMIT 1",
+                (step['run_id'], step['verifier']),
+            ).fetchone()
+        if fenced is not None:
+            raise WorkflowConflictError(
+                f"Step requires native reconciliation ({fenced['action_id']}) before workflow progress"
+            )
+        if allow_lazy_verifier and not step['verifier_agent_id']:
+            if verifier['agent_id'] is not None:
+                raise WorkflowConflictError('Workflow owner/verifier binding changed; explicitly revise the step')
+        else:
+            if not verifier['agent_id'] or not step['verifier_agent_id']:
+                raise WorkflowConflictError(f"Worker {step['verifier']} has no actual native agent binding")
+            if verifier['agent_id'] != step['verifier_agent_id']:
+                raise WorkflowConflictError('Workflow owner/verifier binding changed; explicitly revise the step')
+        if dispatch and verifier['status'] in {'stopped', 'killed'}:
+            raise WorkflowConflictError('A paused or terminated worker cannot be dispatched automatically')
+        if any(x['status'] == 'pending' for x in self.db.list_worker_controls(step['run_id'])):
+            raise WorkflowConflictError('Acknowledge pending controls before workflow progress')
+
     def _packet(self, step: dict) -> dict:
         packet = self.db.get_task_packet(step['run_id'])
         if packet is None or packet['version'] != step['packet_version']:
@@ -1094,15 +1183,34 @@ class WorkflowService:
         return self._decode(row)
 
     def _required_capture_scope(self, step: dict, scope: str) -> list[str]:
+        if is_integration_step(step):
+            self._packet(step)
+            return ['.']
         packet = self._packet(step)
         required = self._owned_paths(packet, step['owner'])
         if scope == 'integrated':
             candidate = self._candidate_for_integration(step)['descriptor']
             if candidate['paths'] is None:
+                if step['workspace_id'] and self._run_final(step):
+                    # The merge is proven to stay inside ownership, so the step's own integrated scope is its
+                    # owned paths; the run-level final integration gate covers the whole tree.
+                    return required
                 return ['.']
             required.extend(candidate['paths'])
             required.extend(candidate['manifest'])
         return sorted(set(required))
+
+    def _run_final(self, step: dict) -> bool:
+        run = self.db.get_run(step['run_id'])
+        return bool(run) and run['workflow_version'] == 5 and run_integration_gate(run) == 'run_final'
+
+    def default_capture_paths(self, step: dict, scope: str, paths: list[str] | None) -> list[str] | None:
+        """run_final workspace steps capture their integrated scope as their owned paths unless told otherwise."""
+        if (paths is not None or scope != 'integrated' or not step['workspace_id'] or is_integration_step(step)
+                or not self._run_final(step)):
+            return paths
+        required = self._required_capture_scope(step, 'integrated')
+        return None if '.' in required else required
 
     def _log(self, step: dict, action: str, detail: str = '') -> None:
         self.db.insert_board_message(step['run_id'], sender='workflow', channel='workflow',
@@ -1140,6 +1248,11 @@ class WorkflowService:
                 raise ValueError('Step criteria must come from the frozen task packet')
             self._owned_paths(packet, owner)
             old = self.get_step(step_id) if step_id else None
+            if old is not None and is_integration_step(old):
+                raise WorkflowConflictError(
+                    'The final integration step is managed by request_final_verify and cannot be saved directly')
+            if old is None and step_key == FINAL_INTEGRATION_KEY and run['workflow_version'] == 5:
+                raise ValueError(f'step_key {FINAL_INTEGRATION_KEY!r} is reserved for the final integration step')
             if run['workflow_version'] == 5:
                 self._require_no_fenced_spawn(run_id, owner, verifier)
                 author = self.db.get_worker_by_name(run_id, owner)
@@ -1217,6 +1330,8 @@ class WorkflowService:
                 parent = self.get_step(dependency)
                 if parent['run_id'] != run_id:
                     raise ValueError('Dependencies must belong to the same run')
+                if is_integration_step(parent):
+                    raise ValueError('A member step cannot depend on final integration')
                 seen = set()
                 pending = [dependency]
                 while pending:
@@ -1311,6 +1426,10 @@ class WorkflowService:
             run = self._run(step['run_id'])
             if step['revision'] != expected_revision:
                 raise WorkflowConflictError('Workflow revision conflict')
+            if is_integration_step(step) and action not in INTEGRATION_ACTIONS:
+                raise WorkflowConflictError(
+                    f'The final integration step only supports {sorted(INTEGRATION_ACTIONS)}; '
+                    'use request_final_verify to (re)request its review')
             if action != 'local_revision_boundary':
                 self._packet(step)
             allow_pre_spawn = action == 'dispatch' and step['checkpoint'].get('execution_kind', 'native') == 'native'
@@ -1537,6 +1656,7 @@ class WorkflowService:
             run = self._run(step['run_id'])
             self._packet(step)
             self._bindings(step)
+            paths = self.default_capture_paths(step, scope, paths)
             root, ws = self.verification_target(step, scope)
             mode, baseline = 'snapshot', {}
             if ws is not None:
@@ -1830,7 +1950,12 @@ class WorkflowService:
             if verdict == 'FAIL':
                 if run['workflow_version'] in {4, 5}:
                     step['checkpoint']['last_failure_at'] = time.time()
-                self._set(step, 'rework' if step['attempt'] < MAX_REWORKS else 'needs_decision')
+                if is_integration_step(step):
+                    # No author to rework: the coordinator fixes the tree through a repair step, then
+                    # re-requests the final verification; the FAIL stays the latest record until then.
+                    self._set(step, 'integrated_review')
+                else:
+                    self._set(step, 'rework' if step['attempt'] < MAX_REWORKS else 'needs_decision')
             elif artifact['scope'] == 'candidate':
                 self._set(step, 'ready_to_merge')
             else:
@@ -1976,6 +2101,8 @@ class WorkflowService:
         if any(reuse.get(key) != step[key] for key in
                ('packet_version', 'attempt', 'contract_revision', 'verifier_agent_id')):
             raise WorkflowConflictError('No current integrated independent PASS (reuse basis is for another delivery)')
+        if reuse.get('merge_id') is not None:
+            return self._merge_reused_integrated(step, reuse)
         try:
             candidate = self._valid_verification(step, 'candidate', recaptures=recaptures, deadline=deadline)
         except WorkflowConflictError as exc:
@@ -2039,6 +2166,8 @@ class WorkflowService:
     @classmethod
     def _stale_entry(cls, step: dict, changed_paths: list[str] | None = None) -> dict:
         entry = {'step_id': step['id'], **{key: step[key] for key in ('step_key', 'state', 'revision', 'verifier')}}
+        if is_integration_step(step):
+            entry['kind'] = INTEGRATION_KIND
         if changed_paths is not None:
             entry['changed_paths'] = changed_paths[:cls.STALE_PATHS_LIMIT]
             entry['changed_count'] = len(changed_paths)
@@ -2089,9 +2218,13 @@ class WorkflowService:
         if expired():
             return StaleScan([], False)
         all_steps = self._steps_light(run_id)
+        # run_final: a done step was accepted on its own delivery; only the final integration gate (and steps
+        # still awaiting completion) are checked against the live tree.
+        final = final_integration_required(self.db.get_run(run_id), all_steps)
         candidates = [
             step for step in all_steps
             if step['state'] in self.STALE_CHECK_STATES and step['id'] not in exclude
+            and not (final and step['state'] == 'done' and not is_integration_step(step))
         ]
         if not candidates:
             return StaleScan([], True)
@@ -2337,7 +2470,52 @@ class WorkflowService:
                     **{key: step[key] for key in ('packet_version', 'contract_revision', 'attempt', 'owner_agent_id')},
                     'merge_id': proof['merge_id'], 'before_manifest': before,
                     'after_manifest': after, 'proof': proof, 'allowed_scopes': self._scopes(step), 'completed_at': time.time()})
+            checkpoint.pop('integrated_reuse', None)
+            if self._run_final(step):
+                reuse = self._merge_reuse_basis(step, proof)
+                checkpoint['integrated_reuse'] = reuse
+                checkpoint.setdefault('integrated_reuse_history', []).append(reuse)
             return self._set(step, 'integrated_review', checkpoint)
+
+    def _merge_reuse_basis(self, step: dict, proof: dict) -> dict:
+        candidate = self._candidate_for_integration(step)
+        record = self._candidate_pass_record(step, candidate)
+        return {
+            'candidate_artifact_id': candidate['id'],
+            'candidate_verification_id': record['id'],
+            'candidate_digest': candidate['digest'],
+            'packet_version': step['packet_version'],
+            'attempt': step['attempt'],
+            'contract_revision': step['contract_revision'],
+            'verifier_agent_id': step['verifier_agent_id'],
+            'merge_id': proof['merge_id'],
+            'merge_proof_digest': digest(proof),
+            'basis': ('workspace step (integration_gate=run_final): approved candidate merged within ownership; '
+                      'the run-level final integration gate verifies the whole tree'),
+            'recorded_at': time.time(),
+        }
+
+    def _merge_reused_integrated(self, step: dict, reuse: dict) -> dict:
+        """DB-only: the current candidate PASS and the merge proof that landed it stand in for the step's gate.
+
+        Live bytes are the final integration gate's job (it re-verifies the whole merged tree at closeout),
+        so later merges of other steps never invalidate this acceptance.
+        """
+        if not self._run_final(step):
+            raise WorkflowConflictError('No current integrated independent PASS (merge reuse needs integration_gate=run_final)')
+        proof = (step['checkpoint'].get('merge') or {}).get('proof')
+        if not proof or proof.get('merge_id') != reuse.get('merge_id') or digest(proof) != reuse.get('merge_proof_digest'):
+            raise WorkflowConflictError('No current integrated independent PASS: merge proof changed; capture and verify scope="integrated"')
+        latest = self._latest_verification(step, 'candidate')
+        if (latest is None or latest['id'] != reuse['candidate_verification_id'] or latest['verdict'] != 'PASS'
+                or latest['verifier_agent_id'] != step['verifier_agent_id']):
+            raise WorkflowConflictError('No current integrated independent PASS: reuse basis does not match the current candidate')
+        artifact = self._artifact(reuse['candidate_artifact_id'])
+        if artifact['digest'] != reuse['candidate_digest'] or artifact['step_id'] != step['id']:
+            raise WorkflowConflictError('No current integrated independent PASS: reuse basis does not match the current candidate')
+        if {x['criterion'] for x in latest['criteria_results']} != set(step['criteria']):
+            raise WorkflowConflictError('The verified criteria do not match the current contract')
+        return artifact
 
     def mark_merge_uncertain(self, step_id: str, error: str) -> dict:
         with self.db.transaction():
@@ -2353,7 +2531,9 @@ class WorkflowService:
     def require_integrated(self, workspace_id: str) -> None:
         step = self.find_step_for_workspace(workspace_id)
         if step is not None:
-            self._run(step['run_id'])
+            run = self._run(step['run_id'])
+            if run['workflow_version'] == 5 and run_integration_gate(run) == 'run_final':
+                raise WorkflowConflictError('Keep the original workspace for possible final integration rework until closeout')
             if step['state'] not in {'integrated_review', 'handoff', 'done'}:
                 raise WorkflowConflictError('Workspace requires final integrated acceptance before cleanup')
             self._valid_verification(step, 'integrated')
@@ -2394,23 +2574,156 @@ class WorkflowService:
             raise WorkflowConflictError(f'{SETTLED_WORK_PREFIX}: this run has no workflow steps')
         return steps
 
+    # ------------------------------------------------------------------
+    # Run-level final integration gate (integration_gate="run_final").
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _integration_ready(run: dict, step: dict) -> bool:
+        """A member state eligible for the final integration precheck."""
+        return step['state'] in {'done', 'integrated_review'} or (
+            step['state'] == 'ready_to_merge' and not step['workspace_id'] and run['workflow_version'] == 5)
+
+    def ensure_final_integration(self, run_id: str, verifier: str) -> dict:
+        """Create (or refresh) the final integration step in integrated_review for ``verifier``.
+
+        Called by request_final_verify once every step is merged; the review itself runs through the normal
+        verifier turn with scope="integrated" over the whole tree and every acceptance criterion.
+        """
+        if not isinstance(verifier, str) or not verifier.strip():
+            raise ValueError('request_final_verify requires the independent verifier name')
+        with self.db.transaction() as conn:
+            run = self._run(run_id)
+            if run['workflow_version'] != 5 or run_integration_gate(run) != 'run_final':
+                raise WorkflowConflictError(
+                    'This run uses per-step integrated gates (integration_gate="per_step", e.g. created before 1.0.5): '
+                    'request_verify each step\'s integrated review instead of request_final_verify')
+            packet = self.db.get_task_packet(run_id)
+            if packet is None:
+                raise WorkflowConflictError('Freeze a task packet before the final integration verification')
+            criteria = self._criteria(packet['acceptance_criteria'])
+            steps = self._steps(run_id)
+            members = [s for s in steps if not is_integration_step(s)]
+            if not members:
+                raise WorkflowConflictError(f'{SETTLED_WORK_PREFIX}: this run has no workflow steps')
+            if {c for s in members for c in s['criteria']} != set(criteria):
+                raise WorkflowConflictError('Workflow steps do not cover all frozen acceptance criteria')
+            not_ready = [s for s in members if not self._integration_ready(run, s)]
+            if not_ready:
+                names = ', '.join(f'{s["step_key"]} ({s["id"]}, state={s["state"]!r})' for s in not_ready[:5])
+                raise WorkflowConflictError(
+                    'Final integration verification runs after every step is merged and accepted; not ready: ' + names)
+            recaptures: dict = {}
+            for member in members:
+                if member['state'] == 'done':
+                    continue
+                try:
+                    if member['state'] == 'ready_to_merge':
+                        candidate = self._valid_verification(member, 'candidate', recaptures=recaptures)
+                        if not self._reuse_eligible(member, candidate):
+                            raise WorkflowConflictError('Candidate is not reusable; request_verify for integrated review')
+                    else:
+                        self._valid_verification(member, 'integrated', recaptures=recaptures)
+                except WorkflowConflictError as exc:
+                    raise WorkflowConflictError(f'Step {member["step_key"]} ({member["id"]}): {exc}') from exc
+            authors = sorted({s['owner'] for s in members})
+            if verifier == INTEGRATION_OWNER or verifier in authors:
+                raise WorkflowConflictError(
+                    f'The final integration verifier must be independent of every step author ({", ".join(authors)}); '
+                    'pick a verifier worker (an existing step verifier is fine)')
+            gate = self.db.get_worker_by_name(run_id, verifier)
+            if gate is None:
+                raise NotFoundError(f'Worker not found: {verifier}')
+            self._require_no_fenced_spawn(run_id, verifier)
+            gate_aid = gate['agent_id'] or ''
+            if gate_aid and any(gate_aid == s['owner_agent_id'] for s in members):
+                raise WorkflowConflictError('The final integration verifier must be a different native agent from every author')
+            dependencies = [s['id'] for s in members]
+            now = time.time()
+            existing = next((s for s in steps if is_integration_step(s)), None)
+            if existing is None:
+                if any(s['step_key'] == FINAL_INTEGRATION_KEY for s in members):
+                    raise WorkflowConflictError(f'step_key {FINAL_INTEGRATION_KEY!r} is already used by another step')
+                sid = _id('step')
+                checkpoint: dict[str, Any] = {
+                    'source_root': str(self.workspaces.run_source_root(run_id)),
+                    'execution_kind': 'native', 'complexity': 'normal',
+                    'integration': {'created_at': now}, 'state_entered_at': now,
+                }
+                if not gate_aid and gate.get('pending_agent_path'):
+                    checkpoint['pending_verifier_path'] = gate['pending_agent_path']
+                conn.execute('''INSERT INTO workflow_steps
+                    (id,run_id,step_key,kind,owner,verifier,owner_agent_id,verifier_agent_id,workspace_id,packet_version,
+                     dependencies_json,criteria_json,state,checkpoint_json,handoff_required,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?,'integrated_review',?,0,?,?)''',
+                    (sid, run_id, FINAL_INTEGRATION_KEY, INTEGRATION_KIND, INTEGRATION_OWNER, verifier, '', gate_aid,
+                     packet['version'], _json(dependencies), _json(criteria),
+                     self.db.dump_checkpoint(conn, checkpoint), now, now))
+                step = self.get_step(sid)
+                self._log(step, 'integrated_review')
+                return step
+            checkpoint = existing['checkpoint']
+            changed = (existing['packet_version'] != packet['version'] or existing['criteria'] != criteria
+                       or existing['dependencies'] != dependencies or existing['verifier'] != verifier
+                       or (existing['verifier_agent_id'] or gate_aid) and existing['verifier_agent_id'] != gate_aid)
+            if not changed and existing['state'] == 'integrated_review':
+                return existing
+            if existing['state'] == 'done':
+                # Same as reverify: a fresh whole-tree capture is required.
+                checkpoint['integrated_generation'] = checkpoint.get('integrated_generation', 0) + 1
+            checkpoint['state_entered_at'] = now
+            checkpoint.pop('pending_verifier_path', None)
+            if not gate_aid and gate.get('pending_agent_path'):
+                checkpoint['pending_verifier_path'] = gate['pending_agent_path']
+            checkpoint.setdefault('integration', {})['refreshed_at'] = now
+            conn.execute('''UPDATE workflow_steps SET verifier=?,verifier_agent_id=?,packet_version=?,dependencies_json=?,
+                criteria_json=?,state='integrated_review',checkpoint_json=?,revision=revision+1,
+                contract_revision=contract_revision+?,updated_at=? WHERE id=? AND revision=?''',
+                (verifier, gate_aid, packet['version'], _json(dependencies), _json(criteria),
+                 self.db.dump_checkpoint(conn, checkpoint), int(bool(changed)), now, existing['id'], existing['revision']))
+            step = self.get_step(existing['id'])
+            self._log(step, 'integrated_review')
+            return step
+
+    def final_integration_problem(self, run: dict, steps: list[dict]) -> str | None:
+        """Why a run_final run cannot close on its final integration step yet (None when it is in place)."""
+        if not final_integration_required(run, steps):
+            return None
+        members = [s for s in steps if not is_integration_step(s)]
+        integration = next((s for s in steps if is_integration_step(s)), None)
+        if integration is None:
+            return (f'{FINAL_INTEGRATION_PREFIX}: every step is accepted on its own delivery; before closeout an '
+                    f'independent verifier checks the whole merged tree against every criterion: {final_verify_hint()}')
+        if integration['dependencies'] != [s['id'] for s in members]:
+            return (f'{FINAL_INTEGRATION_PREFIX}: steps changed after the final integration review was requested; '
+                    f're-request it: {final_verify_hint(integration["verifier"])}')
+        return None
+
     def require_completion(self, run_id: str) -> None:
-        self._run(run_id)
+        run = self._run(run_id)
         steps = self.completion_steps(run_id)
         criteria = set(self._criteria(self.db.get_task_packet(run_id)['acceptance_criteria']))
+        final = final_integration_required(run, steps)
+        problem = self.final_integration_problem(run, steps)
+        if problem:
+            raise WorkflowConflictError(problem)
         covered = set()
         stale: list[dict] = []
         for step in steps:
             if step['state'] != 'done':
                 raise WorkflowConflictError(f'Workflow step is not complete: {step["step_key"]} ({step["id"]}, '
                                             f'state={step["state"]!r}, owner @{step["owner"]})')
+            if final and not is_integration_step(step):
+                # Accepted when it completed; the final integration gate rechecks the whole live tree.
+                covered.update(step['criteria'])
+                continue
             try:
                 self._valid_verification(step, 'integrated')
             except WorkflowConflictError as exc:
                 if not is_stale_evidence(exc):
                     raise
                 stale.append(self._stale_entry(step))
-            covered.update(step['criteria'])
+            if not is_integration_step(step):
+                covered.update(step['criteria'])
         if stale:
             # No extra rescans for changed paths inside the run_update write transaction; the RPC adds them after rollback.
             raise StaleVerificationEvidence(stale_evidence_message(stale))

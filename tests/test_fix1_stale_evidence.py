@@ -28,6 +28,10 @@ from orchestrator.verify_runner import collect
 from orchestrator.workflow import StaleVerificationEvidence, WorkflowConflictError, WorkflowService
 from orchestrator.workspace_mgr import WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -211,7 +215,8 @@ def test_reverify_and_fresh_integrated_pass_allow_closeout(env, tmp_path, stale_
     # Still blocked until a fresh integrated verification exists (gate not weakened).
     with pytest.raises(WorkflowConflictError):
         rpc("workflow_closeout_run", run_id=rid)
-    # Not every step is done: the hook must not rehash the tree and points at the integrated gate instead.
+    # Every step is done or in integrated_review, so the hook rehashes (1.0.5: a stale PASS awaiting `complete`
+    # is named too); the reopened step has no current PASS yet, so nothing is stale and it points at its gate.
     calls: list[str] = []
     workflow = rpc.dispatcher.workflow
     original = workflow.stale_completion_evidence
@@ -219,8 +224,9 @@ def test_reverify_and_fresh_integrated_pass_allow_closeout(env, tmp_path, stale_
                         lambda run_id, **kw: calls.append(run_id) or original(run_id, **kw))
     pending = rpc("session_hook_check", session_id="sess-stale", event_name="Stop", cwd=str(project),
                   mark_stop_blocked=False)
-    assert calls == [] and pending["stale_evidence"] == [] and pending["awaiting_closeout"] is False
+    assert calls and set(calls) == {rid} and pending["stale_evidence"] == [] and pending["awaiting_closeout"] is False
     assert "integrated_review -> s1" in pending["stop_reason"]
+    calls.clear()
     _verify(rpc, tmp_path, rid, s1["id"], scope="integrated", cwd=project, verifier="verifier_1",
             criterion="AC-1", filename="app.py", expected="VALUE = 2", tag="s1-reverify")
     current = WorkflowService(db).get_step(s1["id"])

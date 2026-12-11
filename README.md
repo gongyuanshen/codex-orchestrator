@@ -7,7 +7,7 @@ Tri Orchestrator 是一个在本机运行的 Codex 插件。它把一项任务�
 需要 Git、uv、Python 3.12 或更高版本，以及支持 `codex plugin`、`multi_agent` 和 `multi_agent_v2` 的 Codex CLI。首次安装执行：
 
 ```sh
-codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.4
+codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.5
 codex plugin add tri-orchestrator@tri-orchestrator
 codex features enable multi_agent
 codex features enable multi_agent_v2
@@ -15,14 +15,14 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.4`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.5`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
 只装插件也能使用三种模式：没有专用角色时，技能会在派单时给出角色要求。要让 Codex 使用独立的角色配置，从与插件相同标签的**完整仓库源码**运行安装脚本。插件发行 ZIP 和 Python wheel 不包含这些脚本。
 
 ```sh
-git clone --branch v1.0.4 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
+git clone --branch v1.0.5 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
 cd codex-orchestrator
 ```
 
@@ -105,13 +105,15 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 - **非 Git 项目**用目录快照。大项目先用 `execution_root` 限定实际要改的子目录，再在该目录放 `.triignore` 排除大文件。默认快照上限 500 MB，超限会拒绝复制。`branch_name=None` 是正常结果，`dirty=true` 表示相对基线有改动，并非合入失败。
 - **依赖和环境文件**：`dep_mode="none"` 不准备依赖；`copy` 给工作区独立副本；`fresh_venv_uv` 建新的 Python 环境，不创建 `node_modules`。`link_ro_cache` 是**共享可写**依赖，不要把它当只读隔离。无需额外复制 `.env` 时用布尔值 `copy_env: false`；已提交的文件仍随 Git 检出。
 - **验收依据**：原验收者先冻结候选文件和命令清单，在自己的终端执行，再按验收条件登记 `PASS`、`FAIL` 或 `NOT_RUN`。可独立的连续命令用同一 `parallel_group` 和正整数 `max_parallel` 分组；共享设备或运行环境的检查保持串行。返工交给原作者，显式要求复验时必须取新证据，旧 `PASS` 不能再次交差。
-- **合入顺序**：委派工作先用 `workspace_merge_preview` 看冲突，再逐个合入已通过的候选并核对集成结果。如果后续合入改到了已验内容，重新打开受影响步骤验收。Solo 直接改主工作区，没有分支要合；候选未变且证据有效时可直接收尾。
+- **合入顺序**：委派工作先用 `workspace_merge_preview` 看冲突，再逐个合入已通过的候选。Solo 直接改主工作区，没有分支要合；候选未变且证据有效时可直接收尾。
+- **整轮集成验收（1.0.5 起新建的任务）**：每个步骤只验自己的候选内容，合入后凭"候选 PASS + 合入证明"直接 `complete`，不再单独做集成验收，后面的合入也不会让前面的验收作废。全部步骤合入后，用 `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier=...)` 请一位独立验收者（不能是任何步骤的作者）对整棵目录树按全部验收标准做一次集成验收，通过后再 `workflow_closeout_run`。只有一个且不带工作区的步骤时不需要这一步。最终验收不通过时，找到负责该验收标准的步骤，重新打开并返工，修好后再请一次最终验收。
+- **旧任务**（1.0.4 及以前创建，`integration_gate="per_step"`）保持原来的规则：每步对整棵树做集成验收，后续合入会让前面步骤的验收过期，需要逐个重新验收。新建任务也可以在 `run_create` 时传 `metadata={"integration_gate": "per_step"}` 沿用旧规则；任务创建后不能再改。
 
 ## 从旧版升级
 
-**从 v1.0.3 升级到 v1.0.4 会把数据库从 schema 10 升到 schema 11，由新后台自动完成，保留 `state.db` 中的全部任务。** 插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
+**v1.0.4 升到 v1.0.5 仍使用 schema 11，无需迁移数据库；旧任务沿用原验收规则。** 换版本仍需要停止旧后台、更新插件及已安装的角色，并用新会话连接新版。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
 
-新后台第一次打开 schema 10 的 `state.db` 时会自动迁移，不必先跑离线脚本，迁移本身也不要求先结束活跃任务（只改变清单的存储方式，不改动任何步骤的 revision）。不过新插件不会替换仍在运行的 v1.0.3 后台，仍需按下面第 1 步停掉它；停后台会打断正在执行的成员调用，所以仍建议先等活跃任务结束。如果漏了这一步，新会话里的 `tri_orchestrator` 会启动失败，原因写在数据目录的 `shim.log` 里（`Daemon upgrade required … An older daemon is still running (pid=…)`）。升级后仍开着的旧会话会报 `This plugin session (v1.0.3) is older than the running daemon`，重开会话即可：
+从 v1.0.3 或其他 schema 10 版本升上来时，新后台第一次打开 `state.db` 会自动迁到 schema 11，保留全部任务，不必先跑离线脚本。停后台会打断正在执行的成员调用，先等活跃任务结束。如果旧后台仍在运行，新的 `tri_orchestrator` 会拒绝连接，原因写在数据目录的 `shim.log`（`Daemon upgrade required … An older daemon is still running (pid=…)`）。升级后仍开着的旧会话应重开。
 
 - 迁移前先用 SQLite 备份接口把原库复制到数据目录下的 `backups/schema10-to-11-<UTC 时间>/state.db`，同目录的 `backup.json` 记录来源版本、校验和与恢复方法；备份通过 `quick_check` 并确认仍是 schema 10 后才开始迁移。剩余磁盘空间不足（少于原库加 WAL 的 1.2 倍再加 64 MiB）时后台拒绝启动，`daemon.log` 会写明还差多少空间；请先腾出空间再启动。离线脚本不能绕开这个限制：`scripts/upgrade.py` 要在 `--backup-dir` 所在磁盘上保留完整的升级前副本和候选副本，大约需要原库 2.5 倍再加 64 MiB 的剩余空间（`prepare` 和 `apply` 会先检查）；把 `--backup-dir` 放在另一块磁盘上时，数据目录所在磁盘只需容纳压缩后的结果。
 - 自动备份默认保留 14 天，由存储清理删除（后台启动时和之后每小时各一次）；`TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS=0` 表示永久保留。「存储与清理」报告中的 `upgrade_backups_bytes` 是这些备份占用的空间，网页控制台单独显示为「升级备份（backups/）」；清理删除过期备份时，控制台会弹出提示并在清理结果中列出。
@@ -119,7 +121,7 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 - **第一次启动后空间不会马上释放。** 在一份 368 MB 的实际库上，首次启动约 6–8 秒，后台再用约 7 秒做完改写；这时 `state.db` 仍约 368 MB，`backups/` 里另有一份约 368 MB 的升级前副本，合计约 740 MB。后台常驻，不会自行重启：等 `/api/health` 的 `manifest_compaction.done` 为 `true` 后，按第 1 步的核对方法再停一次后台，再调用一次插件工具让它重新启动；启动时的 `VACUUM` 不到 1 秒，`state.db` 降到约 30 MB（`daemon.log` 会记录 `Startup maintenance reclaimed space`）。升级前副本按上一条的期限保留。
 - 迁移期间插件的 MCP 入口最多等待 120 秒（数据目录中有 `upgrade-progress.json` 且对应进程仍在运行时）。`/api/health` 新增 `manifest_compaction: {done, remaining_rows}`。
 - 一旦迁移，v1.0.3 及更早版本会以 "newer than supported" 拒绝打开这份数据库；回退方法见下方「旧数据库：离线迁移与回滚」。
-- 专用角色的版本标记变为 `1.0.4/schema11`，已安装的六个角色会出现在 `stale_role_contracts` 中，需要按第 3 步重新安装。
+- 专用角色的版本标记是 `1.0.5/schema11`，旧角色会出现在 `stale_role_contracts` 中，需要按第 3 步同步。
 - `scripts/upgrade.py` 仍可用于离线升级（要求没有活跃任务）。
 
 1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录（新后台迁移前还会在数据目录里自动另做一份；手动备份最好放到另一块磁盘，以免挤占迁移所需的空间）；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
@@ -127,12 +129,12 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
    ```sh
    codex plugin marketplace remove tri-orchestrator
-   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.4
+   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.5
    codex plugin add tri-orchestrator@tri-orchestrator
    ```
 
 3. **同步角色。** 只在装过专用角色时需要：从新标签的完整源码执行前面对应平台的角色安装命令。检查四个钩子的信任状态。
-4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.4`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`manifest_compaction.done` 最终为 `true`；变为 `true` 后再停一次后台并调用一次插件工具，重新启动时会执行 `VACUUM`，`state.db` 这时才会变小。`data_dir` 应仍是原目录。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
+4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.5`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`data_dir` 仍是原目录。只有从 schema 10 首次迁移且改写未在首次启动完成时，才需等 `manifest_compaction.done` 为 `true` 后再重启以回收空间。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
 
 ### 旧数据库：离线迁移与回滚
 
@@ -229,6 +231,13 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 
 后台配置在进程启动时读取。只开一个新会话会复用健康的旧后台；要更换端口、数据目录或默认工作区后端，先结束活跃任务、按升级步骤核对并停止旧后台，再从设好变量的环境启动。
 
+## v1.0.5 的变化
+
+- **多步任务只做一次整轮集成验收。** 各步仍要有独立候选验收；合入通过的候选后，后续合入不会让前一步从头复验。全轮合入后由非作者复查所有验收标准，再关单。旧任务保持逐步集成验收规则。
+- **整轮验收失败可原地返工。** 关单前保留工作区，原作者修复后再验收；重新打开的步骤未通过、验收后变更步骤或改动源树，均不得直接关单。
+- **收尾提示更准确。** Stop 会点名仍在集成验收阶段但证据已过期的步骤，并在需要整轮集成验收时给出下一步；晚绑定的 `session_bind` 也支持显式 `allow_parallel=true`。
+- 继续使用 schema 11，从 v1.0.4 升级无需迁移数据库。
+
 ## v1.0.4 的变化
 
 - **钩子快速路径。** Stop / UserPromptSubmit / SessionStart 钩子改用 `hook_projection`：只读取钩子用到的步骤列、验收记录和 checkpoint 中的少数小字段，不再解码整树文件清单，也不再调用完整的 `board_status`，因此耗时不再随仓库文件数和合入次数增长。返回给钩子的字段、提醒文本和 `blocked_key` 与 v1.0.3 相同；设置 `TRI_ORCH_HOOK_PROJECTION_CHECK=1` 时，每次钩子都会与 `board_status(compact=True)` 逐项比对，不一致即报错（仅用于测试）。
@@ -306,3 +315,5 @@ macOS / Linux 用上面的两条 CLI 命令移除插件和市场。另装过角�
 ## 开发与测试
 
 在**非浅克隆**的完整仓库根目录运行 `uv run --locked pytest -q`。历史迁移测试会读取旧提交，部分集成测试还使用 Node.js、Codex CLI 和平台 shell。项目采用 MIT 许可证。
+
+发布前再跑一遍端到端场景：`uv run --locked python scripts/e2e_scenarios.py`。它用当前仓库代码在临时目录和空闲端口上启动一个独立后台，通过 HTTP、控制台接口和真实钩子程序重放 S1–S5 这几类线上出过的问题（多步合入后的收尾、旧规则下的证据过期、卡住的步骤、收尾时仍在运行的成员、晚绑定会话、控制台重复关闭），逐项断言，结束后自动清理；不会碰 18790 端口上的后台、`state.db` 或 `~/.codex`。可以只跑部分场景，如 `... e2e_scenarios.py S1 S4`；加 `--keep` 保留临时目录。

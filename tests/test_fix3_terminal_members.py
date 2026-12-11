@@ -18,6 +18,10 @@ from test_dashboard_behavior import run_dashboard
 from test_p0_daemon_and_web import _make_app
 from test_p0_lifecycle_fixes import _complete_step_through_integrated_pass
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 @pytest.fixture
 def daemon(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -21,6 +21,10 @@ from orchestrator.verify_runner import collect
 from orchestrator.workflow import WorkflowConflictError
 from orchestrator.workspace_mgr import WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 @pytest.fixture
 def wf5_env(tmp_path: Path):

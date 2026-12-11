@@ -74,7 +74,7 @@ def test_all_roles_and_modes_load_all_supported_strict_contracts():
     assert {path.parent.name for path in skill_paths} == {"boost", "teamwork", "swarm"}
     for path in (ROOT / "agents").glob("*.toml"):
         text = path.read_text(encoding="utf-8")
-        assert "workflow5" in text and "1.0.4/schema11" in text, path
+        assert "workflow5" in text and "1.0.5/schema11" in text, path
         assert "workflow0..4" in text, path
         assert "board_status.workflow.workflow_version" in text, path
     for path in skill_paths:
@@ -84,9 +84,9 @@ def test_all_roles_and_modes_load_all_supported_strict_contracts():
         assert "../route-a-workflow.md" in text, path
         assert "workflow5" in text, path
         corpus = mode_corpus(path.parent.name)
-        assert "1.0.4/schema11" in corpus and "workflow0..4" in corpus, path
+        assert "1.0.5/schema11" in corpus and "workflow0..4" in corpus, path
         assert "board_status.workflow.workflow_version" in corpus, path
-    assert "workflow5" in shared_text() and "1.0.4/schema11" in shared_text()
+    assert "workflow5" in shared_text() and "1.0.5/schema11" in shared_text()
     assert "reference/legacy-resume.md" in shared_text()
     shared = shared_corpus()
     assert 'artifact_id=candidate["id"]' in shared
@@ -164,5 +164,6 @@ def test_boost_retains_original_workspaces_until_all_integrated_gates():
     assert merge.index("After all") < merge.index("workspace_cleanup")
     assert "workflow_closeout_run" in merge
     assert 'scope="integrated"' in merge
-    assert 'action="reverify"' in merge
+    # 1.0.5: one final whole-tree review instead of per-step reverify after later merges.
+    assert "request_final_verify" in merge
     assert "original author workspaces" in merge

@@ -33,7 +33,11 @@ from orchestrator.workflow import (
     WorkflowService,
     _id as _wf_id,
     _json as _wf_json,
+    final_integration_required,
+    final_verify_hint,
+    is_integration_step,
     is_stale_evidence,
+    run_integration_gate,
     stale_evidence_message,
     stale_evidence_recovery,
 )
@@ -831,7 +835,8 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                 "run_id": {"type": "string"},
                 "dispatch_action": {
                     "type": "string",
-                    "enum": ["dispatch", "start_rework", "request_verify", "accept_local", "submit_local_for_verify"],
+                    "enum": ["dispatch", "start_rework", "request_verify", "request_final_verify", "accept_local",
+                             "submit_local_for_verify"],
                     "default": "dispatch",
                 },
                 "create_workspace": {"type": "boolean", "default": False},
@@ -1026,6 +1031,10 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                     "enum": ["reject", "allow_parallel"],
                     "default": "reject",
                     "description": "Same-root active run guard, as in run_create.",
+                },
+                "allow_parallel": {
+                    "type": "boolean",
+                    "description": "Alias: true means on_active_session_run=\"allow_parallel\".",
                 },
             },
             "required": ["session_id", "run_id"],
@@ -2223,6 +2232,15 @@ class RpcDispatcher:
             self._emit("workflow_updated", wf_payload, run_id=ws["run_id"])
             if isinstance(res, dict) and res.get("merged"):
                 self.stale_monitor.kick(ws["run_id"])
+            if (step is not None and isinstance(res, dict) and res.get("merged")
+                    and (step.get("checkpoint") or {}).get("integrated_reuse", {}).get("merge_id")):
+                res["integration_gate"] = "run_final"
+                res["next"] = (
+                    f"Step {step['step_key']} is accepted on its approved candidate plus this merge proof (no per-step "
+                    f"integrated review): workflow_step_advance(step_id=\"{step['id']}\", action=\"complete\", "
+                    f"expected_revision={step['revision']}) or leave it to closeout. After every step is merged: "
+                    + final_verify_hint() + ", then workflow_closeout_run."
+                )
             if step is not None and isinstance(res, dict) and res.get("merged"):
                 # Post-commit, outside any write transaction: rehash earlier approved steps' integrated scope.
                 # Advisory only; the merge already committed, so a failure here must not look like a failed merge.
@@ -2390,9 +2408,15 @@ class RpcDispatcher:
             if type(args.get("expected_step_revision")) is not int:
                 raise ValueError("submit_local_for_verify requires expected_step_revision")
             dispatch_action = "request_verify"
+        final_verify = dispatch_action == "request_final_verify"
+        if final_verify:
+            if args.get("create_workspace") or args.get("save_step") or args.get("workspace_id"):
+                raise ValueError("request_final_verify reviews the merged source tree; it takes no workspace or step save")
+            dispatch_action = "request_verify"
         if dispatch_action not in {"dispatch", "start_rework", "request_verify"}:
             raise ValueError(
-                f"Invalid dispatch_action {dispatch_action!r}; expected dispatch, start_rework, or request_verify"
+                f"Invalid dispatch_action {dispatch_action!r}; expected dispatch, start_rework, request_verify "
+                "or request_final_verify"
             )
         create_ws = args.get("create_workspace", False)
         if type(create_ws) is not bool:
@@ -2514,6 +2538,14 @@ class RpcDispatcher:
 
                 raw_step_id = args.get("step_id")
                 existing_step: dict[str, Any] | None = None
+                if final_verify:
+                    # The final integration step is created/refreshed below; it is never addressed by step_id.
+                    raw_step_id = None
+                    if not (args.get("verifier") or args.get("recipient")):
+                        current = next((s for s in self.workflow._steps_light(run_id) if is_integration_step(s)), None)
+                        if current is None:
+                            raise ValueError("verifier is required for request_final_verify")
+                        args = {**args, "verifier": current["verifier"]}
                 if isinstance(raw_step_id, str) and raw_step_id.strip():
                     try:
                         candidate_step = self.workflow.get_step(raw_step_id.strip())
@@ -2735,7 +2767,9 @@ class RpcDispatcher:
                     ) and existing_step["state"] in {"planned", "rework"}:
                         should_save_step = True
 
-                if should_save_step:
+                if final_verify:
+                    step = self.workflow.ensure_final_integration(run_id, verifier_name)
+                elif should_save_step:
                     if not owner_name or not verifier_name:
                         raise ValueError("Both owner and verifier are required when creating or saving a workflow step")
                     resolved_step_key = (
@@ -3336,6 +3370,7 @@ class RpcDispatcher:
                 raise WorkflowConflictError(f"Cannot prepare {scope} verification from {step_snap['state']}")
             self.workflow._packet(step_snap)
             self.workflow._bindings(step_snap)
+            paths_arg = self.workflow.default_capture_paths(step_snap, scope, paths_arg)
 
             explicit_mid = args.get("message_id")
             if explicit_mid:
@@ -3679,6 +3714,11 @@ class RpcDispatcher:
         stale_fp = self.stale_monitor.fingerprint(run_id)
         # Step 1: Read-only precheck of all step gates, acceptance criteria coverage, and merged workspace cleanliness.
         steps_by_id = {s["id"]: s for s in self.workflow.completion_steps(run_id)}
+        # run_final: steps were accepted on their own delivery; one final whole-tree gate closes the run.
+        final_required = final_integration_required(run, list(steps_by_id.values()))
+        problem = self.workflow.final_integration_problem(run, list(steps_by_id.values()))
+        if problem:
+            raise WorkflowConflictError(problem)
         stale_steps: list[dict[str, Any]] = []
         # One live scan per capture scope for this precheck; the commit transaction below re-validates afresh.
         recaptures: dict[Any, Any] = {}
@@ -3694,6 +3734,8 @@ class RpcDispatcher:
 
         for step in steps_by_id.values():
             if step["state"] == "done":
+                if final_required and not is_integration_step(step):
+                    continue
                 _integrated_gate(step)
             elif (step["state"] == "integrated_review" or
                     step["state"] == "ready_to_merge" and run["workflow_version"] == 5 and not step["workspace_id"]):
@@ -3725,7 +3767,8 @@ class RpcDispatcher:
             # Read-only precheck (no write transaction): name every stale step, its drift and the exact recovery.
             raise StaleVerificationEvidence(stale_evidence_message(entries))
 
-        covered = {criterion for step in steps_by_id.values() for criterion in step["criteria"]}
+        covered = {criterion for step in steps_by_id.values() if not is_integration_step(step)
+                   for criterion in step["criteria"]}
         if covered != set(packet["acceptance_criteria"]):
             raise WorkflowConflictError("Workflow steps do not cover all frozen acceptance criteria")
 
@@ -3746,6 +3789,8 @@ class RpcDispatcher:
 
         for sid in steps_by_id:
             _visit(sid)
+        # The final integration step completes last, after every step it reviewed.
+        ordered_ids.sort(key=lambda sid: is_integration_step(steps_by_id[sid]))
 
         workspaces = self.db.list_workspaces(run_id=run_id, include_files=False)
         merged_ws = [ws for ws in workspaces if ws["status"] == "merged"]
@@ -3913,6 +3958,17 @@ class RpcDispatcher:
             raise ValueError(
                 f"Invalid on_active_session_run {on_active_session_run!r}; expected one of ['allow_parallel', 'reject']"
             )
+        alias = args.get("allow_parallel")
+        if alias is not None:
+            if not isinstance(alias, bool):
+                raise ValueError("allow_parallel must be a boolean")
+            explicit = args.get("on_active_session_run")
+            wanted = "allow_parallel" if alias else "reject"
+            if explicit is not None and on_active_session_run != wanted:
+                raise ValueError(
+                    f"allow_parallel={alias} conflicts with on_active_session_run={on_active_session_run!r}"
+                )
+            on_active_session_run = wanted
         with self.db.transaction() as conn:
             other_active_session_runs = self._guard_session_bind_in_tx(
                 conn, session_id, run_id, on_active_session_run
@@ -4270,22 +4326,35 @@ class RpcDispatcher:
         ]
         progress = status_compact["progress_status"]
         p_cls = progress["classification"]
+        gates = {item["step_id"]: item["gate"] for item in progress["potential_candidates"] if "gate" in item}
 
         readiness = status_compact.get("plan_readiness") or {}
         uncovered_criteria = list(readiness.get("uncovered_criteria") or [])
         all_steps_done = bool(wf["steps"]) and all(s["state"] == "done" for s in wf["steps"])
         closeout_due = all_steps_done and not uncovered_criteria and run["status"] == "active"
-        # Rehash only once every step is done: a later whole-tree merge can leave earlier PASSes stale.
+        # run_final: once every step is accepted, one independent whole-tree review must be requested.
+        final_required = final_integration_required(run, wf["steps"])
+        member_steps = [s for s in wf["steps"] if not is_integration_step(s)]
+        # Rehash once every step is done or only awaits completion: a later merge can leave a recorded
+        # integrated PASS stale (closeout would 409 even though the step still reads "PASS, awaiting complete").
         # The monitor bounds the rehash by the hook budget; "pending" keeps the closeout reminder, whose
         # 409 names every stale step, and a later hook delivers the reverify list once it is proven.
         verdict = (
             self.stale_monitor.evaluate(run_id, status_compact["stale_fingerprint"], hook_started=started)
-            if closeout_due
+            if self._closeout_ready(wf["steps"], uncovered_criteria, run)
             else StaleVerdict([], "skipped", None)
         )
         stale_evidence = verdict.entries
         stale_pending = verdict.check == "pending"
-        awaiting_closeout = closeout_due and not stale_evidence
+        final_pending = (
+            final_required
+            and self.workflow.final_integration_problem(run, wf["steps"]) is not None
+            and all(s["state"] == "done" or s["id"] in gates for s in member_steps)
+            and not uncovered_criteria
+            and not stale_evidence
+            and run["status"] == "active"
+        )
+        awaiting_closeout = closeout_due and not stale_evidence and not final_pending
         all_steps_done_with_uncovered = all_steps_done and bool(uncovered_criteria) and run["status"] == "active"
 
         with self.db.read_connection() as conn:
@@ -4338,6 +4407,8 @@ class RpcDispatcher:
         ]
         if all_steps_done_with_uncovered:
             resume_parts.append(f"uncovered_criteria={len(uncovered_criteria)}")
+        if final_pending:
+            resume_parts.append("final_integration=pending(request_final_verify)")
         # Owners/verifiers of stale steps that are stopped/killed: only they make the reverify recovery
         # human-gated. An unrelated stopped member must not silence the stale-evidence Stop block.
         paused_stale_workers: list[str] = []
@@ -4427,7 +4498,7 @@ class RpcDispatcher:
             # All steps done: a stopped member does not gate closeout, nor the reverify of a stale step
             # unless that step's own owner/verifier is the one stopped (then it is a human decision).
             effective_paused_workers = has_paused_workers and not (
-                awaiting_closeout or (bool(stale_evidence) and not paused_stale_workers)
+                awaiting_closeout or final_pending or (bool(stale_evidence) and not paused_stale_workers)
             )
             hard_blocker_classes = {
                 "inactive",
@@ -4447,11 +4518,32 @@ class RpcDispatcher:
             )
             unblocked_actions = [a for a in next_acts if a["source_type"] != "control"]
 
-            gates = {item['step_id']: item['gate'] for item in progress['potential_candidates'] if 'gate' in item}
             actionable_transitions: list[str] = []
+            stale_ids = {e["step_id"] for e in stale_evidence}
+            if final_pending:
+                actionable_transitions.append(
+                    "request_final_verify -> 所有步骤已各自验收通过，收尾前需要一次整轮集成验收："
+                    "workflow_prepare_dispatch(dispatch_action=\"request_final_verify\", verifier=<独立验收者，不是任何步骤的作者>, "
+                    "verifier_task_name=...)，由其 workflow_verifier_turn(scope=\"integrated\") 覆盖全部验收标准，"
+                    "PASS 后 workflow_closeout_run"
+                )
             for step_info in wf["steps"]:
                 st_id = step_info["id"]
                 state = step_info["state"]
+                if st_id in stale_ids:
+                    continue  # named once below with its exact recovery
+                if is_integration_step(step_info):
+                    if not final_pending and state == "integrated_review" and not any(
+                        m["step_id"] == st_id and m["recipient"] == step_info["verifier"] and m["kind"] == "review"
+                        for m in active_inbox_rows
+                    ) and not any(a["recipient"] == step_info["verifier"] for a in invoking_action_rows):
+                        actionable_transitions.append(
+                            f"integrated_review -> {step_info['step_key']}: 整轮集成验收已通过，等待 workflow_closeout_run"
+                            if gates.get(st_id) == "verified" else
+                            f"integrated_review -> {step_info['step_key']}: 等待整轮集成验收 PASS（@{step_info['verifier']}；"
+                            "FAIL 时先修复对应步骤，再 request_final_verify）"
+                        )
+                    continue
                 verifier_name = step_info["verifier"]
                 owner_name = step_info["owner"]
                 has_review_inflight = (
@@ -4486,6 +4578,13 @@ class RpcDispatcher:
                     if gates.get(st_id) == 'verified':
                         actionable_transitions.append(
                             f"integrated_review -> {step_info['step_key']}: 集成验收已通过，等待 complete / workflow_closeout_run"
+                            + ("（证据新鲜度复核中；若 complete 返回 409 stale，按其列表重做集成验收）"
+                               if verdict.check in {"pending", "partial"} else "")
+                        )
+                    elif gates.get(st_id) == 'reused' and step_info["workspace_id"]:
+                        actionable_transitions.append(
+                            f"integrated_review -> {step_info['step_key']}: 已合入，候选 PASS + 合入证明即本步验收，等待 complete"
+                            + ("；全部合入后 request_final_verify 做整轮集成验收" if final_required else " / workflow_closeout_run")
                         )
                     elif gates.get(st_id) == 'reused':
                         actionable_transitions.append(
@@ -4497,17 +4596,36 @@ class RpcDispatcher:
                         )
 
             if stale_evidence:
-                # All steps are done but closeout would 409: name every step to reopen instead of "等待 closeout".
+                # Closeout would 409: name every stale step and its recovery instead of "等待 closeout".
                 # Step keys lead, so the stop reason names them all even when the tail is truncated.
-                targets = "; ".join(
-                    f"{e['step_key']}: step_id=\"{e['step_id']}\", expected_revision={e['revision']}"
-                    for e in stale_evidence
-                )
-                actionable_transitions.append(
+                stale_final = [e for e in stale_evidence if e.get("kind") == "integration"]
+                stale_done = [e for e in stale_evidence if e.get("kind") != "integration" and e["state"] == "done"]
+                stale_review = [e for e in stale_evidence if e.get("kind") != "integration" and e["state"] != "done"]
+                parts: list[str] = []
+                if stale_done:
+                    targets = "; ".join(
+                        f"{e['step_key']}: step_id=\"{e['step_id']}\", expected_revision={e['revision']}"
+                        for e in stale_done
+                    )
+                    parts.append(
+                        "后续合入改动了整树集成范围，其集成 PASS 已过期；逐个 workflow_step_advance(action=\"reverify\")，"
+                        f"再 request_verify 由原验收者重做 scope=\"integrated\" PASS（{targets}）"
+                    )
+                if stale_review:
+                    targets = "; ".join(f"{e['step_key']}: step_id=\"{e['step_id']}\"" for e in stale_review)
+                    parts.append(
+                        "仍在集成验收、尚未 complete 的步骤其已记录的集成 PASS 已过期，complete/closeout 会被拒绝；"
+                        f"不用 reverify，直接 request_verify 由原验收者重做 scope=\"integrated\" PASS（{targets}）"
+                    )
+                if stale_final:
+                    parts.append(
+                        "整轮集成 PASS 之后目录树又有改动，已过期；重新 "
+                        + final_verify_hint(stale_final[0]["verifier"])
+                    )
+                actionable_transitions.insert(
+                    0,
                     f"reverify -> {', '.join(e['step_key'] for e in stale_evidence)}: "
-                    "后续合入改动了整树集成范围，其集成 PASS 已过期；逐个 workflow_step_advance(action=\"reverify\")，"
-                    "再 request_verify 由原验收者重做 scope=\"integrated\" PASS，然后 workflow_closeout_run"
-                    f"（{targets}）"
+                    + "；".join(parts) + "，然后 workflow_closeout_run",
                 )
             elif awaiting_closeout and stale_pending:
                 actionable_transitions.append(
@@ -4589,6 +4707,7 @@ class RpcDispatcher:
             "progress_classification": p_cls,
             "run_status": run["status"],
             "awaiting_closeout": awaiting_closeout,
+            "final_integration_pending": final_pending,
             "stale_evidence": stale_evidence,
             "stuck_steps": stuck_steps,
             "stale_check": verdict.check,
@@ -4597,18 +4716,26 @@ class RpcDispatcher:
             "hook_elapsed_ms": round((time.monotonic() - started) * 1000.0, 3),
         }
 
+    @staticmethod
+    def _closeout_ready(steps: list[dict[str, Any]], uncovered: list[Any], run: dict[str, Any]) -> bool:
+        """Every step done or only awaiting completion, every criterion covered, run active (stale-scan gate)."""
+        return (
+            bool(steps)
+            and all(s["state"] in {"done", "integrated_review"} for s in steps)
+            and not uncovered
+            and run["status"] == "active"
+        )
+
     def _closeout_due(self, run_id: str) -> bool:
-        """Every step done, every criterion covered and the run still active (background-scan gate)."""
+        """Background-scan gate: the same condition the hook uses before it asks the stale monitor."""
         try:
             projection = self.board.hook_projection(run_id)
         except NotFoundError:
             return False
-        steps = projection["workflow"]["steps"]
-        return (
-            bool(steps)
-            and all(s["state"] == "done" for s in steps)
-            and not projection["plan_readiness"]["uncovered_criteria"]
-            and projection["run"]["status"] == "active"
+        return self._closeout_ready(
+            projection["workflow"]["steps"],
+            projection["plan_readiness"]["uncovered_criteria"],
+            projection["run"],
         )
 
     @staticmethod

@@ -17,7 +17,7 @@ _MESSAGE_FIELDS = ("id", "board_seq", "run_id", "sender", "recipient", "key", "k
                    "summary", "body_md", "status", "receipts_json", "recipient_agent_id", "step_id",
                    "step_packet_version", "step_attempt", "step_contract_revision")
 _STEP_FIELDS = ("run_id", "owner", "verifier", "owner_agent_id", "verifier_agent_id",
-                "packet_version", "attempt", "contract_revision", "state")
+                "packet_version", "attempt", "contract_revision", "state", "kind")
 _STEP_SELECT = ",".join(f"s.{name} AS ctx_{name}" for name in _STEP_FIELDS) + """,
     r_step.workflow_version AS ctx_workflow_version,
     o.agent_id AS ctx_current_owner_agent_id,v.agent_id AS ctx_current_verifier_agent_id,
@@ -231,7 +231,18 @@ class InboxStore:
         recipients = {step["ctx_" + role]} if role else {step["ctx_owner"], step["ctx_verifier"]}
         if message["recipient"] not in recipients:
             raise InboxConflictError("Inbox recipient does not match the workflow step role")
-        if step["ctx_workflow_version"] == 5:
+        if step["ctx_kind"] == "integration":
+            # The final integration step has no author: only its independent verifier receives reviews.
+            ver_aid = step["ctx_verifier_agent_id"]
+            cur_ver_aid = step["ctx_current_verifier_agent_id"]
+            if message["kind"] != "review" or message["recipient"] != step["ctx_verifier"]:
+                raise InboxConflictError("The final integration step only accepts review deliveries to its verifier")
+            if ver_aid:
+                if ver_aid != cur_ver_aid:
+                    raise InboxConflictError("Workflow step owner/verifier native binding changed; reconcile or cancel delivery")
+            elif not (pre_spawn and cur_ver_aid is None and step["ctx_current_verifier_pending_path"]):
+                raise InboxConflictError("Workflow step owner/verifier native binding changed; reconcile or cancel delivery")
+        elif step["ctx_workflow_version"] == 5:
             owner_aid = step["ctx_owner_agent_id"]
             ver_aid = step["ctx_verifier_agent_id"]
             cur_owner_aid = step["ctx_current_owner_agent_id"]

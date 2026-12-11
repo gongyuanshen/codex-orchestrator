@@ -37,10 +37,10 @@ On `VERDICT: FAIL`: `workflow_prepare_dispatch(dispatch_action="start_rework")`,
 
 ### Step 6: Merge, integrate & hand off
 
-For each admitted milestone, complete candidate verification and integration before admitting dependents (independent milestones: merge them all first, then run their integrated gates):
+For each admitted milestone, complete candidate verification and integration before admitting dependents (independent milestones: merge them all first):
 1. Candidate PASS → `workspace_merge_preview` → `workspace_merge(workspace_id, strategy="merge")` in order.
-2. Integrated gate `workflow_verifier_turn(phase="prepare"|"record", scope="integrated")`, then `workflow_step_advance(action="complete")`.
+2. `workflow_step_advance(action="complete")` (candidate PASS + merge proof; per-step runs first record `workflow_verifier_turn(scope="integrated")`).
 3. `action="handoff"` → the receiving coordinator confirms `action="ack_handoff"` with the exact `handoff_digest`.
 4. Only then admit the next dependent milestone, retaining all original author workspaces.
 
-Integrated scope is the whole tree, so every later merge makes earlier `done` milestones' integrated PASS stale (`workspace_merge` returns `stale_evidence_warning`). After all milestones are merged, reopen each named one with `workflow_step_advance(action="reverify")` and record a fresh integrated PASS ([recovery](../reference/transfers-and-recovery.md)); once all final integrated gates pass, call `workflow_closeout_run(run_id)`, which runs guarded `workspace_cleanup`, and report leftovers.
+After all milestones are merged and complete, `request_final_verify` has one independent verifier check the whole tree against every criterion (`scope="integrated"`); a later merge never makes an earlier milestone stale (pre-1.0.5 `per_step` runs: [recovery](../reference/transfers-and-recovery.md)). Once it passes, call `workflow_closeout_run(run_id)`, which runs guarded `workspace_cleanup`, and report leftovers.

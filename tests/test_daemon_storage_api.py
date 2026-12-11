@@ -25,6 +25,10 @@ from orchestrator.rpc_handlers import RpcDispatcher
 from orchestrator.verify_runner import collect as collect_verify_receipt
 from orchestrator.workspace_mgr import WORKSPACES_DIRNAME, WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 def _create_merged_snapshot_workspace(
     db: Database,

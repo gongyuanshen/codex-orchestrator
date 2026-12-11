@@ -1,4 +1,4 @@
-# Route A · workflow5 · 1.0.4/schema11
+# Route A · workflow5 · 1.0.5/schema11
 
 Read references on demand:
 
@@ -35,7 +35,7 @@ Read references on demand:
 4. Worker: `workflow_author_turn(phase="accept"|"submit")`; submit after tests with summary/body + `post_board_note`. Max one `inbox_wait`/turn (20000ms default, 25000ms max).
 5. `workflow_prepare_dispatch(dispatch_action="request_verify", step_id, task_name)` → spawn verifier once, later `followup_task` → record call. Verifier: `workflow_verifier_turn(phase="prepare", scope, verification_commands, env_profile)` → run `verify_argv_template` → `workflow_verifier_turn(phase="record", verdict, receipt_files, ...)`.
 6. FAIL: `start_rework` for original author; repair, test, submit, re-verify.
-7. Preview & merge verified workspaces sequentially; same verifier checks integrated tree. Workspace-less current candidate PASS can be reused; stale/reverify needs fresh evidence.
+7. Preview & merge verified workspaces sequentially; `complete` each (candidate PASS + merge proof). Then `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier)`: a non-author verifier checks the whole tree, every criterion, `scope="integrated"`. Old `per_step` runs: [recovery](reference/transfers-and-recovery.md).
 8. `workflow_closeout_run(run_id)` validates gates, completes steps, stops waiting workers and cleans safe merged workspaces. Report still-working members, retained workspaces and unresolved actions, including on archive/failure.
 
 ## Polling, board & MCP discipline

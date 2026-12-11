@@ -27,6 +27,10 @@ from orchestrator.watchdog import StallWatchdog
 from orchestrator.workflow import SETTLED_WORK_PREFIX, WorkflowConflictError, WorkflowService
 from orchestrator.workspace_mgr import WorkspaceManager
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 SESSION = "sess-stuck"
 
 

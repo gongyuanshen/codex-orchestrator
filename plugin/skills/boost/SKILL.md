@@ -34,4 +34,4 @@ Use Route A step 5. Spot-check the diff and test output; post evidence pointers.
 
 ### 5. Merge, Cleanup & Close
 
-Merge all delegated work first; retain original author workspaces. The same verifier then checks `scope="integrated"` (whole tree: a later merge needs `action="reverify"` + fresh capture). After all checks, `workflow_closeout_run` revalidates Solo reuse and runs guarded `workspace_cleanup`. Report leftovers.
+Merge all delegated work first; retain original author workspaces; `complete` merged steps, then `request_final_verify` (one independent verifier, whole tree, `scope="integrated"`). After all checks, `workflow_closeout_run` revalidates Solo reuse and runs guarded `workspace_cleanup`. Report leftovers.

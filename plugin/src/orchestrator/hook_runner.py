@@ -439,6 +439,7 @@ def evaluate_rpc_hook_response_for_stop(
         # All steps done: closeout is due, or stale integrated evidence names steps to reverify first.
         closeout = cls_str == "completed" and run_status == "active" and (
             rpc_result.get("awaiting_closeout") is True or bool(rpc_result.get("stale_evidence"))
+            or rpc_result.get("final_integration_pending") is True
         )
         # A step whose bound agent looks gone (expired heartbeat, or observed idle/ended) with no human-gated
         # blocker: the daemon names it once per stuck episode instead of leaving the run active forever.

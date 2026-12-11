@@ -33,6 +33,10 @@ from test_fix1_stale_evidence import env, stale_run  # noqa: F401  (pytest fixtu
 from test_fix2_stuck_implementing import _expire_heartbeat, _stop, stuck_run  # noqa: F401
 from test_fix3_terminal_members import _fenced_spawn, _reconcile_found, daemon  # noqa: F401
 
+# Pins the pre-1.0.5 per-step integrated gate (run_final has its own tests).
+pytestmark = pytest.mark.usefixtures("per_step_default")
+
+
 
 def _stale_stop(rpc, project: Path) -> dict:
     return rpc("session_hook_check", session_id="sess-stale", event_name="Stop", cwd=str(project),

@@ -204,7 +204,8 @@ def test_projects_runs_and_task_packet_versioning(db: Database, tmp_path: Path) 
     )
     assert run["mode"] == "teamwork"
     assert run["status"] == "active"
-    assert run["metadata"] == {"branch": "main"}
+    # 1.0.5: new runs record the run-level final integration gate.
+    assert run["metadata"] == {"branch": "main", "integration_gate": "run_final"}
 
     # Calling ensure_project on same root returns the same project
     proj = db.ensure_project(repo_dir, is_git=True)
@@ -216,7 +217,7 @@ def test_projects_runs_and_task_packet_versioning(db: Database, tmp_path: Path) 
     db.connect().execute("UPDATE runs SET workflow_version=0 WHERE id=?", (run["id"],))
     updated = db.update_run(run["id"], status="completed", metadata={"passed": True})
     assert updated["status"] == "completed"
-    assert updated["metadata"] == {"passed": True}
+    assert updated["metadata"] == {"passed": True, "integration_gate": "run_final"}  # frozen at creation
 
     # Task packet monotonic versioning per run
     p1 = db.save_task_packet(
