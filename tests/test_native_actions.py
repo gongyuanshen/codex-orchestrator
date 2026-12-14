@@ -61,6 +61,55 @@ def test_human_delivery_blocks_legacy_completion_until_confirmed_even_after_reje
     assert complete()["status"] == "completed"
 
 
+def test_ack_failure_records_manually_handled_human_source_without_replaying(setup):
+    from orchestrator.workflow import WorkflowConflictError, WorkflowService
+
+    db, board, run, _, store = setup
+    rid = run["id"]
+    msg = board.board_post(rid, "human", msg_type="human", summary="@author verify result")
+    item = next(a for a in store.project(rid)["next_actions"] if a["source_type"] == "human")
+    args = {k: item[k] for k in ("run_id", "source_type", "source_id", "recipient", "action_type", "source_digest")}
+    claim = store.update(action="claim", **args)
+    begun = store.update(action="begin", action_id=claim["action_id"], expected_revision=claim["revision"],
+                         claim_token=claim["claim_token"])
+    failed = store.update(action="record", action_id=begun["action_id"], expected_revision=begun["revision"],
+                          claim_token=begun["claim_token"], outcome="failed", evidence_ref="host:result",
+                          evidence_digest="a"*64, result="Host rejected message delivery")
+    with db.read_connection() as conn:
+        with pytest.raises(WorkflowConflictError, match=f"human message #{msg['seq']}"):
+            WorkflowService.require_handled_human_messages(conn, rid)
+    with pytest.raises(NativeActionConflictError, match="original active run"):
+        store.update(action="ack_failure", run_id="different-run", action_id=failed["action_id"],
+                     expected_revision=failed["revision"], reason="Handled manually")
+    store.update(action="ack_failure", run_id=rid, action_id=failed["action_id"],
+                 expected_revision=failed["revision"], reason="Handled the guidance directly without resending")
+    with db.read_connection() as conn:
+        WorkflowService.require_handled_human_messages(conn, rid)
+    assert not any(a["source_type"] == "human" for a in store.project(rid)["next_actions"])
+    with pytest.raises(NativeActionConflictError):
+        store.update(action="claim", **args)
+
+
+def test_legacy_direct_completion_requires_disposition_of_native_failure(setup):
+    from orchestrator.workflow import WorkflowConflictError
+
+    db, _, run, _, store = setup
+    rid = run["id"]
+    with db.transaction() as conn:
+        conn.execute("UPDATE runs SET workflow_version=0 WHERE id=?", (rid,))
+    claim = store.update(action="claim", **claim_args(setup))
+    begun = store.update(action="begin", action_id=claim["action_id"], expected_revision=claim["revision"],
+                         claim_token=claim["claim_token"])
+    failed = store.update(action="record", action_id=begun["action_id"], expected_revision=begun["revision"],
+                          claim_token=begun["claim_token"], outcome="failed", evidence_ref="host:result",
+                          evidence_digest="a"*64, result="Host rejected notice delivery")
+    with pytest.raises(WorkflowConflictError, match=failed["action_id"]):
+        db.update_run(rid, status="completed")
+    store.update(action="ack_failure", run_id=rid, action_id=failed["action_id"],
+                 expected_revision=failed["revision"], reason="Notice no longer needed; confirmed by coordinator")
+    assert db.update_run(rid, status="completed")["status"] == "completed"
+
+
 def test_restart_fences_token_and_unknown_never_replays(setup):
     db,board,run,message,store=setup
     args=claim_args(setup)

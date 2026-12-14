@@ -252,6 +252,7 @@ def _enrich_worker_core(w: dict[str, Any], run: dict[str, Any], ts: float) -> di
 # Small checkpoint keys the Stop/UserPromptSubmit/SessionStart hook (classify_run, stuck-step and
 # stale-fingerprint logic) reads; the giant per-file manifests are never decoded on that path.
 HOOK_CHECKPOINT_KEYS = (
+    "execution_kind",
     "state_entered_at",
     "owner_last_dispatch_at",
     "native_observations",

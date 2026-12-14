@@ -351,9 +351,13 @@ def test_graph_shows_models_helper_spawn_edges_detail_and_toggle():
         ],
       });
 
+      bindEvents();
       renderGraph();
+      assert.ok(!el.graphCanvasHost.innerHTML.includes('data-spawn="1"'));
+      el.graphShowHelpersToggle.checked = true;
+      el.graphShowHelpersToggle.dispatchEvent({ type: 'change' });
       const svgHtml = el.graphCanvasHost.innerHTML;
-      assert.ok(svgHtml.includes('height="62"'), 'Graph node height bumped to 62');
+      assert.ok(svgHtml.includes('height="38"'), 'Small Swarm graphs use Antigravity pill nodes');
       assert.ok(svgHtml.includes('gpt-6.2-sol · ultra'), 'Coordinator node shows run model');
       assert.ok(svgHtml.includes('gpt-6.2-sol · high'), 'Worker node shows worker model');
       assert.ok(svgHtml.includes('gpt-6.1-mini · low'), 'L2 helper node shows helper model');
@@ -378,7 +382,6 @@ def test_graph_shows_models_helper_spawn_edges_detail_and_toggle():
       assert.ok(wDetail.includes('inspect-worker'), 'L1 worker keeps workspace inspector button');
       assert.ok(wDetail.includes('gpt-6.2-sol') && wDetail.includes('th-w1'));
 
-      bindEvents();
       el.graphShowHelpersToggle.checked = false;
       el.graphShowHelpersToggle.dispatchEvent({ type: 'change' });
       assert.equal(state.graphShowHelpers, false);
@@ -585,6 +588,9 @@ def test_xss_escaping_across_all_model_and_subagent_views():
       });
       state.selectedWorkerId = 'w1';
       state.graphSelectedNode = xssPath;
+      state.graphShowHelpers = true;
+      state.activeTab = 'graph';
+      state.swarmGraphView = 'mentions';
       renderRunSidebar();
       renderAll();
       renderCommandPalette();

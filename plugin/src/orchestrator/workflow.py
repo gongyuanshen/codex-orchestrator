@@ -24,7 +24,7 @@ from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.manifest_store import ManifestBlobError, is_ref as is_manifest_ref, same_manifest
 from orchestrator.admission import ownership_scopes, overlap, contains
 from orchestrator.workspace_mgr import WorkspaceManager
-from orchestrator.native_actions import PENDING_HUMAN_SQL
+from orchestrator.native_actions import ACKED_NATIVE_FAILURE_SQL, PENDING_HUMAN_SQL, unresolved_native_failures
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
 
@@ -929,9 +929,10 @@ class WorkflowService:
             artifacts = [dict(row) for row in conn.execute('SELECT a.id,a.digest FROM workflow_artifacts a JOIN workflow_steps s ON a.step_id=s.id WHERE s.run_id=? ORDER BY a.id', (run_id,))]
             verifications = [dict(row) for row in conn.execute('SELECT v.id,v.artifact_id,v.request_digest FROM verification_records v JOIN workflow_steps s ON v.step_id=s.id WHERE s.run_id=? ORDER BY v.id', (run_id,))]
             inbox = [dict(row) for row in conn.execute("SELECT id,status FROM inbox_messages WHERE run_id=? AND kind!='notice' AND status IN ('pending','accepted') ORDER BY id", (run_id,))]
-            actions = [dict(row) for row in conn.execute("""SELECT n.action_id,n.status,n.revision,n.source_digest FROM native_actions n
+            actions = [dict(row) for row in conn.execute(f"""SELECT n.action_id,n.status,n.revision,n.source_digest FROM native_actions n
                 LEFT JOIN inbox_messages m ON n.source_type='inbox' AND m.id=n.source_id
                 WHERE n.run_id=? AND n.status NOT IN ('confirmed','cancelled') AND (m.kind IS NULL OR m.kind!='notice')
+                AND NOT ({ACKED_NATIVE_FAILURE_SQL})
                 ORDER BY n.action_id""", (run_id,))]
         packet = self.db.get_task_packet(run_id)
         step_rows = self._steps_light(run_id) if steps is None else steps
@@ -2541,6 +2542,16 @@ class WorkflowService:
     require_cleanup = require_integrated
 
     @staticmethod
+    def require_resolved_native_failures(conn: sqlite3.Connection, run_id: str) -> None:
+        failures = unresolved_native_failures(conn, run_id)
+        if failures:
+            failed = failures[0]
+            raise WorkflowConflictError(
+                f"Unresolved native failure {failed['action_id']} ({failed['action_type']} for @{failed['recipient']}); "
+                "check the host and record how it was handled with native_action_update(action='ack_failure') before completion"
+            )
+
+    @staticmethod
     def require_handled_human_messages(conn: sqlite3.Connection, run_id: str) -> None:
         msg = conn.execute(PENDING_HUMAN_SQL + " LIMIT 1", (run_id,)).fetchone()
         if msg:
@@ -2555,6 +2566,7 @@ class WorkflowService:
                 (run_id,)).fetchone()
             if native:
                 raise WorkflowConflictError(f"Unsettled native action {native['action_id']} ({native['status']})")
+            self.require_resolved_native_failures(conn, run_id)
             unresolved = [dict(row) for row in conn.execute('''SELECT m.id,m.recipient,m.kind,m.status,m.step_id,
                 s.step_key,s.state,w.status AS worker_status,w.last_heartbeat_at,w.stall_threshold_sec
                 FROM inbox_messages m LEFT JOIN workflow_steps s ON s.id=m.step_id
@@ -2738,7 +2750,8 @@ class WorkflowService:
             steps = [_decode(r) for r in conn.execute('SELECT * FROM workflow_steps WHERE run_id=? ORDER BY created_at', (run_id,))]
             records = [_decode(r) for r in conn.execute('''SELECT v.* FROM verification_records v JOIN workflow_steps s
                 ON s.id=v.step_id WHERE s.run_id=? ORDER BY v.created_at''', (run_id,))]
-            artifacts = [dict(r) for r in conn.execute('''SELECT a.id,a.step_id,a.scope,a.digest,a.created_at,
+            artifacts = [dict(r) for r in conn.execute('''SELECT a.id,a.step_id,a.scope,a.digest,a.created_at,a.contract_revision,
+                CASE WHEN json_valid(a.descriptor_json) THEN json_extract(a.descriptor_json,'$.integrated_generation') END AS integrated_generation,
                 CASE WHEN json_valid(a.descriptor_json) THEN json_type(a.descriptor_json,'$.verification_manifest') ELSE NULL END AS _has_vm,
                 CASE WHEN json_valid(a.descriptor_json) THEN json_array_length(a.descriptor_json,'$.verification_manifest.commands') ELSE NULL END AS _vm_cmd_count
                 FROM workflow_artifacts a

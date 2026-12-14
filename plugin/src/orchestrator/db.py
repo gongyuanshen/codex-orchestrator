@@ -1560,6 +1560,7 @@ class Database:
                 WorkflowService(self).require_completion(run_id)
         elif new_status == "completed":
             from orchestrator.workflow import WorkflowService
+            WorkflowService.require_resolved_native_failures(conn, run_id)
             WorkflowService.require_handled_human_messages(conn, run_id)
         new_title = title if title is not None else existing["title"]
         new_meta = (

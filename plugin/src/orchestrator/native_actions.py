@@ -9,12 +9,21 @@ from orchestrator.manifest_store import dump_checkpoint
 from orchestrator.inbox import InboxStore, InboxConflictError
 
 # In-flight messages are suppressed separately by the projection; they still block completion.
-PENDING_HUMAN_SQL = """SELECT seq AS source_id, mentions_json, summary, body_md
+ACKED_NATIVE_FAILURE_SQL = "json_extract(n.history_json, '$[#-1].operation') IS 'ack_failure'"
+PENDING_HUMAN_SQL = f"""SELECT seq AS source_id, mentions_json, summary, body_md
     FROM board_messages WHERE run_id=?1 AND msg_type='human' AND sender='human'
     AND CAST(seq AS TEXT) NOT IN (
-        SELECT source_id FROM native_actions WHERE run_id=?1 AND source_type='human'
-        AND status IN ('confirmed', 'cancelled'))
+        SELECT source_id FROM native_actions n WHERE run_id=?1 AND source_type='human'
+        AND (status IN ('confirmed', 'cancelled') OR ({ACKED_NATIVE_FAILURE_SQL})))
     ORDER BY seq"""
+
+
+def unresolved_native_failures(conn, run_id):
+    return [dict(row) for row in conn.execute(f"""
+        SELECT action_id, action_type, source_type, source_id, recipient, status, revision, updated_at
+        FROM native_actions n WHERE run_id=? AND status='failed' AND outcome='failed'
+        AND NOT ({ACKED_NATIVE_FAILURE_SQL}) ORDER BY updated_at,action_id
+    """, (run_id,))]
 
 
 class NativeActionConflictError(InboxConflictError):
@@ -162,11 +171,37 @@ class NativeActionStore:
             return self._update_group(**arguments)
         if action == 'dismiss_clarification':
             return self._dismiss_clarification_from_update(**arguments)
+        if action == 'ack_failure':
+            return self._ack_failure(**arguments)
         # Commit any lease fence before surfacing the rejected stale claim.
         result = self._update_transaction(**arguments)
         if result is None:
             raise NativeActionConflictError('Native lease expired; claim is fenced for reconciliation')
         return result
+
+    def _ack_failure(self, *, action, run_id=None, action_id=None, expected_revision=None, reason=None,
+                     cancel=False, **extra):
+        if extra or cancel:
+            raise ValueError('ack_failure only accepts run_id, action_id, expected_revision and reason')
+        if not all(isinstance(value, str) and value.strip() for value in (run_id, action_id, reason)):
+            raise ValueError('ack_failure requires run_id, action_id and a non-empty reason')
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError('ack_failure requires expected_revision')
+        with self.db.transaction() as conn:
+            row = self.get(action_id)
+            if row['run_id'] != run_id or self.db.get_run(run_id)['status'] != 'active':
+                raise NativeActionConflictError('ack_failure requires the original active run')
+            if expected_revision != row['revision']:
+                raise NativeActionConflictError('Stale native action revision')
+            if (row['status'] != 'failed' or row['outcome'] != 'failed'
+                    or row['history'][-1]['operation'] == action):
+                raise NativeActionConflictError('Native action is not an unresolved definitive failure')
+            # Disposition is not a host receipt; keep the failed outcome and original evidence.
+            now = time.time()
+            history = row['history'] + [dict(operation=action, reason=reason.strip(), at=now)]
+            conn.execute('UPDATE native_actions SET revision=revision+1,history_json=?,updated_at=? WHERE action_id=?',
+                         (json.dumps(history, ensure_ascii=False), now, action_id))
+            return self.get(action_id)
 
     def _dismiss_clarification_from_update(
         self,

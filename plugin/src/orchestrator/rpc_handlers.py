@@ -23,7 +23,7 @@ from typing import Any
 from orchestrator import codex_bridge, host_features
 from orchestrator.artifacts import capture_content, digest as artifact_digest
 from orchestrator.board import BoardService, _strip_artifact_manifests, _strip_step_manifests
-from orchestrator.native_actions import NativeActionStore, digest as native_digest
+from orchestrator.native_actions import NativeActionStore, digest as native_digest, unresolved_native_failures
 from orchestrator.stale_monitor import COMPLETE_CHECKS, StaleEvidenceMonitor, StaleVerdict
 from orchestrator.inbox import INBOX_TOOL_DEFINITIONS, InboxConflictError, InboxStore
 from orchestrator.workflow import (
@@ -702,9 +702,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 TOOL_DEFINITIONS.append({
     "name": "native_action_update",
-    "description": "Root-coordinator native handoff ledger; never invokes host tools or acknowledges business work.",
+    "description": "Root-coordinator native handoff ledger; never invokes host tools or acknowledges business work. ack_failure records a handled definitive failure: run_id, action_id, expected_revision and reason.",
     "inputSchema": {"type": "object", "properties": {
-        "action": {"type": "string", "enum": ["claim", "begin", "record", "reconcile", "claim_group", "begin_group", "record_group", "reconcile_group", "dismiss_clarification"]},
+        "action": {"type": "string", "enum": ["claim", "begin", "record", "reconcile", "claim_group", "begin_group", "record_group", "reconcile_group", "dismiss_clarification", "ack_failure"]},
         "group_id": {"type": "string"},
         "members": {"type": "array", "minItems": 1, "items": {"type": "object"}},
         **{key: {"type": "string"} for key in ("run_id", "source_id", "recipient", "action_id", "claim_token", "source_digest", "evidence_ref", "evidence_digest", "result", "agent_id", "reason")},
@@ -2330,7 +2330,11 @@ class RpcDispatcher:
                 "WHERE run_id=? AND status IN ('claimed','invoking','needs_reconciliation') ORDER BY updated_at",
                 (run_id,),
             )]
+            actions.extend(unresolved_native_failures(conn, run_id))
         for action in actions:
+            if action["status"] == "failed":
+                action["guidance"] = "Definitive native failure without a recorded coordinator disposition; never replay it automatically."
+                continue
             action["guidance"] = (
                 "Observe the host first (list_agents for spawn_agent), then native_action_update(action='reconcile') "
                 "with that observation; never replay. If the original session can no longer be observed, leave it "
@@ -4331,7 +4335,8 @@ class RpcDispatcher:
         readiness = status_compact.get("plan_readiness") or {}
         uncovered_criteria = list(readiness.get("uncovered_criteria") or [])
         all_steps_done = bool(wf["steps"]) and all(s["state"] == "done" for s in wf["steps"])
-        closeout_due = all_steps_done and not uncovered_criteria and run["status"] == "active"
+        native_failures = [item for item in progress["blockers"] if item["kind"] == "native_failure"]
+        closeout_due = all_steps_done and not uncovered_criteria and not native_failures and run["status"] == "active"
         # run_final: once every step is accepted, one independent whole-tree review must be requested.
         final_required = final_integration_required(run, wf["steps"])
         member_steps = [s for s in wf["steps"] if not is_integration_step(s)]
@@ -4448,6 +4453,9 @@ class RpcDispatcher:
             )
         if native.get("needs_reconciliation_count"):
             resume_parts.append(f"needs_reconciliation={native['needs_reconciliation_count']}")
+        if native_failures:
+            first = native_failures[0]
+            resume_parts.append(f"native_failure({len(native_failures)})={first['action_id']}@{first['recipient']}(check host; then ack_failure)")
         resume_text = " | ".join(resume_parts)
         if len(resume_text) > 800:
             resume_text = resume_text[:797] + "..."

@@ -21,6 +21,7 @@ from orchestrator.config import Settings
 from orchestrator.daemon import _map_exception_to_response
 from orchestrator.db import Database
 from orchestrator.hook_runner import evaluate_rpc_hook_response_for_stop
+from orchestrator.native_actions import NativeActionConflictError
 from orchestrator.rpc_handlers import EventBus, RpcDispatcher
 from orchestrator.verify_runner import collect
 from orchestrator.workflow import (
@@ -47,7 +48,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         mgr = WorkspaceManager(db, settings)
         dispatcher = RpcDispatcher(db, board, mgr, EventBus())
 
-        def rpc(tool: str, **kwargs: Any) -> dict[str, Any]:
+        def rpc(tool: str, /, **kwargs: Any) -> dict[str, Any]:
             return dispatcher.dispatch(tool, dispatcher.validate_arguments(tool, kwargs))
 
         yield project, db, rpc
@@ -254,6 +255,75 @@ def test_merges_never_stale_earlier_steps_and_one_final_review_closes_the_run(en
     assert result["run"]["status"] == "completed"
     assert result["advanced_steps"] == [final["id"]]
     assert {s["state"] for s in WorkflowService(db)._steps(rid)} == {"done"}
+
+
+@pytest.mark.parametrize("finish", ["completed", "archived"])
+def test_terminal_native_control_failure_requires_explicit_disposition(env, tmp_path, finish):
+    project, db, rpc = env
+    rid, _, _ = _two_step_run(env, tmp_path, "sess-native-failure")
+    req = _request_final(rpc, rid)
+    _turn(rpc, tmp_path, rid, req["step"]["id"], req["message_id"], scope="integrated",
+          commands=_final_commands(project, "native-failure"), tag="native-failure")
+    if finish == "archived":
+        assert _complete(rpc, db, req["step"]["id"])["state"] == "done"
+
+    worker = db.get_worker_by_name(rid, "coder_1")
+    control = db.request_worker_control(worker["id"], "stopped")
+    item = next(a for a in rpc("board_status", run_id=rid)["native_actions"]["next_actions"]
+                if a["source_id"] == control["id"])
+    claim = rpc("native_action_update", action="claim", **{key: item[key] for key in
+                ("run_id", "source_type", "source_id", "recipient", "action_type", "source_digest")})
+    begun = rpc("native_action_update", action="begin", action_id=claim["action_id"],
+                expected_revision=claim["revision"], claim_token=claim["claim_token"])
+    failed = rpc("native_action_record_call", run_id=rid, action_id=begun["action_id"],
+                 expected_revision=begun["revision"], claim_token=begun["claim_token"],
+                 outcome="failed", raw_response={"fixture": "host stop failed"})
+    rpc("worker_control_ack", request_id=control["id"], outcome="failed", result="Host stop failed")
+
+    snapshot = rpc("board_status", run_id=rid, compact=True)
+    progress = snapshot["progress_status"]
+    assert progress["classification"] == "user_decision"
+    assert any(b["kind"] == "native_failure" and b["action_id"] == failed["action_id"]
+               for b in progress["blockers"])
+    assert failed["action_id"] in {a["action_id"] for a in snapshot["resume_context"]["unresolved"]["native_actions"]}
+    for tool, extra in (("workflow_closeout_run", {}), ("run_update", {"status": "completed"})):
+        with pytest.raises(WorkflowConflictError, match=failed["action_id"]) as info:
+            rpc(tool, run_id=rid, **extra)
+        assert _map_exception_to_response(info.value).status_code == 409
+    assert db.get_run(rid)["status"] == "active"
+    if finish == "archived":
+        hook = rpc("session_hook_check", session_id="sess-native-failure", event_name="Stop",
+                   cwd=str(project), mark_stop_blocked=False)
+        assert not hook["awaiting_closeout"]
+        assert not hook["should_block_stop"]
+        assert failed["action_id"] in hook["resume_context"]
+        archived = rpc("run_update", run_id=rid, status="archived", reason="Leave the failure for review")
+        assert failed["action_id"] in {a["action_id"] for a in archived["residuals"]["native_actions"]}
+        return
+
+    assert WorkflowService(db).get_step(req["step"]["id"])["state"] == "integrated_review"
+    resolve = {"run_id": rid, "action_id": failed["action_id"], "action": "ack_failure"}
+    with pytest.raises(ValueError, match="reason"):
+        rpc("native_action_update", **resolve, expected_revision=failed["revision"], reason=" ")
+    with pytest.raises(NativeActionConflictError, match="revision"):
+        rpc("native_action_update", **resolve, expected_revision=failed["revision"] - 1, reason="Reviewed")
+    resolved = rpc("tool_advanced", tool="native_action_update",
+                   arguments={**resolve, "expected_revision": failed["revision"],
+                              "reason": "Checked host; original agent has already ended"})
+    assert resolved["status"] == resolved["outcome"] == "failed"
+    assert resolved["evidence_digest"] == failed["evidence_digest"]
+    assert resolved["history"][:-1] == failed["history"]
+    assert resolved["history"][-1]["operation"] == "ack_failure"
+    assert resolved["history"][-1]["reason"] == "Checked host; original agent has already ended"
+    assert db.get_worker_by_name(rid, "coder_1")["status"] == worker["status"]
+    with pytest.raises(NativeActionConflictError, match="not an unresolved definitive failure"):
+        rpc("native_action_update", **resolve, expected_revision=resolved["revision"], reason="Already handled")
+    after = rpc("board_status", run_id=rid, compact=True)
+    assert not any(b["kind"] == "native_failure" for b in after["progress_status"]["blockers"])
+    assert not after["resume_context"]["unresolved"]["native_actions"]
+    closed = rpc("workflow_closeout_run", run_id=rid)
+    assert closed["run"]["status"] == "completed"
+    assert closed["residuals"]["native_actions"] == []
 
 
 def test_steps_may_skip_complete_before_the_final_review(env, tmp_path):

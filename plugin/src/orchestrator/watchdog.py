@@ -29,7 +29,7 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
     ``precomputed_workers`` is list_workers(run_id=run_id).
     """
     from orchestrator.db import NotFoundError
-    from orchestrator.native_actions import NativeActionStore
+    from orchestrator.native_actions import NativeActionStore, unresolved_native_failures
     from orchestrator.workflow import WorkflowService
 
     run = db.get_run(run_id)
@@ -48,7 +48,7 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
     readiness = precomputed_readiness if precomputed_readiness is not None else flow.plan_readiness(run_id)
     with db.read_connection() as conn:
         outstanding_inbox = [dict(row) for row in conn.execute("SELECT id,status,step_id FROM inbox_messages WHERE run_id=? AND kind!='notice' AND status IN ('pending','accepted')", (run_id,))]
-        failed_native = [dict(row) for row in conn.execute("SELECT action_id,source_type,source_id,recipient FROM native_actions WHERE run_id=? AND status='failed' AND outcome='failed'", (run_id,))]
+        failed_native = unresolved_native_failures(conn, run_id)
         native_wakes = [dict(row) for row in conn.execute("SELECT recipient,snapshot_json,history_json FROM native_actions WHERE run_id=? AND source_type!='control' AND status IN ('invoking','confirmed')", (run_id,))]
         control_pending = conn.execute("SELECT count(*) FROM worker_controls WHERE run_id=? AND status='pending'", (run_id,)).fetchone()[0]
     wake_epochs = {}
@@ -68,7 +68,7 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
         blockers.append(dict(kind=kind, reason=reason, **context))
 
     for item in failed_native:
-        block('native_failure', 'Native invocation definitively failed; original coordinator must decide, not automatically replay', **item)
+        block('native_failure', "Native invocation definitively failed; check the host and record the coordinator's disposition with ack_failure, never replay", **item)
     for item in native['needs_reconciliation']:
         block('reconcile_native', 'Inspect the original native call; never automatically replay',
               action_id=item['action_id'], revision=item['revision'], recipient=item['recipient'])
@@ -140,7 +140,7 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
             if gate:
                 potential.append(dict(kind='workflow_gate_required', step_id=step['id'], state=state, gate=gate))
                 continue
-        if state in {'rework', 'ready_to_merge', 'handoff'}:
+        if state in {'ready_to_merge', 'handoff'}:
             potential.append(dict(kind='workflow_gate_required', step_id=step['id'], state=state))
             continue
         observation = checkpoint.get('native_observations', {}).get(worker['agent_id'])
@@ -149,6 +149,10 @@ def classify_run(db: Database, run_id: str, *, now: float | None = None,
         current = observation is not None and observation['observed_at'] >= after and ts - observation['observed_at'] <= worker['stall_threshold_sec']
         if current and observation['state'] == 'ended':
             block('user_decision', 'Original native agent ended; replacement requires a decision', worker=worker['name'], **identity)
+        elif state == 'rework':
+            potential.append(dict(kind='workflow_gate_required', step_id=step['id'], state=state,
+                                  step_key=step['step_key'], owner=worker['name'],
+                                  execution_kind=checkpoint.get('execution_kind', 'native')))
         elif current and observation['state'] in {'idle', 'interrupted'}:
             block('idle_incomplete', 'Observed native agent is not progressing its incomplete step', worker=worker['name'], **identity)
         elif not current and worker['status'] == 'working' and ts - worker['last_heartbeat_at'] > worker['stall_threshold_sec']:

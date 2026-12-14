@@ -101,6 +101,25 @@ def test_reconciliation_and_exhausted_rework_are_distinct(case):
     assert watchdog.classify_run(db, run['id'])['classification'] == 'user_decision'
 
 
+def test_rework_is_advisory_unless_the_original_agent_is_observed_ended(case):
+    db, _, run, step = case
+    observed = time.time()
+    for state in ('idle', 'ended'):
+        set_step(case, state='rework', checkpoint={'owner_last_dispatch_at': observed - 1,
+            'native_observations': {'/root/author': {'agent_id': '/root/author', 'state': state,
+                'observed_at': observed, 'evidence': 'Native host observation'}}})
+        facts = watchdog.classify_run(db, run['id'], now=observed)
+        assert not facts['executable_candidates']
+        if state == 'idle':
+            candidate = dict(kind='workflow_gate_required', step_id=step['id'], state='rework',
+                             step_key='one', owner='author', execution_kind='native')
+            assert candidate in facts['potential_candidates']
+            assert candidate in BoardService(db).hook_projection(run['id'])['progress_status']['potential_candidates']
+        else:
+            assert facts['classification'] == 'user_decision'
+            assert not facts['potential_candidates']
+
+
 def test_current_idle_observation_reports_true_no_progress(case):
     db, _, run, _ = case
     observed = time.time()

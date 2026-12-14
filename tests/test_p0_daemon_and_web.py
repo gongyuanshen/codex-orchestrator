@@ -7,6 +7,7 @@ import json
 import subprocess
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -337,6 +338,251 @@ def test_api_sessions_sorts_runs_before_sorting_sessions(
         assert [r["id"] for r in sessions[0]["runs"]] == [r_a2["id"], r_a1["id"]]
 
 
+def _dashboard_rpc(client: TestClient, tool: str, /, **arguments):
+    response = client.post("/api/rpc", json={"tool": tool, "arguments": arguments})
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+def test_swarm_snapshot_tracks_real_rework_and_separate_final_gate(tmp_path):
+    from test_v105_run_final_gate import (
+        _check, _complete, _deliver_and_merge, _record_native, _request_final, _turn, _verify_step,
+    )
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "alpha.txt").write_text("alpha baseline", encoding="utf-8")
+    (project / "beta.txt").write_text("beta baseline", encoding="utf-8")
+    _, app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        db = app.state.db
+
+        rpc = partial(_dashboard_rpc, client)
+
+        rid = rpc("run_create", mode="swarm", title="Release", project_root=str(project))["id"]
+
+        def snapshot():
+            response = client.get(f"/api/runs/{rid}/snapshot")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        assert snapshot()["task_packet"] is None
+        rpc("task_packet_save", run_id=rid, title="Release", goal="Deliver Alpha and Beta",
+            file_ownership={"alpha": ["alpha.txt"], "beta": ["beta.txt"]},
+            acceptance_criteria=["AC-A", "AC-B"])
+        alpha, _ = _deliver_and_merge(rpc, tmp_path, rid, key="alpha", owner="alpha",
+                                      verifier="reviewer_a", criterion="AC-A", filename="alpha.txt",
+                                      content="alpha accepted")
+        _complete(rpc, db, alpha["id"])
+
+        beta = rpc("workflow_prepare_dispatch", run_id=rid, create_workspace=True, copy_env=False,
+                   owner="beta", task_name="beta", verifier="reviewer_b", verifier_task_name="reviewer_b",
+                   step_key="beta", criteria=["AC-B"], instruction="Deliver Beta")
+        sid, workspace = beta["step"]["id"], beta["workspace"]
+        # This is the persisted host boundary; the actual verifier subprocess and merges are not stubbed.
+        _record_native(rpc, rid, beta)
+        rpc("workflow_author_turn", run_id=rid, step_id=sid, message_id=beta["message_id"], phase="accept")
+        cwd = Path(workspace["path"])
+        (cwd / "beta.txt").write_text("beta broken", encoding="utf-8")
+        rpc("workflow_author_turn", run_id=rid, step_id=sid, message_id=beta["message_id"], phase="submit",
+            summary="First Beta delivery")
+        review = rpc("workflow_prepare_dispatch", run_id=rid, step_id=sid, dispatch_action="request_verify",
+                     task_name="reviewer_b", instruction="Review Beta")
+        _record_native(rpc, rid, review)
+        before = snapshot()
+        assert before["run"]["status"] == "active"
+        assert before["task_packet"]["goal"] == "Deliver Alpha and Beta"
+        assert {s["state"] for s in before["workflow"]["steps"]} == {"done", "candidate_review"}
+        failed = _turn(rpc, tmp_path, rid, sid, review["message_id"], scope="candidate",
+                       commands=[_check("AC-B", "beta.txt", "beta repaired", cwd, "beta-fail")],
+                       verdict="FAIL", tag="beta-fail")
+        fail_id = failed["verification"]["id"]
+        facts = snapshot()
+        step = next(s for s in facts["workflow"]["steps"] if s["id"] == sid)
+        assert (step["state"], step["owner"], step["owner_agent_id"], step["attempt"]) == (
+            "rework", "beta", "/root/beta", 0,
+        )
+        assert any(c["step_id"] == sid and c["state"] == "rework" and c["owner"] == "beta"
+                   for c in facts["progress_status"]["potential_candidates"])
+        fail_record = next(v for v in facts["workflow"]["verifications"] if v["id"] == fail_id)
+        assert (fail_record["step_id"], fail_record["attempt"], fail_record["verdict"]) == (sid, 0, "FAIL")
+        assert any(a["id"] == fail_record["artifact_id"] and a["step_id"] == sid and a["scope"] == "candidate"
+                   for a in facts["workflow"]["artifacts"])
+
+        rework = rpc("workflow_prepare_dispatch", run_id=rid, step_id=sid, dispatch_action="start_rework",
+                     instruction="Repair Beta", observation={"state": "idle", "evidence": "Test host observation"})
+        assert rework["action_type"] == "followup_task" and rework["target_agent_path"] == "/root/beta"
+        _record_native(rpc, rid, rework)
+        rpc("workflow_author_turn", run_id=rid, step_id=sid, message_id=rework["message_id"], phase="accept")
+        (cwd / "beta.txt").write_text("beta repaired", encoding="utf-8")
+        rpc("workflow_author_turn", run_id=rid, step_id=sid, message_id=rework["message_id"], phase="submit",
+            summary="Same author repaired Beta")
+        passed = _verify_step(rpc, tmp_path, rid, sid, scope="candidate", cwd=cwd, verifier="reviewer_b",
+                              criterion="AC-B", filename="beta.txt", expected="beta repaired", tag="beta-pass")
+        candidate_pass = snapshot()
+        assert candidate_pass["run"]["status"] == "active"
+        assert next(s for s in candidate_pass["workflow"]["steps"] if s["id"] == sid)["state"] == "ready_to_merge"
+        assert (passed["verification"]["attempt"], passed["verification"]["verdict"]) == (1, "PASS")
+        assert {(v["id"], v["attempt"], v["verdict"]) for v in candidate_pass["workflow"]["verifications"]
+                if v["step_id"] == sid} == {(fail_id, 0, "FAIL"), (passed["verification"]["id"], 1, "PASS")}
+
+        assert rpc("workspace_merge", workspace_id=workspace["id"])["merged"]
+        _complete(rpc, db, sid)
+        business_done = snapshot()
+        assert {(s["id"], s["state"]) for s in business_done["workflow"]["steps"]} == {
+            (alpha["id"], "done"), (sid, "done"),
+        }
+        assert business_done["run"]["metadata"]["integration_gate"] == "run_final"
+        assert business_done["run"]["status"] == "active"
+        blocked = client.post("/api/rpc", json={"tool": "workflow_closeout_run", "arguments": {"run_id": rid}})
+        assert blocked.status_code == 409 and "request_final_verify" in blocked.text
+
+        final = _request_final(rpc, rid, verifier="reviewer_a")
+        final_id = final["step"]["id"]
+        final_step = next(s for s in snapshot()["workflow"]["steps"] if s["id"] == final_id)
+        assert final_step["kind"] == "integration" and final_step["state"] == "integrated_review"
+        assert set(final_step["dependencies"]) == {alpha["id"], sid}
+        result = _turn(rpc, tmp_path, rid, final_id, final["message_id"], scope="integrated",
+                       commands=[_check("AC-A", "alpha.txt", "alpha accepted", project, "integrated"),
+                                 _check("AC-B", "beta.txt", "beta repaired", project, "integrated")],
+                       tag="integrated")
+        integrated = snapshot()
+        assert any(v["id"] == result["verification"]["id"] and v["step_id"] == final_id and v["verdict"] == "PASS"
+                   for v in integrated["workflow"]["verifications"])
+        assert integrated["run"]["status"] == "active"
+        assert rpc("workflow_closeout_run", run_id=rid)["run"]["status"] == "completed"
+        closed = snapshot()
+        assert closed["run"]["status"] == "completed"
+        assert {s["state"] for s in closed["workflow"]["steps"]} == {"done"}
+
+
+def test_swarm_snapshot_and_archive_keep_native_stop_failure_evidence(tmp_path):
+    _, app = _make_app(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    with TestClient(app) as client:
+        db = app.state.db
+
+        rpc = partial(_dashboard_rpc, client)
+
+        rid = rpc("run_create", mode="swarm", title="Failed Stop", project_root=str(project))["id"]
+        rpc("task_packet_save", run_id=rid, title="Failed Stop", goal="Observe closeout", acceptance_criteria=["AC"])
+        worker = db.upsert_worker(rid, "beta", role="coder", status="working", agent_id="/root/beta")
+        control = db.request_worker_control(worker["id"], "stopped")
+        item = next(a for a in rpc("board_status", run_id=rid)["native_actions"]["next_actions"]
+                    if a["source_id"] == control["id"])
+        claim = rpc("native_action_update", action="claim", **{key: item[key] for key in
+                    ("run_id", "source_type", "source_id", "recipient", "action_type", "source_digest")})
+        begun = rpc("native_action_update", action="begin", action_id=claim["action_id"],
+                    expected_revision=claim["revision"], claim_token=claim["claim_token"])
+        failure = rpc("native_action_record_call", run_id=rid, action_id=begun["action_id"], outcome="failed",
+                      expected_revision=begun["revision"], claim_token=claim["claim_token"],
+                      raw_response={"error": "Host stop failed"})
+        rpc("worker_control_ack", request_id=control["id"], outcome="failed", result="Host stop failed")
+
+        def assert_snapshot(status):
+            response = client.get(f"/api/runs/{rid}/snapshot")
+            assert response.status_code == 200, response.text
+            snap = response.json()
+            assert snap["run"]["status"] == status
+            assert any(b["kind"] == "native_failure" and b["action_id"] == failure["action_id"]
+                       and b["recipient"] == "beta" for b in snap["progress_status"]["blockers"])
+            assert any(a["action_id"] == failure["action_id"]
+                       for a in snap["resume_context"]["unresolved"]["native_actions"])
+
+        assert_snapshot("active")
+        blocked = client.post("/api/rpc", json={"tool": "workflow_closeout_run", "arguments": {"run_id": rid}})
+        assert blocked.status_code == 409 and failure["action_id"] in blocked.text
+        archive = client.post(f"/api/runs/{rid}/status", json={"status": "archived", "confirm": True})
+        assert archive.status_code == 200, archive.text
+        assert failure["action_id"] in {a["action_id"] for a in archive.json()["residuals"]["native_actions"]}
+        assert_snapshot("archived")
+
+
+def test_swarm_snapshot_separates_waiting_dependency_and_host_observation(tmp_path):
+    from test_v105_run_final_gate import _record_native
+
+    project = tmp_path / "project"
+    project.mkdir()
+    _, app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        db = app.state.db
+        rpc = partial(_dashboard_rpc, client)
+        rid = rpc("run_create", mode="swarm", title="Release", project_root=str(project))["id"]
+
+        def snapshot():
+            response = client.get(f"/api/runs/{rid}/snapshot")
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        rpc("task_packet_save", run_id=rid, title="Release", goal="Release sequentially",
+            file_ownership={"alpha": ["alpha.txt"], "beta": ["beta.txt"]},
+            acceptance_criteria=["AC-A", "AC-B"])
+        alpha = rpc("workflow_prepare_dispatch", run_id=rid, create_workspace=True, copy_env=False,
+                    owner="alpha", task_name="alpha", verifier="reviewer", verifier_task_name="reviewer",
+                    step_key="alpha", criteria=["AC-A"], instruction="Deliver Alpha")
+        aid = alpha["step"]["id"]
+        _record_native(rpc, rid, alpha)
+        accepted = rpc("workflow_author_turn", run_id=rid, step_id=aid, message_id=alpha["message_id"], phase="accept")
+        beta = rpc("worker_register", run_id=rid, name="beta", role="coder", task_name="beta")
+        waiting = snapshot()
+        assert waiting["progress_status"]["classification"] == "normal_wait"
+        assert next(w for w in waiting["workers"] if w["id"] == beta["id"])["status"] == "waiting"
+        assert not waiting["stalled_workers"]
+
+        dependent = rpc("workflow_step_save", run_id=rid, step_key="beta", owner="beta", verifier="reviewer",
+                        criteria=["AC-B"], dependencies=[aid])
+        facts = snapshot()["progress_status"]
+        assert facts["classification"] == "dependency_wait"
+        assert facts["dependency_waits"] == [{"step_id": dependent["id"], "dependencies": [aid]}]
+        assert not facts["blockers"]
+
+        with db.transaction() as conn:
+            conn.execute("UPDATE workers SET last_heartbeat_at=1 WHERE run_id=? AND name='alpha'", (rid,))
+        expired = snapshot()
+        facts = expired["progress_status"]
+        assert facts["classification"] == "host_unknown"
+        assert [b["kind"] for b in facts["blockers"]] == ["observe_host"]
+        assert next(w for w in expired["workers"] if w["name"] == "alpha")["status"] == "working"
+
+        rpc("workflow_step_advance", step_id=aid, action="observe", expected_revision=accepted["step"]["revision"],
+            observation={"agent_id": "/root/alpha", "state": "ended", "observed_at": time.time(),
+                         "evidence": "Test host ended observation"})
+        ended = snapshot()
+        facts = ended["progress_status"]
+        assert facts["classification"] == "user_decision"
+        assert [(b["kind"], b["step_id"], b["worker"]) for b in facts["blockers"]] == [
+            ("user_decision", aid, "alpha"),
+        ]
+        assert not facts["executable_candidates"]
+
+
+def test_swarm_snapshot_message_cap_preserves_global_sequence_gaps_and_reader_cursor(tmp_path):
+    _, app = _make_app(tmp_path)
+    with TestClient(app) as client:
+        db = app.state.db
+        rid = db.create_run(mode="swarm", title="Large board", project_root=tmp_path)["id"]
+        other = db.create_run(mode="swarm", title="Other board", project_root=tmp_path)["id"]
+        first = app.state.board.board_post(rid, "alpha", "First @beta")["seq"]
+        foreign = app.state.board.board_post(other, "other", "Other run only")["seq"]
+        db.set_read_cursor(rid, "coordinator", last_seq=first)
+        # Bulk fixture rows exercise the real cap without paying for 10,000 separate write commits.
+        with db.transaction() as conn:
+            conn.executemany("INSERT INTO board_messages(run_id,sender,summary,created_at) VALUES (?,?,?,?)",
+                             ((rid, "alpha", f"Message {n}", time.time()) for n in range(10000)))
+        response = client.get(f"/api/runs/{rid}/snapshot")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        loaded = data["messages"]
+        assert len(loaded) == 10000 and loaded[0]["seq"] == first
+        assert loaded[1]["seq"] == foreign + 1
+        assert all(message["run_id"] == rid for message in loaded)
+        assert loaded[-1]["summary"] == "Message 9998"
+        assert data["latest_seq"] > loaded[-1]["seq"]
+        assert db.get_board_message(data["latest_seq"])["summary"] == "Message 9999"
+        assert db.get_read_cursor(rid, "coordinator") == first
+
+
 # ---------------------------------------------------------------------------
 # B8: POST /api/workspaces/{id}/cleanup strips snapshot manifests (HTTP & SSE)
 # ---------------------------------------------------------------------------
@@ -546,6 +792,8 @@ def test_b11_stall_hint_sse_listener_refreshes_ui_live() -> None:
 
       const classification = {
         classification: 'host_unknown',
+        incomplete: true,
+        potential_candidates: [],
         coordinator_required: true,
         blockers: [{ kind: 'observe_host', reason: 'Heartbeat expired for coder-1' }],
       };

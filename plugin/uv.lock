@@ -690,7 +690,7 @@ wheels = [
 
 [[package]]
 name = "tri-orchestrator"
-version = "1.0.5"
+version = "1.0.6"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

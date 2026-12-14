@@ -95,14 +95,24 @@
       </select>
     </div>
 
-    <!-- Single-Line Unified Topbar (replaces stacked mode-bar + topbar) -->
-    <header class="topbar" role="banner">
+    <!-- Single-Line Unified Topbar & Four-Edge Auto-Hide Triggers -->
+    <button id="swarmTopEdge" class="swarm-edge swarm-edge-top hidden" type="button" aria-label="展开顶部工具栏" aria-controls="dashboardTopbar" aria-expanded="false"><span aria-hidden="true"></span></button>
+    <button id="swarmLeftEdge" class="swarm-edge swarm-edge-left hidden" type="button" aria-label="展开项目与会话侧栏" aria-controls="contextSidebar" aria-expanded="false"><span aria-hidden="true"></span></button>
+    <button id="swarmRightEdge" class="swarm-edge swarm-edge-right hidden" type="button" aria-label="展开右侧工作区检查器" aria-controls="inspectorDrawer" aria-expanded="false"><span aria-hidden="true"></span></button>
+    <button id="swarmBottomEdge" class="swarm-edge swarm-edge-bottom ag-bottom-pill hidden" type="button" aria-label="展开底部人工消息栏" aria-controls="humanComposerDock" aria-expanded="false">
+      <span class="ag-bottom-pill-inner" aria-hidden="true">
+        <span class="ag-bottom-pill-text">发送人工消息…</span>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"></path><path d="m22 2-7 20-4-9-9-4 20-7z"></path></svg>
+      </span>
+    </button>
+    <header id="dashboardTopbar" class="topbar" role="banner">
       <div class="topbar-left">
         <button id="toggleSidebarBtn" class="topbar-icon-btn" type="button" aria-expanded="true" aria-controls="contextSidebar" title="展开或收起左侧项目与对话导航栏">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2"></rect>
             <path d="M9 3v18"></path>
           </svg>
+          <span class="swarm-sidebar-label">项目与会话</span>
         </button>
 
         <a id="brandHomeLink" href="/" class="brand" title="返回模式选择首页" aria-label="返回模式选择首页">
@@ -145,6 +155,9 @@
       <div class="topbar-right">
         <span id="projectWriteRisk" class="chip-tag tint-warning hidden" role="status"
           title="至少一个活跃任务可能直接写入项目目录">并发写冲突风险</span>
+        <button id="swarmRunRisk" class="topbar-btn swarm-risk" type="button">运行提醒</button>
+        <button id="swarmStorageRisk" class="topbar-btn swarm-risk hidden" type="button" aria-haspopup="dialog" aria-controls="storageModalDialog">存储待核查</button>
+        <button id="swarmWorkspaceRisk" class="topbar-btn swarm-risk hidden" type="button" aria-controls="inspectorDrawer">工作区有冲突</button>
         <button id="globalActiveBadge" class="topbar-btn global-active-badge hidden" type="button"
           aria-haspopup="dialog" aria-controls="cmdPaletteDialog" title="查看所有项目和模式中正在运行的任务">0 个会话运行中</button>
         <div id="healthBadge" class="live-pill" role="status" aria-live="polite" title="守护进程健康状态与实时端口">
@@ -178,6 +191,7 @@
           <svg id="themeIconMoon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
           </svg>
+          <span class="swarm-tool-label">切换主题</span>
         </button>
 
         <button id="refreshSnapshotBtn" class="topbar-btn topbar-btn-ghost" type="button" title="立即同步项目、任务与快照数据">
@@ -208,6 +222,19 @@
             </button>
           </div>
         </div>
+        <button id="swarmMoreBtn" class="topbar-btn hidden" type="button" aria-expanded="false" aria-controls="swarmMorePanel">更多
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+        </button>
+        <button id="swarmPinTopBtn" class="topbar-btn swarm-pin-btn hidden" type="button" aria-pressed="false" title="固定顶部工具栏常驻显示">
+          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+          <span>固定</span>
+        </button>
+        <div id="swarmMorePanel" class="swarm-tools hidden" role="group" aria-label="更多工具" inert>
+          <div id="swarmMoreStatus" class="swarm-tools-group" role="group" aria-label="运行与连接">
+            <p>运行与连接</p><span id="swarmPortText" class="tabular"></span>
+          </div>
+          <div id="swarmMoreActions" class="swarm-tools-group" role="group" aria-label="常用工具"><p>工具</p></div>
+        </div>
       </div>
     </header>
 
@@ -217,7 +244,13 @@
       <aside id="contextSidebar" class="context-sidebar" aria-label="项目与对话导航">
         <!-- Project Switcher Header + Searchable Popover -->
         <div class="sidebar-project-wrap">
-          <div class="sidebar-section-label">工作区项目</div>
+          <div class="sidebar-section-label">
+            <span>工作区项目</span>
+            <button id="swarmPinSidebarBtn" type="button" class="topbar-btn swarm-pin-btn hidden" aria-pressed="false" title="固定左侧项目与会话栏常驻显示">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+              <span>固定</span>
+            </button>
+          </div>
           <button id="projectSwitcherBtn" class="project-switcher-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="projectPopover">
             <div class="project-switcher-main">
               <span class="project-switcher-icon" aria-hidden="true">
@@ -264,6 +297,9 @@
               </svg>
               <input id="runSearchInput" class="sidebar-search-input" type="search" placeholder="搜索会话、任务或触发原话…" autocomplete="off">
             </div>
+            <details id="swarmSidebarFilters" class="swarm-sidebar-filters hidden">
+              <summary>筛选<span id="swarmFilterCount" class="tabular"></span></summary>
+            </details>
             <div id="runFilterPills" class="run-filter-pills" role="group" aria-label="任务状态过滤">
               <button type="button" class="run-filter-pill active" data-run-filter="all" aria-pressed="true">全部</button>
               <button type="button" class="run-filter-pill" data-run-filter="active" aria-pressed="false">进行中</button>
@@ -299,6 +335,7 @@
               <p id="projectPathSubtitle" class="run-subtitle mono">请在左侧选择项目与运行任务</p>
             </div>
             <div class="run-header-actions">
+              <div id="swarmRunSignals" class="swarm-run-signals"></div>
               <button id="runArchiveBtn" class="btn btn-warning btn-xs hidden" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="runStatusModalDialog" title="归档或标记失败结束当前活跃任务">归档 / 结束任务</button>
               <div id="sseBadge" class="sse-indicator" role="status" aria-live="polite" title="实时事件流 (SSE /api/events)">
                 <span class="status-dot dot-muted"></span>
@@ -311,10 +348,10 @@
           <p id="contextStatus" class="context-status hidden" role="status" aria-live="polite"></p>
           <nav class="tab-bar" role="tablist" aria-label="主视图页签">
             <button type="button" id="tabBtnOverview" class="tab-item active" data-tab="overview" role="tab" tabindex="0" aria-selected="true" aria-controls="tab-overview">
-              <span>概况</span>
+              <span class="legacy-tab-text">概况</span><span class="swarm-tab-text">概览</span>
             </button>
             <button type="button" id="tabBtnBoard" class="tab-item" data-tab="board" role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-board">
-              <span>日志</span>
+              <span class="legacy-tab-text">日志</span><span class="swarm-tab-text">消息板</span>
               <span id="tabBoardCount" class="tab-badge tabular">0</span>
             </button>
             <button type="button" id="tabBtnMembers" class="tab-item" data-tab="members" role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-members">
@@ -322,7 +359,7 @@
               <span id="tabMembersCount" class="tab-badge tabular">0</span>
             </button>
             <button type="button" id="tabBtnGraph" class="tab-item" data-tab="graph" role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-graph">
-              <span>协作图</span>
+              <span class="legacy-tab-text">协作图</span><span class="swarm-tab-text">关系图</span>
             </button>
           </nav>
         </div>
@@ -357,6 +394,15 @@
                 <input id="boardSearchInput" class="control-input control-sm search-input" type="search" placeholder="搜索 #seq、成员或正文..." autocomplete="off">
               </div>
 
+              <button id="swarmBoardFilterBtn" class="ag-icon-btn hidden" type="button" aria-expanded="false" title="展开或收起频道与 @提及筛选">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                  <line x1="4" y1="6" x2="20" y2="6"></line>
+                  <line x1="7" y1="12" x2="17" y2="12"></line>
+                  <line x1="10" y1="18" x2="14" y2="18"></line>
+                </svg>
+                <span id="swarmBoardFilterDot" class="ag-filter-dot hidden" aria-hidden="true"></span>
+              </button>
+
               <button id="jumpLatestBtn" class="btn btn-xs btn-accent hidden" type="button">
                 跳至最新
               </button>
@@ -365,9 +411,15 @@
                 <input type="checkbox" id="autoScrollToggle" checked>
                 <span>自动滚动</span>
               </label>
+
+              <label id="boardShowWorkflowLabel" class="toggle-inline hidden" title="在消息板中显示 @workflow 系统状态流转日志">
+                <input type="checkbox" id="boardShowWorkflowToggle">
+                <span>显示系统日志</span>
+              </label>
             </div>
           </div>
 
+          <p id="boardNotice" class="board-notice" role="status"></p>
           <div id="boardFeed" class="board-feed" role="log" aria-live="polite" aria-relevant="additions">
             <div class="empty-state empty-board">暂无消息，等待运行任务产生协作动态...</div>
           </div>
@@ -376,7 +428,19 @@
         <!-- TAB 2: 成员 -->
         <section id="tab-members" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnMembers">
           <div class="members-scroll">
-            <div class="tp-section">
+            <div id="swarmMemberToolbar" class="ag-member-toolbar hidden">
+              <div class="ag-search-field">
+                <svg class="search-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7"></circle>
+                  <path d="m20 20-3.5-3.5"></path>
+                </svg>
+                <label class="sr-only" for="swarmMemberSearchInput">搜索成员</label>
+                <input id="swarmMemberSearchInput" class="ag-search-input" type="search" placeholder="搜索成员" autocomplete="off">
+              </div>
+              <button id="swarmPacketToggleBtn" class="ag-subtle-btn" type="button" aria-expanded="false" aria-controls="taskPacketSection">任务包</button>
+            </div>
+            <details id="taskPacketSection" class="tp-section" open>
+              <summary class="task-packet-toggle">任务包与验收标准</summary>
               <div class="tp-header">
                 <div class="tp-title-row">
                   <h2 id="taskPacketHeading" class="section-title">任务包</h2>
@@ -387,7 +451,7 @@
               <div id="taskPacketBody" class="tp-body">
                 <div class="empty-state">请选择运行任务以查看冻结的核心目标、文件所有权矩阵与验收标准。</div>
               </div>
-            </div>
+            </details>
 
             <div class="members-groups-wrap">
               <div class="members-group-header">
@@ -406,8 +470,14 @@
 
         <!-- TAB 3: 协作图 -->
         <section id="tab-graph" class="tab-panel hidden" role="tabpanel" aria-labelledby="tabBtnGraph">
-          <div class="graph-toolbar">
+          <div id="graphMentionsToolbar" class="graph-toolbar">
             <div class="graph-replay-controls">
+              <button id="graphFirstBtn" class="btn btn-secondary btn-xs ag-scrub-btn hidden" type="button" title="首条消息" aria-label="首条消息">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="6" y1="5" x2="6" y2="19"></line><polyline points="18 6 10 12 18 18"></polyline></svg>
+              </button>
+              <button id="graphPrevBtn" class="btn btn-secondary btn-xs ag-scrub-btn hidden" type="button" title="上一条消息" aria-label="上一条消息">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"></polyline></svg>
+              </button>
               <button id="graphPlayBtn" class="graph-play-btn" type="button" title="回放协作流" aria-label="回放协作流">
                 <svg id="graphPlayIcon" viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">
                   <polygon points="6 4 20 12 6 20 6 4"></polygon>
@@ -417,32 +487,67 @@
                   <rect x="14" y="4" width="4" height="16"></rect>
                 </svg>
               </button>
+              <button id="graphNextBtn" class="btn btn-secondary btn-xs ag-scrub-btn hidden" type="button" title="下一条消息" aria-label="下一条消息">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </button>
               <label class="sr-only" for="graphSlider">协作时间轴</label>
               <input id="graphSlider" class="graph-slider" type="range" min="0" max="0" value="0">
+              <button id="graphLatestBtn" class="btn btn-secondary btn-xs ag-live-scrub-btn hidden" type="button" title="回到最新实时状态">
+                <span class="ag-live-dot" aria-hidden="true"></span>
+                <span>实时</span>
+              </button>
               <span id="graphReadout" class="graph-readout mono tabular">0 / 0 条消息</span>
             </div>
 
-            <div class="graph-options">
-              <label class="toggle-inline" title="隐藏已终止且当前无消息交互的成员节点">
+            <div id="graphOptions" class="graph-options">
+              <div id="swarmGraphViews" class="swarm-graph-views hidden" role="group" aria-label="关系图视图">
+                <button id="swarmGraphHiveBtn" class="ag-seg-btn" type="button" aria-pressed="true" aria-controls="swarmHiveGraph">Hive</button>
+                <button id="swarmGraphMentionsBtn" class="ag-seg-btn" type="button" aria-pressed="false" aria-controls="graphMentionsStage">Mentions</button>
+                <button id="swarmGraphTasksBtn" class="ag-seg-btn" type="button" aria-pressed="false" aria-controls="swarmTaskGraph">依赖</button>
+              </div>
+              <label class="toggle-inline ag-switch-toggle" data-mentions-only title="隐藏已终止且当前无消息交互的成员节点">
                 <input type="checkbox" id="graphHideInactiveToggle">
-                <span>隐藏未活跃</span>
+                <span class="ag-switch-track" aria-hidden="true"></span>
+                <span>隐藏非活跃</span>
               </label>
-              <label class="toggle-inline" title="展开 @all 广播消息到所有成员的虚线连线">
+              <label class="toggle-inline ag-switch-toggle" data-mentions-only title="展开 @all 广播消息到所有成员的虚线连线">
                 <input type="checkbox" id="graphExpandAllToggle" checked>
+                <span class="ag-switch-track" aria-hidden="true"></span>
                 <span>展开 @all</span>
               </label>
-              <label class="toggle-inline" title="在协作图中展示二层及以上辅助子代理节点与派生连线">
+              <label class="toggle-inline ag-switch-toggle" data-mentions-only title="在协作图中展示二层及以上辅助子代理节点与派生连线">
                 <input type="checkbox" id="graphShowHelpersToggle" checked>
-                <span>显示辅助子代理</span>
+                <span class="ag-switch-track" aria-hidden="true"></span>
+                <span>辅助子代理</span>
               </label>
+              <div id="swarmGraphPaceControls" class="ag-pace-controls hidden">
+                <select id="graphPaceSelect" class="ag-inline-select" aria-label="回放节奏">
+                  <option value="even">匀速节奏</option>
+                  <option value="timed">按时间间隔</option>
+                </select>
+                <select id="graphSpeedSelect" class="ag-inline-select tabular" aria-label="回放倍速">
+                  <option value="0.5">0.5×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
+                </select>
+              </div>
               <div class="graph-legend" aria-hidden="true">
                 <span class="legend-item"><span class="legend-line legend-solid"></span>@提及数</span>
                 <span class="legend-item"><span class="legend-line legend-dashed"></span>@all 广播</span>
               </div>
             </div>
+            <div id="swarmGraphSubbar" class="ag-graph-subbar hidden">
+              <button id="swarmGraphExportBtn" class="ag-export-btn" type="button" title="导出当前关系图为 PNG 图片">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                <span>导出图片</span>
+              </button>
+            </div>
           </div>
 
-          <div class="graph-stage-wrap">
+          <div id="swarmHiveGraph" class="swarm-task-panel hidden"></div>
+          <div id="swarmTaskGraph" class="swarm-task-panel hidden"></div>
+          <div id="graphMentionsStage" class="graph-stage-wrap">
             <div id="graphCanvasHost" class="graph-canvas-host">
               <div class="empty-state">暂无协作消息，收到 #seq 消息或注册成员后将实时生成拓扑图。</div>
             </div>
@@ -450,7 +555,13 @@
           </div>
         </section>
 
-        <details class="composer-dock"><summary><span class="composer-dot" aria-hidden="true"></span>发送人工消息 <span class="muted-caption">向当前运行任务下发干预指令或补充说明</span></summary>
+        <details id="humanComposerDock" class="composer-dock"><summary>
+          <span class="composer-summary-left"><span class="composer-dot" aria-hidden="true"></span>发送人工消息 <span class="muted-caption">向当前运行任务下发干预指令或补充说明</span></span>
+          <button id="swarmPinBottomBtn" class="topbar-btn swarm-pin-btn hidden" type="button" aria-pressed="false" title="固定底部人工消息栏常驻显示">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+            <span>固定</span>
+          </button>
+        </summary>
           <form id="humanMessageForm" class="composer-shell" autocomplete="off">
             <label class="sr-only" for="humanMessageInput">人工干预消息内容</label>
             <textarea id="humanMessageInput" class="composer-textarea" rows="2" placeholder="输入人工干预指令或调度消息（支持 Markdown，Ctrl+Enter 发送）..."></textarea>
@@ -496,6 +607,10 @@
             <div class="drawer-subtitle mono" id="inspectorSubtitle">请选择成员以检查工作区</div>
           </div>
           <div class="drawer-header-actions">
+            <button id="swarmPinRightBtn" class="topbar-btn swarm-pin-btn hidden" type="button" aria-pressed="false" title="固定右侧工作区检查器常驻显示">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+              <span>固定</span>
+            </button>
             <button id="refreshDiffBtn" class="btn btn-ghost btn-xs hidden" type="button" title="重新加载工作区状态与代码差异">
               刷新 Diff
             </button>

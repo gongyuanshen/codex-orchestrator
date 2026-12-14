@@ -68,7 +68,7 @@ def test_projection_matches_board_status_on_closeout_due_run(env, stale_run):
     # Manifests never reach the hook: only the small keys survive.
     for step in projection["workflow"]["steps"]:
         assert set(step["checkpoint"]) <= {
-            "state_entered_at", "owner_last_dispatch_at", "native_observations", "findings",
+            "execution_kind", "state_entered_at", "owner_last_dispatch_at", "native_observations", "findings",
             "integrated_generation", "integrated_reuse",
         }
     assert rpc.dispatcher.board.stale_fingerprint(rid) == projection["stale_fingerprint"]

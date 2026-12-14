@@ -18,9 +18,9 @@ function fn(name) {
  return source.slice(start, end);
 }
 const state = {run:{status:'active'}, workers:[{id:'w',status:'working',agent_id:'a'}], controlRequests:[]};
-const ctx = {state, getHeartbeatAgeSec:()=>400, renderInspector:()=>{}};
+const ctx = {state, PAGE_MODE:'boost', getHeartbeatAgeSec:()=>400, renderInspector:()=>{}};
 vm.createContext(ctx);
-for (const name of ['escapeHtml','isWorkerStalled','upsertControlRequest','renderWorkerControl','acceptControlResponse']) vm.runInContext(fn(name),ctx);
+for (const name of ['escapeHtml','isSwarmDashboard','isWorkerStalled','upsertControlRequest','renderWorkerControl','acceptControlResponse']) vm.runInContext(fn(name),ctx);
 const req={id:'r',run_id:'run',worker_id:'w',agent_id:'a',requested_status:'stopped',status:'pending',result:null};
 ctx.acceptControlResponse({ok:true,control_request:req,workspace_preserved:true},'w','stopped');
 assert.equal(state.workers[0].status,'working');
@@ -71,7 +71,7 @@ function node() {
  classList:{add:(x)=>classes.add(x),remove:(x)=>classes.delete(x),contains:(x)=>classes.has(x),toggle:(x,v)=>v?classes.add(x):classes.delete(x)},
  setAttribute(k,v){attributes[k]=String(v)},removeAttribute(k){delete attributes[k]},getAttribute(k){return attributes[k]??null},
  addEventListener(type,listener){(events[type]??=[]).push(listener)},dispatchEvent(event){for(const listener of events[event.type]||[])listener(event)},
- querySelectorAll(){return []},querySelector(q){return q==='.toast-close'?node():null},
+ querySelectorAll(){return []},querySelector(q){return q==='.toast-close'?node():null},matches(){return false},
  appendChild(){},getBoundingClientRect(){return {width:1000,height:600}},getClientRects(){return [{}]},closest(){return null},focus(){document.activeElement=this},contains(target){return this===target}};
 }
 const nodes=new Map(), requests=[], streams=[], intervals=new Map();let nextInterval=0;
@@ -153,22 +153,49 @@ def test_project_lists_ignore_late_a_b_a_requests():
 
 
 def test_log_is_summary_first_expandable_escaped_and_persistent():
-    run_dashboard(r'''(()=>{
-      assert.equal(state.activeTab,'overview');
-      state.messages=[{seq:1,sender:'coder',summary:'<img src=x onerror=alert(1)>',body_md:'SECRET FULL BODY',channel:'main'}];
-      renderBoardFeed();
-      assert.ok(el.boardFeed.innerHTML.includes('<details'));assert.ok(!el.boardFeed.innerHTML.includes('<img'));
-      assert.ok(el.boardFeed.innerHTML.includes('&lt;img'));assert.ok(!el.boardFeed.innerHTML.includes('SECRET FULL BODY'));
-      state.expandedMessages.add('1');renderBoardFeed();
-      assert.ok(el.boardFeed.innerHTML.includes(' open'));assert.ok(el.boardFeed.innerHTML.includes('SECRET FULL BODY'));
-      upsertBoardMessage({seq:2,sender_role:'verifier',summary:'verified',body_md:'second'});
-      assert.ok(el.boardFeed.innerHTML.includes('SECRET FULL BODY'));
-      assert.equal(inferSenderRole({sender:'coder'}),'unknown');
-      assert.equal(getWorkspaceUnmergedCount({id:'w'},{}),null);
-      assert.ok(renderMemberRow({id:2,name:'x',workspace_id:'w'}).includes('职责未知'));
-      assert.equal(messageSummary({body_md:'x'.repeat(500)}).length,161);
-      assert.equal(messageSummary({}),'未填写摘要或正文');
-    })()''')
+    for mode_path in ('/boost', '/teamwork', '/swarm'):
+        run_dashboard(r'''(()=>{
+          assert.equal(state.activeTab,'overview');
+          assert.equal(isSwarmDashboard(),true);
+          state.messages=[{seq:1,sender:'coder',summary:'<img src=x onerror=alert(1)>',body_md:'A'.repeat(260)+'<img src=x onerror=alert(2)>',channel:'main'}];
+          renderBoardFeed();
+          assert.ok(!el.boardFeed.innerHTML.includes('<img'));
+          assert.ok(el.boardFeed.innerHTML.includes('&lt;img'));
+          assert.ok(el.boardFeed.innerHTML.includes('is-clamped'));
+          assert.ok(el.boardFeed.innerHTML.includes('展开全文'));
+          state.expandedMessages.add('1');renderBoardFeed();
+          assert.ok(!el.boardFeed.innerHTML.includes('is-clamped'));
+          assert.ok(el.boardFeed.innerHTML.includes('收起全文'));
+          upsertBoardMessage({seq:2,sender_role:'verifier',summary:'verified',body_md:'second'});
+          assert.ok(el.boardFeed.innerHTML.includes('收起全文'));
+          assert.equal(inferSenderRole({sender:'coder'}),'unknown');
+          assert.equal(getWorkspaceUnmergedCount({id:'w'},{}),null);
+          assert.ok(renderMemberRow({id:2,name:'x',workspace_id:'w'}).includes('职责未知'));
+          assert.equal(messageSummary({body_md:'x'.repeat(500)}).length,161);
+          assert.equal(messageSummary({}),'未填写摘要或正文');
+        })()''', path=mode_path)
+
+
+def test_boost_and_teamwork_zero_step_overview_and_worker_hive():
+    for mode_path, mode_name in (('/boost', 'boost'), ('/teamwork', 'teamwork')):
+        run_dashboard(r'''(()=>{
+          const mode=window.location.pathname.slice(1);
+          state.loadState='ready';
+          state.run={id:'r1',mode,status:'completed',title:'Focus run',codex_model:'gpt-6.2-sol',codex_reasoning_effort:'ultra'};
+          state.taskPacket={status:'active',title:'Focus goal',goal:'Deliver clean fix',acceptance_criteria:['Tests pass']};
+          state.workflow={steps:[],artifacts:[],verifications:[],blockers:[]};
+          state.workers=[{id:'w1',name:'coder1',role:'coder',status:'stopped',model:'gpt-6.2-sol',reasoning_effort:'high'}];
+          state.messages=[{seq:1,sender:'coordinator',summary:'Done',channel:'main'}];
+          renderOverview();
+          assert.ok(el.overviewContent.innerHTML.includes('ag-overview'));
+          assert.ok(el.overviewContent.innerHTML.includes('验收标准'));
+          assert.ok(el.overviewContent.innerHTML.includes('Tests pass'));
+          assert.ok(el.overviewContent.innerHTML.includes('gpt-6.2-sol'));
+          const hive=renderSwarmHive();
+          assert.ok(hive.includes('data-worker-id="w1"'));
+          assert.ok(hive.includes('coder1'));
+          assert.ok(hive.includes('gpt-6.2-sol'));
+        })()''', path=mode_path)
 
 
 def test_invalid_json_is_not_success():
@@ -836,6 +863,7 @@ def test_export_menu_keyboard_navigation_escape_and_tab_exit():
 
 def test_reduced_motion_uses_immediate_jump_without_flash():
     run_dashboard(r'''(()=>{
+      state.messages=[{seq:1,sender:'coder'}];
       window.reducedMotion=true;const row=testNode();let behavior;
       row.scrollIntoView=options=>behavior=options.behavior;el.boardFeed.querySelector=()=>row;
       jumpToSeqRow(1);assert.equal(behavior,'auto');assert.equal(row.classList.contains('msg-highlight'),false);
@@ -890,6 +918,7 @@ def test_actual_export_selection_returns_focus_before_request_completes(format):
 @pytest.mark.parametrize('outcome', ['survives', 'removed', 'outside'])
 def test_sse_graph_redraw_preserves_logical_node_focus(caller, outcome):
     run_dashboard(r'''(()=>{
+      state.activeTab='graph';state.swarmGraphView='mentions';
       const params=new URLSearchParams(window.location.search),outcome=params.get('outcome');
       state.workers=[{id:'w',name:'coder',status:'working',role:'coder'}];
       const old=testNode(),replacement=testNode(),external=testNode();old.setAttribute('data-node-id','coder');old.closest=selector=>selector==='.graph-node'?old:null;
@@ -907,6 +936,7 @@ def test_sse_graph_redraw_preserves_logical_node_focus(caller, outcome):
 @pytest.mark.parametrize('outcome', ['survives', 'removed', 'outside'])
 def test_sse_graph_detail_redraw_preserves_action_and_target_focus(outcome):
     run_dashboard(r'''(()=>{
+      state.activeTab='graph';state.swarmGraphView='mentions';
       const outcome=new URLSearchParams(window.location.search).get('outcome');
       state.workers=[{id:'w',name:'coder',status:'working',role:'coder'}];state.graphSelectedNode='coder';
       const old=testNode(),replacement=testNode(),external=testNode();
@@ -929,7 +959,7 @@ def test_sse_overview_redraw_preserves_control_identity_without_stealing_focus(a
       state.workers=[{id:'w',name:'coder',status:'working',role:'coder'}];
       const old=testNode(),replacement=testNode(),external=testNode();
       if(attribute==='summary'){
-        old.tagName='SUMMARY';old.closest=()=>({getAttribute:()=> 'goal'});
+        old.tagName='SUMMARY';old.closest=selector=>selector==='[data-overview-detail]'?{getAttribute:()=> 'goal'}:null;
       }else old.setAttribute(attribute,attribute==='data-worker-id'?'w':attribute==='data-view'?'members':'1');
       el.overviewContent.contains=target=>target===old;
       let rendered='';
@@ -1004,3 +1034,539 @@ def test_cyan_badge_text_contrast_on_real_theme_surfaces_preserves_dark_palette(
             high, low = sorted((luminance(foreground), luminance(background)), reverse=True)
             ratio = (high + 0.05) / (low + 0.05)
             assert ratio >= 4.5, f'{theme} cyan badge on {surface}: {ratio:.3f}:1 is below 4.5:1'
+
+
+def test_swarm_mentions_replay_anchors_a_message_seq_across_insert_and_snapshot():
+    run_dashboard(r'''(async()=>{
+      const run={id:'r',mode:'swarm',status:'active',codex_model:'current-coordinator-model'};
+      const workers=[{id:'worker',name:'a',role:'coder',status:'working',model:'current-worker-model'}];
+      const helper_subagents=[{thread_id:'helper-thread',agent_path:'/root/helper',edge_status:'working'}];
+      const messages=[
+        {seq:10,run_id:'r',sender:'a',sender_role:'coder',mentions:['all']},
+        {seq:35,run_id:'r',sender:'a',sender_role:'coder',mentions:['all','b']},
+        {seq:90,run_id:'r',sender:'b',sender_role:'coder',mentions:['a']},
+      ];
+      state.selectedRunId='r'; state.activeTab='graph'; state.swarmGraphView='mentions';
+      applySnapshot({run,workers,helper_subagents,messages:[...messages,messages[1]]});
+      bindEvents();
+      renderGraph();
+      assert.equal(el.graphShowHelpersToggle.checked,false);
+      assert.ok(!el.graphCanvasHost.innerHTML.includes('data-spawn="1"'));
+      el.graphShowHelpersToggle.checked=true;
+      el.graphShowHelpersToggle.dispatchEvent({type:'change'});
+      assert.equal(el.graphExpandAllToggle.checked,false);
+      assert.ok(el.graphCanvasHost.innerHTML.includes('current-worker-model'));
+      assert.ok(el.graphCanvasHost.innerHTML.includes('data-spawn="1"'));
+      assert.ok(el.graphCanvasHost.innerHTML.includes('rx="19"'));
+      const names=Array.from({length:11},(_,i)=>({id:'member-'+i,role:'coder'}));
+      const {pos}=layoutGraphNodes([...names,{id:'coordinator',role:'coordinator'}]);
+      assert.equal(pos.get('coordinator').y,50);
+      for (const [i,a] of [...pos.values()].entries()) {
+        for (const b of [...pos.values()].slice(i+1)) {
+          assert.ok(Math.abs(a.x-b.x)>=a.w || Math.abs(a.y-b.y)>=a.h);
+        }
+      }
+      assert.ok(el.graphDetailBar.innerHTML.includes('已加载广播 2 条'));
+      assert.equal(buildGraphModel(3).edges.find(e=>e.from==='a'&&e.to==='b').count,1);
+      assert.equal(buildGraphModel(3).edges.filter(e=>e.isBroadcast).length,0);
+
+      el.graphSlider.value='2';el.graphSlider.dispatchEvent({type:'input'});
+      assert.equal(state.graphStep,35);
+      assert.equal(el.graphReadout.textContent,'正在看 #35 / 已加载 3 条');
+      assert.ok(!el.graphCanvasHost.innerHTML.includes('current-worker-model'));
+      assert.ok(!el.graphCanvasHost.innerHTML.includes('data-spawn="1"'));
+      assert.ok(el.graphDetailBar.innerHTML.includes('原消息 #35'));
+
+      const inserted={seq:20,run_id:'r',sender:'a',mentions:['b']};
+      const queued={seq:120,run_id:'r',sender:'b',mentions:['a']};
+      upsertBoardMessage(inserted);upsertBoardMessage(inserted);upsertBoardMessage(queued);
+      assert.equal(state.graphStep,35);
+      assert.equal(el.graphReadout.textContent,'正在看 #35 / 已加载 5 条');
+      assert.equal(buildGraphModel(graphStepLimit()).edges.find(e=>e.from==='a'&&e.to==='b').count,2);
+
+      applySnapshot({run,workers,helper_subagents,messages:[...messages,inserted,queued]});
+      renderGraph();
+      assert.equal(el.graphReadout.textContent,'正在看 #35 / 已加载 5 条');
+
+      el.graphNextBtn.dispatchEvent({type:'click'});assert.equal(state.graphStep,90);
+      startGraphReplay();
+      [...intervals.values()][0]();
+      assert.equal(state.graphStep,120);
+      assert.equal(state.graphPlaying,false);
+      assert.equal(el.graphReadout.textContent,'正在看 #120 / 已加载 5 条');
+      el.graphPrevBtn.dispatchEvent({type:'click'});assert.equal(state.graphStep,90);
+      el.graphFirstBtn.dispatchEvent({type:'click'});assert.equal(state.graphStep,10);
+      el.graphLatestBtn.dispatchEvent({type:'click'});assert.equal(state.graphStep,null);
+      assert.ok(el.graphReadout.title.includes('最新 · 当前登记'));
+      assert.ok(el.graphReadout.innerHTML.includes('5 条消息'));
+
+      el.graphExpandAllToggle.checked=true;el.graphExpandAllToggle.dispatchEvent({type:'change'});
+      const allEdges=buildGraphModel(5).edges;
+      assert.equal(allEdges.find(e=>!e.isBroadcast && e.from==='a' && e.to==='b').count,2);
+      assert.equal(allEdges.find(e=>e.isBroadcast && e.from==='a' && e.to==='b').count,2);
+      assert.ok(el.graphCanvasHost.innerHTML.includes('@all 当前可见名单映射'));
+    })()''')
+
+
+def test_swarm_task_graph_renders_real_edges_with_waits_and_separate_gate():
+    run_dashboard(r'''(() => {
+      const base = {kind:'implementation', run_id:'test', verifier:'verifier', dependencies:[], checkpoint:{}, attempt:0};
+      const steps = [
+        {...base,id:'z',step_key:'final-integration',kind:'integration',owner:'coordinator',state:'integrated_review',dependencies:['alpha','beta','gamma']},
+        {...base,id:'gamma',step_key:'Gamma',owner:'gamma',state:'planned',dependencies:['alpha','beta']},
+        {...base,id:'beta',step_key:'Beta <fixture>',owner:'beta',state:'rework'},
+        {...base,id:'alpha',step_key:'Alpha',owner:'alpha',state:'done'},
+      ];
+      const dependency_waits=[{step_id:'gamma',dependencies:['beta']}];
+      state.run={id:'test',mode:'swarm',workflow_version:5,metadata:{integration_gate:'run_final'},status:'active'};
+      state.workflow={steps,artifacts:[],verifications:[],blockers:[]};
+      state.progressStatus={dependency_waits,blockers:[],potential_candidates:[]};
+      const layers = steps => buildTaskGraphModel(steps, dependency_waits).layers.map(col=>col.map(s=>s.id).join(',')).join('|');
+      assert.equal(layers(steps),'alpha,beta|gamma');
+      assert.equal(layers([...steps].reverse()),layers(steps));
+      const html=renderSwarmTaskGraph();
+      assert.match(html,/data-swarm-step="gamma" data-swarm-edge-from="alpha"[^>]+Alpha → Gamma"/);
+      assert.match(html,/data-swarm-step="gamma" data-swarm-edge-from="beta"[^>]+Gamma（等待）/);
+      assert.match(html,/data-swarm-step="z" data-swarm-edge-from="alpha"/);
+      assert.equal(html.match(/data-swarm-edge-from=/g).length,5);
+      assert.match(html,/swarm-task-layout/);
+      assert.match(renderSwarmHive(),/协调者.*1\/3 步已完成.*最终集成/s);
+      assert.match(html,/swarmTaskDetailHeading" tabindex="-1">Gamma/);
+      assert.match(html,/swarm-task-list/);
+      assert.match(html,/Beta &lt;fixture&gt;/);
+      assert.doesNotMatch(html,/Beta <fixture>/);
+      assert.match(html,/最终集成/);
+      state.swarmStepId='beta';
+      const beta=renderSwarmTaskGraph();
+      assert.match(beta,/swarmTaskDetailHeading" tabindex="-1">Beta &lt;fixture&gt;/);
+      assert.match(beta,/下一步/);
+      state.workflow.steps=[];
+      assert.match(renderSwarmTaskGraph(),/暂无任务图/);
+    })()''')
+
+
+def test_swarm_board_reconnect_keeps_same_run_sequences_and_explains_unloaded_jump():
+    run_dashboard(r'''(() => {
+      const run={id:'r',mode:'swarm',status:'active'};
+      const message=(seq,run_id='r')=>({seq,run_id,sender:'alpha',channel:'main',summary:'message-'+seq});
+      state.selectedRunId='r';
+      applySnapshot({run,messages:[message(10),message(11,'other')],latest_seq:30});
+      state.loadState='ready';
+      upsertBoardMessage(message(40));
+      upsertBoardMessage(message(40));
+      upsertBoardMessage(message(41,'other'));
+      applySnapshot({run,messages:[message(10),message(30)],latest_seq:35});
+      assert.equal(state.messages.map(m=>m.seq).join(','),'10,30,40');
+      assert.equal(state.boardNewCount,2);
+      renderBoardFeed();
+      assert.match(el.boardStatsSubtitle.textContent,/已加载 3 条 · 另有未加载历史/);
+      state.activeChannel='human';
+      jumpToSeqRow(11);
+      assert.equal(state.activeChannel,'human');
+      assert.match(el.boardNotice.textContent,/找不到 #11/);
+      const row=testNode();row.scrollIntoView=()=>{};
+      el.boardFeed.querySelector=()=>state.activeChannel==='all'?row:null;
+      jumpToSeqRow(30);
+      assert.equal(state.activeChannel,'all');
+      assert.match(el.boardNotice.textContent,/已清除.*#30/);
+      assert.equal(document.activeElement,row);
+    })()''')
+
+
+def test_swarm_overview_separates_gate_and_current_attempt_evidence():
+    run_dashboard(r'''(() => {
+      const base={kind:'implementation',verifier:'reviewer',packet_version:1,contract_revision:2,checkpoint:{}};
+      const alpha={...base,id:'alpha',step_key:'Alpha',owner:'alpha',state:'done',attempt:0};
+      const beta={...base,id:'beta',step_key:'Beta',owner:'beta',state:'rework',attempt:0};
+      const receipt=(id,artifact_id,attempt,verdict)=>({id,artifact_id,attempt,verdict,step_id:'beta',packet_version:1,verifier:'reviewer',
+        created_at:12,criteria_results:[{criterion:'check',status:verdict}],evidence_manifest:[{path:id+'-log'}]});
+      state.loadState='ready';
+      state.run={id:'r',mode:'swarm',workflow_version:5,metadata:{integration_gate:'run_final'},status:'active'};
+      state.workflow={steps:[alpha,beta],blockers:[],artifacts:[{id:'a',contract_revision:2,scope:'candidate'},{id:'b',contract_revision:2,scope:'candidate'}],
+        verifications:[receipt('first','a',0,'FAIL')]};
+      state.progressStatus={classification:'normal_wait',incomplete:true,coordinator_required:true,blockers:[],dependency_waits:[],
+        potential_candidates:[{kind:'workflow_gate_required',step_id:'beta',state:'rework',step_key:'Beta',owner:'beta',execution_kind:'native'}]};
+      renderOverview();
+      assert.match(el.overviewContent.innerHTML,/1 \/ 2<\/strong> 项任务已完成/);
+      assert.match(el.overviewContent.innerHTML,/本轮集成：未启动/);
+      assert.match(el.overviewContent.innerHTML,/尚未关单/);
+      assert.match(el.overviewContent.innerHTML,/<h2>现在该处理<\/h2>.*<h3>需协调者处理<\/h3>.*待派发返工.*原作者 @beta.*先核对原作者的宿主状态/s);
+      assert.match(el.overviewContent.innerHTML,/本次尝试 · FAIL · 查看证据/);
+      assert.match(el.overviewContent.innerHTML,/first-log/);
+      beta.attempt=1;beta.state='ready_to_merge';
+      state.workflow.verifications.push(receipt('second','b',1,'PASS'));
+      renderOverview();
+      assert.doesNotMatch(el.overviewContent.innerHTML,/first-log/);
+      assert.match(el.overviewContent.innerHTML,/second-log/);
+      assert.match(renderSwarmStepEvidence(beta,true),/历史尝试或已更换的证据.*first-log/s);
+      beta.state='done';
+      state.workflow.steps.push({...base,id:'gate',step_key:'final-integration',kind:'integration',state:'done'});
+      renderOverview();
+      assert.match(el.overviewContent.innerHTML,/2 \/ 2<\/strong> 项任务已完成/);
+      assert.match(el.overviewContent.innerHTML,/data-swarm-step="gate">集成通过/);
+      assert.match(el.overviewContent.innerHTML,/尚未关单/);
+      state.run.status='completed';renderOverview();
+      assert.match(el.overviewContent.innerHTML,/<strong>已关单<\/strong>/);
+    })()''')
+
+
+def test_swarm_overview_distinguishes_waits_observation_and_decisions():
+    run_dashboard(r'''(() => {
+      state.loadState='ready';
+      state.run={id:'r',mode:'swarm',status:'active'};
+      const step=(id,state)=>({id,step_key:id,kind:'implementation',state,owner:'coder',verifier:'verifier'});
+      state.workflow={steps:[step('Alpha','implementing'),step('Beta','planned')],blockers:[],artifacts:[],verifications:[]};
+      state.progressStatus={classification:'normal_wait',potential_candidates:[],dependency_waits:[],blockers:[]};
+      const front=()=>{renderOverview();return el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0]};
+      assert.match(front(),/正常等待/);
+      assert.doesNotMatch(front(),/class="swarm-attention-panel"/);
+
+      state.progressStatus.classification='dependency_wait';
+      state.progressStatus.dependency_waits=[{step_id:'Beta',dependencies:['Alpha']}];
+      assert.match(front(),/等待前序步骤.*等待 <button[^>]+data-swarm-step="Alpha"/s);
+      assert.doesNotMatch(front(),/class="swarm-attention-panel"|正常等待/);
+
+      state.progressStatus.classification='host_unknown';
+      state.progressStatus.blockers=[{kind:'observe_host',step_id:'Alpha',reason:'Expired',worker:'coder'}];
+      assert.match(front(),/<h2>宿主待观察<\/h2>.*心跳过期.*不代表宿主已停止/s);
+      assert.doesNotMatch(front(),/class="swarm-callout"|现在该处理/);
+
+      state.progressStatus.blockers.push(
+        {kind:'user_decision',step_id:'Beta',reason:'Original worker stopped',worker:'coder'},
+        {kind:'reconcile_native',action_id:'a',recipient:'coder',reason:'Unknown result'});
+      assert.match(front(),/<h3>需用户决策<\/h3>.*等待明确决定.*<h3>需协调者处理<\/h3>.*调用结果需核对/s);
+      assert.ok(front().indexOf('data-overview-region="attention"') < front().indexOf('data-overview-region="tasks"'));
+    })()''')
+
+
+def test_swarm_overview_only_shows_real_closeout_residuals_and_preserves_links():
+    run_dashboard(r'''(() => {
+      state.loadState='ready';
+      state.run={id:'r',mode:'swarm',status:'completed',workflow_version:5};
+      const base={kind:'implementation',state:'done',checkpoint:{},owner:'owner',verifier:'reviewer'};
+      state.workflow={steps:[{...base,id:'a',step_key:'Alpha'},{...base,id:'a',step_key:'Alpha'},
+        {...base,id:'g',step_key:'final',kind:'integration'}],blockers:[],artifacts:[],verifications:[]};
+      state.progressStatus={classification:'completed',blockers:[],potential_candidates:[],dependency_waits:[]};
+      state.taskPacket={status:'active',goal:'Project goal'};
+      state.messages=[{seq:23,sender:'reviewer',summary:'Final acceptance',channel:'main'}];
+      const front=()=>{renderOverview();return el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0]};
+      assert.match(front(),/1 \/ 1<\/strong> 项任务已完成.*已关单.*data-swarm-step="g">集成通过/s);
+      assert.match(front(),/Project goal.*data-open-seq="23"/s);
+      assert.doesNotMatch(front(),/swarm-attention-panel|已记录完成/);
+      state.taskPacket.status='frozen';
+      assert.doesNotMatch(front(),/目标未冻结/);
+      state.taskPacket.status='draft';
+      assert.match(front(),/目标未冻结/);
+
+      state.workers=[
+        {id:'w',name:'owner',status:'working'},
+        {id:'late',name:'helper',status:'stopped',post_close_spawn_unconfirmed:true},
+        {id:'confirmed',name:'retired',status:'killed',post_close_spawn_unconfirmed:true}];
+      state.progressStatus.blockers=[
+        {kind:'native_failure',action_id:'first',recipient:'owner',source_type:'human',source_id:23,reason:'Persisted failure'},
+        {kind:'observe_host',step_id:'a',worker:'owner',reason:'Old heartbeat'}];
+      state.overviewExpanded.add('blocker-native_failure-first');
+      assert.match(front(),/<h2>收尾残留<\/h2>.*原生动作失败（未处置）.*结束后不再登记失败处置.*data-overview-detail="blocker-native_failure-first" open.*Persisted failure.*原始消息 #23.*data-worker-id="w".*登记残留.*data-worker-id="late".*结束后派生待确认/s);
+      assert.doesNotMatch(front(),/现在该处理|Old heartbeat|data-worker-id="confirmed"/);
+      for (const status of ['archived','failed']) {
+        state.run.status=status;
+        assert.ok(front().includes(labelRunStatus(status)));
+        assert.doesNotMatch(front(),/已关单/);
+        assert.match(front(),/收尾残留/);
+      }
+    })()''')
+
+
+SWARM_CLOCK = r"""
+    const jobs=new Map(), prefs=new Map();
+    let now=0, nextId=0, hasFocus=true;
+    globalThis.setTimeout=(callback, delay)=>{
+      const id=++nextId; jobs.set(id,{callback, at:now+delay}); return id;
+    };
+    globalThis.clearTimeout=id=>jobs.delete(id);
+    function tick(ms) {
+      const end=now+ms;
+      for (;;) {
+        const due=[...jobs].filter(([,job])=>job.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];
+        if (!due) break;
+        const [id,job]=due; now=job.at; jobs.delete(id); job.callback();
+      }
+      now=end;
+    }
+    const mouse=testNode(), outside=testNode(), editor=testNode(), bottomEditor=testNode(), tool=testNode(), rail=testNode();
+    outside.matches=rail.matches=()=>false;
+    tool.matches=selector=>selector===':focus-visible';
+    el.swarmMoreBtn.matches=()=>false;
+    editor.matches=bottomEditor.matches=()=>true;
+    el.swarmMorePanel.contains=target=>target===tool;
+    el.dashboardTopbar.contains=target=>target===tool || target===el.swarmMoreBtn;
+    el.contextSidebar.contains=target=>target===rail;
+    el.humanComposerDock.contains=target=>target===bottomEditor;
+    const hover={matches:true,addEventListener(){}};
+    window.matchMedia=()=>hover;
+    document.hasFocus=()=>hasFocus;
+    document.hidden=false;
+    globalThis.localStorage={getItem:key=>prefs.get(key)??null,setItem:(key,value)=>prefs.set(key,value)};
+    state.swarmDisplayMounted=true;
+    bindSwarmEdgeDisplay();
+    const fire=(target,type,data={})=>target.dispatchEvent({type,preventDefault(){},stopPropagation(){},...data});
+    const point=(target=mouse,pointerType='mouse')=>fire(document,'pointerover',{target,pointerType});
+    const focus=(target=outside)=>{
+      document.activeElement=target;
+      fire(document,'focusin',{target});
+    };
+    const reveal=(edge,pointerType='mouse')=>fire(edge,'pointerenter',{pointerType});
+    const open=()=>{focus();point();reveal(el.swarmTopEdge);reveal(el.swarmLeftEdge);reveal(el.swarmBottomEdge);reveal(el.swarmRightEdge);setSwarmMoreOpen(true);point()};
+"""
+
+
+def test_swarm_edges_are_default_and_auto_close_after_leaving_without_reflow():
+    run_dashboard('(async()=>{' + SWARM_CLOCK + r"""
+      assert.equal(state.swarmTopbarOpen,false);
+      assert.equal(state.sidebarOpen,false);
+      assert.equal(state.swarmBottomOpen,false);
+      assert.equal(state.inspectorOpen,false);
+      assert.equal(jobs.size,0);
+      assert.equal(el.dashboardTopbar.inert,true);
+      assert.equal(el.contextSidebar.inert,true);
+      assert.equal(el.humanComposerDock.inert,true);
+      reveal(el.swarmLeftEdge,'touch');
+      assert.equal(state.sidebarOpen,false);
+      reveal(el.swarmLeftEdge);
+      el.runSidebarList.scrollTop=84;
+      setSidebarOpen(false);
+      assert.equal(prefs.has(SWARM_PINS_KEY),false);
+      assert.equal(prefs.has(THEME_STORAGE_KEY),false);
+      open();
+      assert.equal(el.runSidebarList.scrollTop,84);
+      assert.equal(jobs.size,4);
+      tick(9900);
+      assert.ok(state.swarmMoreOpen && state.sidebarOpen && state.swarmBottomOpen && state.inspectorOpen);
+      const topTimer=swarmIdle.top.timer;
+      const sidebarTimer=swarmIdle.sidebar.timer;
+      state.selectedRunId='r';state.selectedProjectId='p';
+      connectEventSource('r');
+      const stream=streams.at(-1);
+      stream.onerror();stream.onopen();
+      requests.at(-1).resolve({run:{id:'r',project_id:'p',mode:'swarm',status:'active'},workers:[],messages:[]});
+      await new Promise(setImmediate);
+      applyTheme('dark');
+      assert.equal(swarmIdle.top.timer,topTimer);
+      assert.equal(swarmIdle.sidebar.timer,sidebarTimer);
+      el.humanMessageInput.value='草稿';
+      tick(100);
+      assert.equal(state.swarmMoreOpen,false);
+      assert.equal(state.swarmTopbarOpen,false);
+      assert.equal(state.sidebarOpen,false);
+      assert.equal(state.swarmBottomOpen,false);
+      assert.equal(state.inspectorOpen,false);
+      assert.equal(el.dashboardTopbar.inert,true);
+      assert.equal(el.swarmMorePanel.inert,true);
+      assert.equal(el.contextSidebar.inert,true);
+      assert.equal(el.humanComposerDock.inert,true);
+      assert.equal(document.activeElement,outside);
+      assert.equal(el.humanMessageInput.value,'草稿');
+      assert.equal(jobs.size,0);
+      fire(el.swarmTopEdge,'click');
+      assert.ok(state.swarmTopbarOpen);
+      assert.equal(document.activeElement,el.cmdPaletteTrigger);
+    })()""")
+
+
+def test_swarm_edges_interrupt_only_related_timers_and_preserve_pinning_and_touch():
+    run_dashboard('(()=>{' + SWARM_CLOCK + r"""
+      open();tick(6000);
+      const sidebarTimer=swarmIdle.sidebar.timer;
+      point(el.swarmMoreBtn);
+      assert.equal(swarmIdle.top.timer,null);
+      assert.equal(swarmIdle.sidebar.timer,sidebarTimer);
+      focus(tool);point();tick(4000);
+      assert.ok(state.swarmMoreOpen && !state.sidebarOpen && !state.swarmBottomOpen && !state.inspectorOpen);
+      focus();tick(9900);assert.ok(state.swarmMoreOpen);tick(100);assert.equal(state.swarmMoreOpen,false);
+      open();tick(6000);
+      el.exportMenu.classList.remove('hidden');
+      syncSwarmIdleTimers();
+      assert.equal(swarmIdle.top.timer,null);
+      assert.notEqual(swarmIdle.sidebar.timer,null);
+      tick(4000);
+      assert.ok(state.swarmMoreOpen && !state.sidebarOpen);
+      closeExportMenu();
+      focus(el.swarmMoreBtn);
+      tick(9900);assert.ok(state.swarmMoreOpen);tick(100);assert.equal(state.swarmMoreOpen,false);
+      assert.equal(document.activeElement,el.swarmTopEdge);
+
+      // Pin all four panels independently and verify they never auto-hide.
+      open();tick(3000);
+      fire(el.swarmPinTopBtn,'click');
+      fire(el.swarmPinSidebarBtn,'click');
+      fire(el.swarmPinBottomBtn,'click');
+      fire(el.swarmPinRightBtn,'click');
+      assert.deepEqual(JSON.parse(prefs.get(SWARM_PINS_KEY)),{top:true,left:true,bottom:true,right:true});
+      tick(20000);
+      assert.ok(state.swarmTopbarOpen && state.sidebarOpen && state.swarmBottomOpen && state.inspectorOpen);
+      fire(el.swarmPinTopBtn,'click');
+      fire(el.swarmPinSidebarBtn,'click');
+      fire(el.swarmPinBottomBtn,'click');
+      fire(el.swarmPinRightBtn,'click');
+      point(mouse,'touch');
+      tick(15000);
+      assert.ok(state.swarmTopbarOpen && state.sidebarOpen && state.swarmBottomOpen && state.inspectorOpen);
+      assert.equal(jobs.size,0);
+      point();tick(10000);
+      assert.ok(!state.swarmTopbarOpen && !state.sidebarOpen && !state.swarmBottomOpen && !state.inspectorOpen);
+      setSidebarOpen(true);focus(rail);
+      setSidebarOpen(false);
+      assert.equal(document.activeElement,el.swarmLeftEdge);
+    })()""")
+
+
+def test_swarm_edges_resume_from_full_delay_after_editing_drag_and_background():
+    run_dashboard('(()=>{' + SWARM_CLOCK + r"""
+      open();tick(5000);
+      // An editor outside any edge panel (e.g. main pane search) must NOT freeze edge auto-hide.
+      focus(editor);assert.equal(jobs.size,4);
+      // An editor inside the bottom composer pauses ONLY the bottom composer, not top/sidebar/right.
+      focus(bottomEditor);assert.equal(swarmIdle.bottom.timer,null);assert.equal(jobs.size,3);
+      focus();tick(5000);
+      assert.ok(!state.swarmTopbarOpen && !state.sidebarOpen && !state.inspectorOpen && state.swarmBottomOpen);
+      open();tick(4000);
+      fire(document,'pointerdown',{pointerType:'mouse',pointerId:1,target:outside});
+      fire(document,'dragstart');
+      fire(window,'pointerup',{pointerId:1});
+      assert.equal(jobs.size,0);tick(12000);
+      fire(document,'dragend');
+      fire(document,'compositionstart');
+      assert.equal(jobs.size,0);
+      fire(document,'compositionend');
+      tick(4000);
+      document.hidden=true;fire(document,'visibilitychange');assert.equal(jobs.size,0);tick(12000);
+      document.hidden=false;fire(document,'visibilitychange');
+      tick(9900);assert.ok(state.swarmMoreOpen && state.sidebarOpen && state.swarmBottomOpen && state.inspectorOpen);
+      tick(100);assert.ok(!state.swarmMoreOpen && !state.sidebarOpen && !state.swarmBottomOpen && !state.inspectorOpen);
+      // Leaving window / blur must still allow 10s auto-hide instead of locking open.
+      open();hasFocus=false;fire(window,'blur');tick(10000);
+      assert.ok(!state.swarmTopbarOpen && !state.sidebarOpen && !state.swarmBottomOpen && !state.inspectorOpen);
+    })()""")
+
+
+def test_swarm_edges_run_switch_reschedules_auto_hide_instead_of_locking_open():
+    run_dashboard('(async()=>{' + SWARM_CLOCK + r"""
+      open();tick(9000);
+      state.selectedRunId='old';state.selectedProjectId='p';
+      state.runs=[{id:'new',mode:'swarm',project_id:'p'}];
+      const selecting=selectRun('new');
+      requests.at(-1).resolve({run:{id:'new',mode:'swarm',project_id:'p',status:'active'},workers:[],messages:[]});
+      await selecting;
+      // Switching runs resets to a fresh full 10s deadline (does not close after 1s, DOES close after 10s without needing extra mousemove).
+      tick(9000);
+      assert.ok(state.swarmMoreOpen && state.sidebarOpen);
+      tick(1000);
+      assert.ok(!state.swarmMoreOpen && !state.sidebarOpen);
+      open();
+      await selectCodexThread('p','session-without-run');
+      assert.equal(state.selectedRunId,null);
+      tick(10000);assert.equal(state.swarmMoreOpen,false);
+    })()""")
+
+
+def test_swarm_risk_affordances_follow_live_data_and_return_focus_when_risk_clears():
+    run_dashboard(r'''(() => {
+      state.swarmDisplayMounted=true;
+      state.run={id:'r',mode:'swarm',status:'active'};state.loadState='ready';
+      state.workers=[{id:'w',name:'worker',workspace_id:'ws',status:'working'}];
+      upsertWorkspace({id:'ws',status:'conflict'});
+      assert.equal(el.swarmWorkspaceRisk.classList.contains('hidden'),false);
+      upsertWorkspace({id:'ws',status:'merged'});
+      assert.equal(el.swarmWorkspaceRisk.classList.contains('hidden'),true);
+      state.storageReport={workspaces:{dirty_review_count:1}};
+      renderStorageBadge();
+      assert.equal(el.swarmStorageRisk.classList.contains('hidden'),false);
+      state.storageModalOpen=true;
+      state.storageReturnFocus=el.swarmStorageRisk;
+      el.swarmStorageRisk.closest=()=>el.swarmStorageRisk.classList.contains('hidden')?el.swarmStorageRisk:null;
+      state.storageReport={workspaces:{dirty_review_count:0}};
+      renderStorageBadge();
+      closeStorageModal();
+      assert.equal(document.activeElement,el.swarmMoreBtn);
+    })()''')
+
+
+def test_antigravity_polish_workflow_filter_mentions_hive_residuals_and_floating_pill():
+    run_dashboard(r'''(() => {
+      const run={id:'r',mode:'swarm',workflow_version:5,status:'completed'};
+      const workers=[
+        {id:'w1',name:'alpha',role:'coder',status:'working',model:'gpt-6.2-sol',reasoning_effort:'ultra',current_task:'build module'},
+        {id:'w2',name:'beta',role:'coder',status:'working',model:'gpt-6.2-sol',reasoning_effort:'high',current_task:'verify module'},
+        {id:'w3',name:'gamma',role:'verifier',status:'waiting',model:'gpt-6.1-mini',reasoning_effort:'low',current_task:'check integration'},
+        {id:'w4',name:'retired_w',role:'coder',status:'stopped',model:'gpt-6.2-sol',last_heartbeat_at:Date.now()/1000-3600},
+      ];
+      const steps=[
+        {id:'s1',step_key:'Alpha',kind:'implementation',owner:'alpha',verifier:'gamma',state:'done',attempt:0,checkpoint:{}},
+        {id:'s2',step_key:'Beta',kind:'implementation',owner:'beta',verifier:'gamma',state:'done',attempt:0,checkpoint:{}},
+      ];
+      const messages=[
+        {seq:1,run_id:'r',channel:'main',sender:'coordinator',mentions:['alpha'],summary:'assign alpha'},
+        {seq:2,run_id:'r',channel:'workflow',sender:'workflow',mentions:[],summary:'[workflow] step Alpha: planned -> done'},
+        {seq:3,run_id:'r',channel:'main',sender:'alpha',mentions:['coordinator'],summary:'alpha done'},
+      ];
+      state.selectedRunId='r';
+      applySnapshot({run,workers,messages,workflow:{steps,artifacts:[],verifications:[],blockers:[]},session_subagents:[{thread_id:'t1',agent_role:'explorer',model:'gpt-6.1-mini'}]});
+      state.loadState='ready';
+
+      // 1. Workflow system messages hidden by default in board and Mentions graph.
+      renderBoardFeed();
+      assert.equal(getFilteredMessages().map(m=>m.seq).join(','),'1,3');
+      assert.match(el.boardStatsSubtitle.textContent,/已隐藏 1 条系统日志/);
+      assert.equal(buildGraphModel(3).nodes.some(n=>n.id==='workflow'),false);
+
+      // Jumping directly to a hidden workflow seq auto-enables workflow logs.
+      const row=testNode();row.scrollIntoView=()=>{};
+      el.boardFeed.querySelector=(sel)=>sel.includes('2') && state.boardShowWorkflow ? row : null;
+      jumpToSeqRow(2);
+      assert.equal(state.boardShowWorkflow,true);
+      assert.equal(getFilteredMessages().map(m=>m.seq).join(','),'1,2,3');
+      assert.equal(buildGraphModel(3).nodes.some(n=>n.id==='workflow'),true);
+
+      // 2. Adaptive Mentions pill widths differ by label length.
+      const {pos}=layoutGraphNodes([{id:'coordinator',role:'coordinator'},{id:'a',role:'coder'},{id:'very_long_verifier',role:'verifier'}]);
+      assert.ok(pos.get('very_long_verifier').w > pos.get('a').w);
+
+      // 3. Overview collapses >2 leftover workers into ag-residual-details while preserving all links & compact thread row.
+      renderOverview();
+      assert.match(el.overviewContent.innerHTML,/ag-residual-details.*3 名登记未收尾成员.*data-worker-id="w1".*data-worker-id="w2".*data-worker-id="w3"/s);
+      assert.match(el.overviewContent.innerHTML,/ag-thread-meta-row/);
+
+      // 4. Members hides retired heartbeat pill & empty host observation, collapses unregistered subagents.
+      const retiredHtml=renderMemberRow(workers[3]);
+      assert.doesNotMatch(retiredHtml,/heartbeat-age/);
+      assert.doesNotMatch(retiredHtml,/宿主：未观察/);
+      const subHtml=renderSessionSubagentsSection();
+      assert.match(subHtml,/<details class="ag-retired-group unregistered-subagents-wrap"/);
+      assert.doesNotMatch(subHtml,/<details[^>]+ open>/);
+
+      // 5. Hive playback draws blue sent arrow & frame bar, scrubber updates --scrub-pct.
+      state.graphStep=1;
+      syncGraphToolbar(1);
+      const hiveHtml=renderSwarmHive();
+      assert.match(hiveHtml,/ag-hive-sent-arrow/);
+      assert.match(hiveHtml,/ag-hive-frame-bar.*#1.*@coordinator → @alpha/s);
+    })()''')
+
+
+def test_floating_bottom_pill_click_expands_composer_and_focuses_input():
+    run_dashboard('(()=>{' + SWARM_CLOCK + r"""
+      el.humanComposerDock.open=false;
+      fire(el.swarmBottomEdge,'click',{detail:1});
+      assert.equal(state.swarmBottomOpen,true);
+      assert.equal(el.humanComposerDock.open,true);
+      assert.equal(document.activeElement,el.humanMessageInput);
+    })()""")
+
+
+def test_pinned_sidebar_and_inspector_clear_unpinned_floating_topbar():
+    css = (APP.parent / "styles.css").read_text(encoding="utf-8")
+    assert ".swarm-auto-chrome.is-topbar-open:not(.is-topbar-pinned).is-sidebar-pinned .context-sidebar" in css
+    assert ".swarm-auto-chrome.is-topbar-open:not(.is-topbar-pinned).is-inspector-pinned .inspector-drawer" in css
+    assert "padding-top: var(--swarm-topbar-h);" in css
+
+

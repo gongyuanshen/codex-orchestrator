@@ -6,6 +6,9 @@
   const GRAPH_PLAY_INTERVAL_MS = 700;
   const EMPTY_ACTIVE_RUN_WARN_SEC = 300;
   const THEME_STORAGE_KEY = 'tri-orch-theme';
+  const SWARM_DISPLAY_KEY = 'tri-orch-swarm-display';
+  const SWARM_PINS_KEY = 'tri-orch-swarm-pins';
+  const SWARM_EDGE_HIDE_MS = 10000;
   const BASE_CHANNELS = ['all', 'main', 'human'];
   const ALL_PROJECTS = '__all__';
   const ALL_PROJECTS_LABEL = '全部项目（跨项目并发）';
@@ -95,6 +98,20 @@
     inspectorOpen: false,
     inspectorReturnFocus: null,
     sidebarOpen: typeof window !== 'undefined' ? window.innerWidth > 1080 : true,
+    swarmDisplayMounted: false,
+    swarmMoreOpen: false,
+    swarmSidebarScroll: 0,
+    swarmTopbarOpen: true,
+    swarmTopbarPinned: false,
+    swarmSidebarPinned: false,
+    swarmBottomOpen: false,
+    swarmBottomPinned: false,
+    swarmInspectorPinned: false,
+    swarmBoardFiltersOpen: false,
+    swarmMemberSearchQuery: '',
+    swarmHiveSelectedId: null,
+    swarmLegacySidebar: null,
+    swarmFrontLayer: 'sidebar',
     projectPopoverOpen: false,
     projectSearchQuery: '',
     projectFixturesOpen: false,
@@ -146,12 +163,16 @@
     controlRequests: [],
     workspaces: [],
     messages: [],
+    boardSnapshotHasTail: false,
+    boardNewCount: 0,
+    snapshotSyncError: '',
     sessionTurns: [],
     channels: new Set(['main', 'human']),
 
     activeChannel: 'all',
     mentionFilter: '',
     searchQuery: '',
+    boardShowWorkflow: false,
     autoScroll: true,
 
     selectedWorkerId: null,
@@ -175,11 +196,15 @@
     graphStep: null,
     graphPlaying: false,
     graphPlayTimer: null,
+    graphPlayPace: 'even',
+    graphPlaySpeed: 1,
     graphHideInactive: false,
-    graphExpandAll: true,
-    graphShowHelpers: true,
+    graphExpandAll: !(PAGE_MODE === 'boost' || PAGE_MODE === 'teamwork' || PAGE_MODE === 'swarm'),
+    graphShowHelpers: !(PAGE_MODE === 'boost' || PAGE_MODE === 'teamwork' || PAGE_MODE === 'swarm'),
     graphSelectedNode: null,
     graphHoverNode: null,
+    swarmGraphView: 'hive',
+    swarmStepId: null,
 
     storageModalOpen: false,
     storageReport: null,
@@ -219,6 +244,32 @@
     toggleSidebarBtn: document.getElementById('toggleSidebarBtn'),
     contextSidebar: document.getElementById('contextSidebar'),
     sidebarBackdrop: document.getElementById('sidebarBackdrop'),
+    swarmMoreBtn: document.getElementById('swarmMoreBtn'),
+    swarmMorePanel: document.getElementById('swarmMorePanel'),
+    dashboardTopbar: document.getElementById('dashboardTopbar'),
+    swarmTopEdge: document.getElementById('swarmTopEdge'),
+    swarmLeftEdge: document.getElementById('swarmLeftEdge'),
+    swarmRightEdge: document.getElementById('swarmRightEdge'),
+    swarmBottomEdge: document.getElementById('swarmBottomEdge'),
+    swarmRunSignals: document.getElementById('swarmRunSignals'),
+    taskPacketSection: document.getElementById('taskPacketSection'),
+    projectWriteRisk: document.getElementById('projectWriteRisk'),
+    swarmPinTopBtn: document.getElementById('swarmPinTopBtn'),
+    swarmPinSidebarBtn: document.getElementById('swarmPinSidebarBtn'),
+    swarmPinBottomBtn: document.getElementById('swarmPinBottomBtn'),
+    swarmPinRightBtn: document.getElementById('swarmPinRightBtn'),
+    swarmPortText: document.getElementById('swarmPortText'),
+    swarmRunRisk: document.getElementById('swarmRunRisk'),
+    swarmStorageRisk: document.getElementById('swarmStorageRisk'),
+    swarmWorkspaceRisk: document.getElementById('swarmWorkspaceRisk'),
+    swarmSidebarFilters: document.getElementById('swarmSidebarFilters'),
+    swarmFilterCount: document.getElementById('swarmFilterCount'),
+    swarmBoardFilterBtn: document.getElementById('swarmBoardFilterBtn'),
+    swarmBoardFilterDot: document.getElementById('swarmBoardFilterDot'),
+    swarmMemberToolbar: document.getElementById('swarmMemberToolbar'),
+    swarmMemberSearchInput: document.getElementById('swarmMemberSearchInput'),
+    swarmPacketToggleBtn: document.getElementById('swarmPacketToggleBtn'),
+    humanComposerDock: document.getElementById('humanComposerDock'),
     projectSwitcherBtn: document.getElementById('projectSwitcherBtn'),
     projectSwitcherName: document.getElementById('projectSwitcherName'),
     projectSwitcherPath: document.getElementById('projectSwitcherPath'),
@@ -277,10 +328,13 @@
 
     channelTabs: document.getElementById('channelTabs'),
     boardStatsSubtitle: document.getElementById('boardStatsSubtitle'),
+    boardNotice: document.getElementById('boardNotice'),
     mentionFilterSelect: document.getElementById('mentionFilterSelect'),
     boardSearchInput: document.getElementById('boardSearchInput'),
     jumpLatestBtn: document.getElementById('jumpLatestBtn'),
     autoScrollToggle: document.getElementById('autoScrollToggle'),
+    boardShowWorkflowLabel: document.getElementById('boardShowWorkflowLabel'),
+    boardShowWorkflowToggle: document.getElementById('boardShowWorkflowToggle'),
     boardFeed: document.getElementById('boardFeed'),
 
     humanMessageForm: document.getElementById('humanMessageForm'),
@@ -302,12 +356,30 @@
     graphPlayIcon: document.getElementById('graphPlayIcon'),
     graphPauseIcon: document.getElementById('graphPauseIcon'),
     graphSlider: document.getElementById('graphSlider'),
+    graphFirstBtn: document.getElementById('graphFirstBtn'),
+    graphPrevBtn: document.getElementById('graphPrevBtn'),
+    graphNextBtn: document.getElementById('graphNextBtn'),
+    graphLatestBtn: document.getElementById('graphLatestBtn'),
     graphReadout: document.getElementById('graphReadout'),
+    graphOptions: document.getElementById('graphOptions'),
     graphHideInactiveToggle: document.getElementById('graphHideInactiveToggle'),
     graphExpandAllToggle: document.getElementById('graphExpandAllToggle'),
     graphShowHelpersToggle: document.getElementById('graphShowHelpersToggle'),
+    swarmGraphPaceControls: document.getElementById('swarmGraphPaceControls'),
+    graphPaceSelect: document.getElementById('graphPaceSelect'),
+    graphSpeedSelect: document.getElementById('graphSpeedSelect'),
+    swarmGraphSubbar: document.getElementById('swarmGraphSubbar'),
+    swarmGraphExportBtn: document.getElementById('swarmGraphExportBtn'),
     graphCanvasHost: document.getElementById('graphCanvasHost'),
     graphDetailBar: document.getElementById('graphDetailBar'),
+    swarmGraphViews: document.getElementById('swarmGraphViews'),
+    swarmGraphHiveBtn: document.getElementById('swarmGraphHiveBtn'),
+    swarmHiveGraph: document.getElementById('swarmHiveGraph'),
+    swarmGraphTasksBtn: document.getElementById('swarmGraphTasksBtn'),
+    swarmGraphMentionsBtn: document.getElementById('swarmGraphMentionsBtn'),
+    swarmTaskGraph: document.getElementById('swarmTaskGraph'),
+    graphMentionsToolbar: document.getElementById('graphMentionsToolbar'),
+    graphMentionsStage: document.getElementById('graphMentionsStage'),
 
     drawerBackdrop: document.getElementById('drawerBackdrop'),
     inspectorDrawer: document.getElementById('inspectorDrawer'),
@@ -342,6 +414,15 @@
     toastContainer: document.getElementById('toastContainer'),
   };
 
+  const swarmIdle = {
+    top: { timer: null, duration: SWARM_EDGE_HIDE_MS, panel: el.dashboardTopbar, trigger: el.swarmTopEdge },
+    sidebar: { timer: null, duration: SWARM_EDGE_HIDE_MS, panel: el.contextSidebar, trigger: el.swarmLeftEdge },
+    bottom: { timer: null, duration: SWARM_EDGE_HIDE_MS, panel: el.humanComposerDock, trigger: el.swarmBottomEdge },
+    right: { timer: null, duration: SWARM_EDGE_HIDE_MS, panel: el.inspectorDrawer, trigger: el.swarmRightEdge },
+  };
+  const swarmInput = { hover: null, pointer: null, x: NaN, y: NaN, insideWindow: true, touch: false, down: new Set(), dragging: false, composing: false };
+  const swarmPlacements = [];
+
   // ---------- 中文枚举与图标辅助 ----------
 
   function labelMode(mode) {
@@ -371,6 +452,10 @@
 
   function isRunEnded() {
     return ['completed', 'archived', 'failed'].includes(String(state.run?.status || '').toLowerCase());
+  }
+
+  function isSwarmDashboard() {
+    return PAGE_MODE === 'boost' || PAGE_MODE === 'teamwork' || PAGE_MODE === 'swarm';
   }
 
   function isLeftoverWorker(worker) {
@@ -1166,6 +1251,9 @@
 
   function renderHealthPill() {
     const portPart = state.healthPort ? ` :${state.healthPort}` : '';
+    if (state.swarmDisplayMounted) {
+      el.swarmPortText.textContent = state.healthPort ? `守护进程端口 · ${state.healthPort}` : '守护进程端口未报告';
+    }
     const sseTextMap = {
       connected: 'SSE 实时连接中',
       connecting: 'SSE 连接中',
@@ -1180,7 +1268,7 @@
       const dotClass = state.sseState === 'error' ? 'dot-pending' : 'dot-ok';
       const content = `
         <span class="status-dot ${dotClass}"></span>
-        <span class="status-text tabular">${escapeHtml(`${prefix}${portPart}${state.roleDrift.length ? ' · 角色需同步' : ''}`)}</span>
+        <span class="status-text tabular">${escapeHtml(`${prefix}${state.swarmDisplayMounted ? '' : portPart}${state.roleDrift.length ? ' · 角色需同步' : ''}`)}</span>
       `;
       if (el.healthBadge.innerHTML !== content) el.healthBadge.innerHTML = content;
       const pidInfo = state.healthPid ? ` · PID ${state.healthPid}` : '';
@@ -1348,6 +1436,7 @@
       await selectRun(threadRuns[0].id);
       return;
     }
+    if (state.selectedRunId !== null) resetSwarmIdleTimers();
     state.selectedRunId = null;
     clearRunState();
     state.loadState = 'idle';
@@ -1527,6 +1616,7 @@
 
 
   async function loadRuns(projectId, preferredRunId = null, exactRun = null) {
+    if (projectId !== state.selectedProjectId || preferredRunId !== state.selectedRunId) resetSwarmIdleTimers();
     state.selectedProjectId = projectId;
     state.selectedRunId = preferredRunId;
     state.runs = [];
@@ -1644,17 +1734,30 @@
     state.controlRequests = [];
     state.workspaces = [];
     state.messages = [];
+    state.boardSnapshotHasTail = false;
+    state.boardNewCount = 0;
+    state.snapshotSyncError = '';
     state.sessionTurns = [];
     state.channels = new Set(['main', 'human']);
     state.selectedWorkerId = null;
     state.graphStep = null;
     state.graphSelectedNode = null;
+    state.swarmGraphView = 'hive';
+    state.swarmStepId = null;
+    if (isSwarmDashboard()) {
+      state.activeChannel = 'all';
+      state.mentionFilter = '';
+      state.searchQuery = '';
+      el.boardSearchInput.value = '';
+      el.boardNotice.textContent = '';
+    }
     updateTopRunControls();
     renderAll();
   }
 
   async function selectRun(runId) {
     if (String(state.selectedRunId) !== String(runId)) {
+      resetSwarmIdleTimers();
       state.expandedMessages.clear();
       state.overviewExpanded.clear();
     }
@@ -1675,22 +1778,23 @@
   }
 
 
-  async function refreshSnapshot(runId, opts = {}) {
+  async function refreshSnapshot(runId) {
     if (!runId) return false;
     const version = state.contextVersion;
     const request = ++state.snapshotVersion;
+    let snap;
     try {
-      const snap = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/snapshot`);
+      snap = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/snapshot`);
       if (version !== state.contextVersion || request !== state.snapshotVersion) return false;
       const mode = state.run?.mode || (state.allModes ? state.runs.find((r) => r.id === runId)?.mode || null : PAGE_MODE);
       validateRunContext(snap.run, runId, state.selectedProjectId, mode);
-      applySnapshot(snap);
-      state.loadState = 'ready';
-      state.loadError = '';
-      renderAll();
-      return true;
     } catch (err) {
       if (version !== state.contextVersion || request !== state.snapshotVersion) return false;
+      if (isSwarmDashboard() && state.loadState === 'ready') {
+        state.snapshotSyncError = err.message;
+        updateTopRunControls();
+        return false;
+      }
       clearRunState();
       state.loadState = 'error';
       state.loadError = err.message;
@@ -1698,6 +1802,12 @@
       renderAll();
       return false;
     }
+    applySnapshot(snap);
+    state.loadState = 'ready';
+    state.loadError = '';
+    state.snapshotSyncError = '';
+    renderAll();
+    return true;
   }
 
 
@@ -1716,6 +1826,7 @@
       }
     }
     state.run = run;
+    if (isSwarmDashboard() && state.loadState !== 'ready') state.graphExpandAll = false;
     if (run?.session_id) {
       state.selectedSessionId = run.session_id;
     }
@@ -1744,12 +1855,20 @@
     const rawMessages = Array.isArray(snap.messages)
       ? snap.messages
       : (Array.isArray(snap.board_messages) ? snap.board_messages : []);
-    const bySeq = new Map();
+    const sameBoard = isSwarmDashboard() && state.loadState === 'ready' && String(state.selectedRunId) === String(run.id);
+    const bySeq = new Map(sameBoard ? state.messages.map((msg) => [Number(msg.seq), msg]) : []);
+    let snapshotEnd = 0;
+    let added = 0;
     for (const msg of rawMessages) {
-      if (msg && msg.seq !== undefined) {
-        bySeq.set(Number(msg.seq), msg);
-      }
+      if (!msg || (msg.run_id != null && String(msg.run_id) !== String(run.id))) continue;
+      const seq = Number(msg.seq);
+      if (!Number.isSafeInteger(seq) || seq < 1) continue;
+      snapshotEnd = Math.max(snapshotEnd, seq);
+      if (!bySeq.has(seq)) added += 1;
+      bySeq.set(seq, msg);
     }
+    state.boardSnapshotHasTail = Number(snap.latest_seq) > snapshotEnd;
+    if (sameBoard) state.boardNewCount += added;
     state.messages = Array.from(bySeq.values()).sort((a, b) => Number(a.seq) - Number(b.seq));
 
     const chSet = new Set(['main', 'human']);
@@ -2052,7 +2171,7 @@
           state.taskPacket = data.task_packet || data;
           renderTaskPacket();
           renderOverview();
-          renderGraph();
+          renderRelationshipTab();
           break;
         case 'workflow_updated':
         case 'inbox_updated':
@@ -2104,12 +2223,15 @@
   function upsertBoardMessage(msg) {
     if (!msg || msg.seq === undefined) return;
     const seqNum = Number(msg.seq);
+    if (!Number.isSafeInteger(seqNum) || seqNum < 1) return;
+    if (msg.run_id != null && String(msg.run_id) !== String(state.selectedRunId ?? state.run?.id)) return;
     const idx = state.messages.findIndex((m) => Number(m.seq) === seqNum);
     if (idx >= 0) {
       state.messages[idx] = msg;
     } else {
       state.messages.push(msg);
       state.messages.sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (isSwarmDashboard()) state.boardNewCount += 1;
     }
 
     const ch = normalizeChannel(msg.channel);
@@ -2123,7 +2245,8 @@
     renderBoardFeed({ isLiveAppend: idx < 0 });
     renderTabCounts();
     renderOverview();
-    renderGraph();
+    if (isSwarmDashboard() && state.activeTab === 'members') renderWorkers();
+    renderRelationshipTab();
   }
 
   const WORKER_MODEL_PRESERVED_FIELDS = [
@@ -2164,7 +2287,7 @@
     renderMentionFilterOptions();
     renderTabCounts();
     renderOverview();
-    renderGraph();
+    renderRelationshipTab();
     if (String(state.selectedWorkerId) === String(mergedWorker.id)) {
       renderInspector();
     }
@@ -2227,7 +2350,7 @@
     const nextStatus = String(state.run?.status || '').toLowerCase();
     if (prevEnded !== isRunEnded() || prevStatus !== nextStatus) {
       renderWorkers();
-      renderGraph();
+      renderRelationshipTab();
       renderInspector();
     }
   }
@@ -2273,15 +2396,521 @@
 
   // ---------- 顶部栏、侧边栏选择器与命令面板 ----------
 
-  function setSidebarOpen(open) {
-    state.sidebarOpen = Boolean(open);
-    const isMobile = window.innerWidth <= 1080;
+  function initSwarmDisplay() {
+    for (const [destination, nodes, prepend] of [
+      [el.swarmRunSignals, [el.runMetaPill, el.projectWriteRisk, el.swarmRunRisk, el.swarmStorageRisk, el.swarmWorkspaceRisk, el.healthBadge], false],
+      [document.getElementById('swarmMoreStatus'), [el.runModelBadge, el.globalActiveBadge], false],
+      [document.getElementById('swarmMoreActions'), [el.toggleInspectorBtn, el.storageManageBtn, el.themeToggleBtn, el.refreshSnapshotBtn, el.exportDropdown], false],
+      [el.swarmSidebarFilters, [document.getElementById('runFilterPills'), el.runModeToggle, el.runSourceToggle], false],
+      [el.taskPacketSection.parentElement, [el.taskPacketSection], false],
+      [el.graphOptions, [el.graphReadout], true],
+    ]) {
+      if (!destination) continue;
+      for (const node of nodes) {
+        if (!node || !node.parentElement) continue;
+        swarmPlacements.push({ node, destination, parent: node.parentElement, next: node.nextElementSibling, prepend });
+      }
+    }
+    setSwarmDisplayMounted(true);
+    el.swarmMoreBtn.addEventListener('click', () => setSwarmMoreOpen(!state.swarmMoreOpen));
+    el.swarmRunRisk.addEventListener('click', () => {
+      switchTab('overview');
+      const heading = el.overviewContent.querySelector('.swarm-callout > h2');
+      if (heading) {
+        heading.setAttribute('tabindex', '-1');
+        heading.focus();
+      }
+    });
+    el.swarmStorageRisk.addEventListener('click', openStorageModal);
+    el.swarmWorkspaceRisk.addEventListener('click', () => {
+      const worker = swarmConflictWorker();
+      if (worker) void selectWorkerAndOpenInspector(worker.id);
+    });
+    el.swarmBoardFilterBtn?.addEventListener('click', () => {
+      state.swarmBoardFiltersOpen = !state.swarmBoardFiltersOpen;
+      syncSwarmBoardFiltersUI();
+    });
+    el.swarmMemberSearchInput?.addEventListener('input', () => {
+      state.swarmMemberSearchQuery = el.swarmMemberSearchInput.value || '';
+      renderWorkers();
+    });
+    el.swarmPacketToggleBtn?.addEventListener('click', () => {
+      el.taskPacketSection.open = !el.taskPacketSection.open;
+      el.swarmPacketToggleBtn.setAttribute('aria-expanded', String(el.taskPacketSection.open));
+      if (el.taskPacketSection.open) el.taskPacketSection.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    });
+    el.taskPacketSection?.addEventListener('toggle', () => {
+      el.swarmPacketToggleBtn?.setAttribute('aria-expanded', String(el.taskPacketSection.open));
+    });
+    el.graphPaceSelect?.addEventListener('change', () => {
+      state.graphPlayPace = el.graphPaceSelect.value === 'timed' ? 'timed' : 'even';
+      if (state.graphPlaying) startGraphReplay();
+    });
+    el.graphSpeedSelect?.addEventListener('change', () => {
+      const val = Number(el.graphSpeedSelect.value);
+      state.graphPlaySpeed = Number.isFinite(val) && val > 0 ? val : 1;
+      if (state.graphPlaying) startGraphReplay();
+    });
+  }
+
+  function syncSwarmBoardFiltersUI() {
+    const hasFilter = state.activeChannel !== 'all' || Boolean(state.mentionFilter) || state.boardShowWorkflow;
+    const open = state.swarmBoardFiltersOpen || hasFilter;
+    el.dashboardShell.classList.toggle('is-board-filters-open', open);
+    el.swarmBoardFilterBtn?.setAttribute('aria-expanded', String(open));
+    el.swarmBoardFilterDot?.classList.toggle('hidden', !hasFilter);
+  }
+
+  function swarmConflictWorker() {
+    return state.workers.find((worker) => getWorkerWorkspace(worker)?.status === 'conflict');
+  }
+
+  function setSwarmDisplayMounted(mounted) {
+    if (state.swarmDisplayMounted === mounted) return;
+    if (mounted) {
+      state.swarmLegacySidebar = state.sidebarOpen;
+      for (const { node, destination, prepend } of swarmPlacements) {
+        if (prepend && typeof destination.insertBefore === 'function') destination.insertBefore(node, destination.firstChild);
+        else destination.append?.(node);
+      }
+    } else {
+      setSwarmMoreOpen(false, false);
+      resetSwarmIdleTimers(false);
+      // Restore the original order so each recorded next sibling is already back in its parent.
+      for (const { node, parent, next } of [...swarmPlacements].reverse()) parent.insertBefore(node, next);
+    }
+    state.swarmDisplayMounted = mounted;
+    el.dashboardShell.classList.toggle('swarm-display', mounted);
+    el.taskPacketSection.open = !mounted;
+    el.swarmPacketToggleBtn?.setAttribute('aria-expanded', String(el.taskPacketSection.open));
+    el.humanComposerDock.classList.remove('hidden');
+    for (const control of [
+      el.swarmMoreBtn, el.swarmSidebarFilters, el.swarmBoardFilterBtn,
+      el.boardShowWorkflowLabel, el.swarmMemberToolbar, el.swarmGraphPaceControls,
+      el.swarmGraphSubbar,
+    ]) {
+      control?.classList.toggle('hidden', !mounted);
+    }
+    if (mounted) {
+      el.toggleSidebarBtn.setAttribute('aria-label', '项目与会话');
+      if (el.boardSearchInput) el.boardSearchInput.placeholder = '搜索';
+      syncSwarmBoardFiltersUI();
+      syncSwarmDisplay();
+      renderStorageBadge();
+    } else {
+      el.toggleSidebarBtn.removeAttribute('aria-label');
+      if (el.boardSearchInput) el.boardSearchInput.placeholder = '搜索 #seq、成员或正文...';
+      el.contextSidebar.inert = false;
+      el.humanComposerDock.inert = false;
+      el.dashboardShell.classList.remove(
+        'swarm-auto-chrome', 'is-topbar-pinned', 'is-sidebar-pinned',
+        'is-bottom-pinned', 'is-bottom-open', 'is-inspector-pinned', 'is-inspector-open', 'is-sidebar-open',
+        'is-board-filters-open', 'is-graph-hive', 'is-graph-mentions', 'is-graph-tasks'
+      );
+      for (const edge of [el.swarmTopEdge, el.swarmLeftEdge, el.swarmRightEdge, el.swarmBottomEdge]) {
+        edge?.classList.add('hidden');
+      }
+      for (const btn of [el.swarmPinTopBtn, el.swarmPinSidebarBtn, el.swarmPinBottomBtn, el.swarmPinRightBtn]) {
+        btn?.classList.add('hidden');
+      }
+      setSwarmTopbarOpen(true, false);
+      setSidebarOpen(state.swarmLegacySidebar);
+      el.swarmStorageRisk.classList.add('hidden');
+      el.swarmWorkspaceRisk.classList.add('hidden');
+    }
+    renderHealthPill();
+  }
+
+  function swarmSidebarOverlay() {
+    return window.innerWidth <= 1080 || (swarmAutoChrome() && !state.swarmSidebarPinned);
+  }
+
+  function swarmAutoChrome() {
+    return state.swarmDisplayMounted && swarmInput.hover?.matches;
+  }
+
+  function swarmLayerContains(layer, target) {
+    if (!target) return false;
+    return Boolean(layer.panel?.contains(target) || layer.trigger?.contains(target));
+  }
+
+  function isPointerInSwarmLayer(layer) {
+    if (!swarmInput.insideWindow) return false;
+    if (swarmLayerContains(layer, swarmInput.pointer)) return true;
+    if (typeof layer.panel?.matches === 'function') {
+      try { if (layer.panel.matches(':hover')) return true; } catch {}
+    }
+    if (typeof layer.trigger?.matches === 'function') {
+      try { if (layer.trigger.matches(':hover')) return true; } catch {}
+    }
+    if (Number.isFinite(swarmInput.x) && Number.isFinite(swarmInput.y) && typeof layer.panel?.getBoundingClientRect === 'function') {
+      const rect = layer.panel.getBoundingClientRect();
+      if (Number.isFinite(rect.left) && Number.isFinite(rect.top) && rect.width > 0 && rect.height > 0) {
+        if (swarmInput.x >= rect.left && swarmInput.x <= rect.right && swarmInput.y >= rect.top && swarmInput.y <= rect.bottom) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function isSwarmLayerActiveInput(layer, focused) {
+    if (!focused || !swarmLayerContains(layer, focused)) return false;
+    if (focused.matches?.('input:not([type="button"]), textarea, select, [contenteditable="true"]')) return true;
+    return Boolean(focused.matches?.(':focus-visible'));
+  }
+
+  function swarmDialogOpen() {
+    return state.cmdPaletteOpen || state.storageModalOpen || state.runStatusModalOpen;
+  }
+
+  function swarmIdleEligible(name, layer, focused) {
+    if (!swarmAutoChrome() || swarmInput.touch ||
+        document.hidden || swarmDialogOpen() ||
+        swarmInput.down.size || swarmInput.dragging || swarmInput.composing) return false;
+    if (name === 'top' && (!state.swarmTopbarOpen || state.swarmTopbarPinned || !el.exportMenu.classList.contains('hidden'))) return false;
+    if (name === 'sidebar' && (!state.sidebarOpen || state.swarmSidebarPinned || state.projectPopoverOpen)) return false;
+    if (name === 'bottom' && (!state.swarmBottomOpen || state.swarmBottomPinned)) return false;
+    if (name === 'right' && (!state.inspectorOpen || state.swarmInspectorPinned)) return false;
+    return !isPointerInSwarmLayer(layer) && !isSwarmLayerActiveInput(layer, focused);
+  }
+
+  function clearSwarmIdleTimer(layer) {
+    if (layer.timer !== null) clearTimeout(layer.timer);
+    layer.timer = null;
+  }
+
+  function syncSwarmIdleTimers(focused = document.activeElement) {
+    if (!state.swarmDisplayMounted) return;
+    for (const [name, layer] of Object.entries(swarmIdle)) {
+      if (!swarmIdleEligible(name, layer, focused)) clearSwarmIdleTimer(layer);
+      else if (layer.timer === null) {
+        layer.timer = setTimeout(() => {
+          layer.timer = null;
+          if (!swarmIdleEligible(name, layer, document.activeElement)) return;
+          if (name === 'top') setSwarmTopbarOpen(false);
+          else if (name === 'sidebar') setSidebarOpen(false);
+          else if (name === 'bottom') setSwarmBottomOpen(false);
+          else if (name === 'right') setInspectorOpen(false);
+        }, layer.duration);
+      }
+    }
+  }
+
+  function resetSwarmIdleTimers(reschedule = true) {
+    if (!state.swarmDisplayMounted) return;
+    for (const layer of Object.values(swarmIdle)) clearSwarmIdleTimer(layer);
+    if (reschedule) syncSwarmIdleTimers();
+  }
+
+  function saveSwarmDisplay() {
+    try {
+      const pins = {
+        top: Boolean(state.swarmTopbarPinned),
+        left: Boolean(state.swarmSidebarPinned),
+        bottom: Boolean(state.swarmBottomPinned),
+        right: Boolean(state.swarmInspectorPinned),
+      };
+      localStorage.setItem(SWARM_PINS_KEY, JSON.stringify(pins));
+      localStorage.setItem(SWARM_DISPLAY_KEY, state.swarmSidebarPinned ? 'pinned' : 'loose');
+    } catch (err) {
+      showToast('显示偏好未保存', err.message, 'warning');
+    }
+  }
+
+  function loadSwarmDisplayPins() {
+    let pins = null;
+    try {
+      const raw = localStorage.getItem(SWARM_PINS_KEY);
+      if (raw) pins = JSON.parse(raw);
+    } catch {
+      pins = null;
+    }
+    if (pins && typeof pins === 'object') {
+      state.swarmTopbarPinned = Boolean(pins.top);
+      state.swarmSidebarPinned = Boolean(pins.left);
+      state.swarmBottomPinned = Boolean(pins.bottom);
+      state.swarmInspectorPinned = Boolean(pins.right);
+      return;
+    }
+    let saved = '';
+    try {
+      saved = localStorage.getItem(SWARM_DISPLAY_KEY) || '';
+    } catch (err) {
+      showToast('显示偏好未读取', err.message, 'warning');
+    }
+    state.swarmSidebarPinned = saved.split(':').at(-1) === 'pinned';
+  }
+
+  function setPinButtonState(btn, pinned, visible) {
+    if (!btn) return;
+    btn.classList.toggle('hidden', !visible);
+    btn.setAttribute('aria-pressed', String(pinned));
+    const label = btn.querySelector?.('span');
+    if (label) label.textContent = pinned ? '已固定' : '固定';
+    else btn.textContent = pinned ? '已固定' : '固定';
+  }
+
+  function syncSwarmTopbarHeight() {
+    if (!state.swarmDisplayMounted || typeof el.dashboardTopbar?.getBoundingClientRect !== 'function') return;
+    const h = Math.round(el.dashboardTopbar.getBoundingClientRect().height || 0);
+    if (h >= 36 && el.dashboardShell?.style?.setProperty) {
+      el.dashboardShell.style.setProperty('--swarm-topbar-h', `${h}px`);
+    }
+  }
+
+  function renderSwarmDisplayPreference() {
+    const auto = Boolean(swarmAutoChrome());
+    el.dashboardShell.classList.toggle('is-topbar-pinned', auto && state.swarmTopbarPinned);
+    el.dashboardShell.classList.toggle('is-sidebar-pinned', auto && state.swarmSidebarPinned);
+    el.dashboardShell.classList.toggle('is-bottom-pinned', auto && state.swarmBottomPinned);
+    el.dashboardShell.classList.toggle('is-inspector-pinned', auto && state.swarmInspectorPinned);
+    setPinButtonState(el.swarmPinTopBtn, state.swarmTopbarPinned, auto);
+    setPinButtonState(el.swarmPinSidebarBtn, state.swarmSidebarPinned, auto);
+    setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, auto);
+    setPinButtonState(el.swarmPinRightBtn, state.swarmInspectorPinned, auto);
+  }
+
+  function syncSwarmDisplay() {
+    resetSwarmIdleTimers(false);
+    const auto = Boolean(swarmAutoChrome());
+    el.dashboardShell.classList.toggle('swarm-auto-chrome', auto);
+    for (const edge of [el.swarmTopEdge, el.swarmLeftEdge, el.swarmRightEdge, el.swarmBottomEdge]) {
+      edge?.classList.toggle('hidden', !auto);
+    }
+    renderSwarmDisplayPreference();
+    setSwarmTopbarOpen(!auto || state.swarmTopbarPinned, false);
+    setSidebarOpen(auto ? state.swarmSidebarPinned : window.innerWidth > 1080, false);
+    setSwarmBottomOpen(!auto || state.swarmBottomPinned, false);
+    if (auto && state.swarmInspectorPinned && !state.inspectorOpen) {
+      setInspectorOpen(true);
+    }
+    syncSwarmTopbarHeight();
+  }
+
+  function setSwarmTopbarOpen(open, returnFocus = true) {
+    const effectiveOpen = Boolean(open || (swarmAutoChrome() && state.swarmTopbarPinned));
+    const hadFocus = el.dashboardTopbar.contains(document.activeElement);
+    state.swarmTopbarOpen = effectiveOpen;
+    if (!effectiveOpen) setSwarmMoreOpen(false, false);
+    el.dashboardShell.classList.toggle('is-topbar-open', effectiveOpen);
+    el.dashboardTopbar.inert = !effectiveOpen || (state.inspectorOpen && window.innerWidth <= 1080);
+    el.swarmTopEdge?.setAttribute('aria-expanded', String(effectiveOpen));
+    if (effectiveOpen) syncSwarmTopbarHeight();
+    if (!effectiveOpen && hadFocus && returnFocus && !swarmDialogOpen()) el.swarmTopEdge?.focus();
+    syncSwarmIdleTimers();
+  }
+
+  function setSwarmBottomOpen(open, returnFocus = true) {
+    const effectiveOpen = Boolean(open || (swarmAutoChrome() && state.swarmBottomPinned));
+    const hadFocus = el.humanComposerDock.contains(document.activeElement);
+    state.swarmBottomOpen = effectiveOpen;
+    el.dashboardShell.classList.toggle('is-bottom-open', effectiveOpen);
+    el.humanComposerDock.inert = Boolean(swarmAutoChrome() && !effectiveOpen);
+    el.swarmBottomEdge?.setAttribute('aria-expanded', String(effectiveOpen));
+    if (!effectiveOpen && hadFocus && returnFocus && !swarmDialogOpen()) el.swarmBottomEdge?.focus();
+    syncSwarmIdleTimers();
+  }
+
+  function toggleSwarmPin(edge) {
+    if (edge === 'top') {
+      clearSwarmIdleTimer(swarmIdle.top);
+      state.swarmTopbarPinned = !state.swarmTopbarPinned;
+      renderSwarmDisplayPreference();
+      setSwarmTopbarOpen(true, false);
+    } else if (edge === 'sidebar') {
+      clearSwarmIdleTimer(swarmIdle.sidebar);
+      state.swarmSidebarPinned = !state.swarmSidebarPinned;
+      renderSwarmDisplayPreference();
+      setSidebarOpen(true, false);
+    } else if (edge === 'bottom') {
+      clearSwarmIdleTimer(swarmIdle.bottom);
+      state.swarmBottomPinned = !state.swarmBottomPinned;
+      renderSwarmDisplayPreference();
+      setSwarmBottomOpen(true, false);
+    } else if (edge === 'right') {
+      clearSwarmIdleTimer(swarmIdle.right);
+      state.swarmInspectorPinned = !state.swarmInspectorPinned;
+      renderSwarmDisplayPreference();
+      if (state.swarmInspectorPinned && !state.inspectorOpen) setInspectorOpen(true);
+    }
+    saveSwarmDisplay();
+    syncSwarmTopbarHeight();
+    syncSwarmIdleTimers();
+  }
+
+  function bindSwarmEdgeDisplay() {
+    swarmInput.hover = window.matchMedia('(hover: hover) and (pointer: fine)');
+    swarmInput.hover.addEventListener?.('change', () => {
+      if (state.swarmDisplayMounted) syncSwarmDisplay();
+    });
+    loadSwarmDisplayPins();
+    if (state.swarmDisplayMounted) syncSwarmDisplay();
+    const swarmBottomHoverSuppress = { until: 0 };
+    for (const [trigger, reveal, entry] of [
+      [el.swarmTopEdge, () => setSwarmTopbarOpen(true), el.cmdPaletteTrigger],
+      [el.swarmLeftEdge, () => setSidebarOpen(true), el.runSearchInput],
+      [el.swarmBottomEdge, () => setSwarmBottomOpen(true), el.humanMessageInput],
+      [el.swarmRightEdge, () => { setInspectorOpen(true); renderInspector(); }, el.inspectorTitle],
+    ]) {
+      if (!trigger) continue;
+      trigger.addEventListener('pointerenter', (evt) => {
+        if (!swarmAutoChrome() || evt.pointerType === 'touch' || swarmDialogOpen()) return;
+        if (trigger === el.swarmBottomEdge && Date.now() < swarmBottomHoverSuppress.until) return;
+        swarmInput.insideWindow = true;
+        swarmInput.pointer = trigger;
+        swarmInput.touch = false;
+        if (Number.isFinite(evt.clientX)) { swarmInput.x = evt.clientX; swarmInput.y = evt.clientY; }
+        reveal();
+      });
+      trigger.addEventListener('click', (evt) => {
+        if (!swarmAutoChrome() || swarmDialogOpen()) return;
+        if (trigger === el.swarmBottomEdge) swarmBottomHoverSuppress.until = 0;
+        reveal();
+        if (trigger === el.swarmBottomEdge) {
+          if (el.humanComposerDock) el.humanComposerDock.open = true;
+          entry?.focus();
+        } else if (evt?.detail === 0 || trigger === el.swarmTopEdge) {
+          entry?.focus();
+        }
+      });
+    }
+    el.humanComposerDock?.addEventListener('swarm:suppress-bottom-hover', () => {
+      swarmBottomHoverSuppress.until = Date.now() + 500;
+    });
+    el.humanComposerDock?.addEventListener('toggle', () => {
+      if (!state.swarmDisplayMounted || !el.humanComposerDock.open) return;
+      if (state.swarmBottomOpen) el.humanMessageInput?.focus();
+    });
+    el.swarmPinTopBtn?.addEventListener('click', (evt) => { evt.stopPropagation(); toggleSwarmPin('top'); });
+    el.swarmPinSidebarBtn?.addEventListener('click', (evt) => { evt.stopPropagation(); toggleSwarmPin('sidebar'); });
+    el.swarmPinBottomBtn?.addEventListener('click', (evt) => { evt.preventDefault(); evt.stopPropagation(); toggleSwarmPin('bottom'); });
+    el.swarmPinRightBtn?.addEventListener('click', (evt) => { evt.stopPropagation(); toggleSwarmPin('right'); });
+    el.swarmSidebarFilters?.addEventListener('toggle', () => syncSwarmIdleTimers());
+
+    // Keep pointer state synchronized across hover, move, and leaving the browser viewport.
+    const trackPointer = (evt) => {
+      swarmInput.touch = evt.pointerType === 'touch';
+      swarmInput.insideWindow = true;
+      if (Number.isFinite(evt.clientX) && Number.isFinite(evt.clientY)) {
+        swarmInput.x = evt.clientX;
+        swarmInput.y = evt.clientY;
+      }
+      swarmInput.pointer = evt.type === 'pointerout' ? evt.relatedTarget : evt.target;
+      if (evt.type === 'pointerout' && !evt.relatedTarget) {
+        swarmInput.insideWindow = false;
+        swarmInput.x = NaN;
+        swarmInput.y = NaN;
+      }
+      syncSwarmIdleTimers();
+    };
+    document.addEventListener('pointerover', trackPointer);
+    document.addEventListener('pointerout', trackPointer);
+    document.addEventListener('pointermove', (evt) => {
+      if (evt.pointerType === 'touch') return;
+      swarmInput.touch = false;
+      swarmInput.insideWindow = true;
+      if (Number.isFinite(evt.clientX) && Number.isFinite(evt.clientY)) {
+        swarmInput.x = evt.clientX;
+        swarmInput.y = evt.clientY;
+      }
+      swarmInput.pointer = evt.target;
+      syncSwarmIdleTimers();
+    }, { passive: true });
+    document.documentElement?.addEventListener('mouseleave', () => {
+      swarmInput.insideWindow = false;
+      swarmInput.pointer = null;
+      swarmInput.x = NaN;
+      swarmInput.y = NaN;
+      syncSwarmIdleTimers();
+    });
+    document.addEventListener('pointerdown', (evt) => {
+      swarmInput.down.add(evt.pointerId);
+      trackPointer(evt);
+    }, true);
+    const endPointer = (evt) => {
+      swarmInput.down.delete(evt.pointerId);
+      syncSwarmIdleTimers();
+    };
+    window.addEventListener('pointerup', endPointer, true);
+    window.addEventListener('pointercancel', endPointer, true);
+    for (const [event, dragging] of [['dragstart', true], ['dragend', false], ['drop', false]]) {
+      document.addEventListener(event, () => {
+        swarmInput.dragging = dragging;
+        syncSwarmIdleTimers();
+      });
+    }
+    for (const [event, composing] of [['compositionstart', true], ['compositionend', false]]) {
+      document.addEventListener(event, () => {
+        swarmInput.composing = composing;
+        syncSwarmIdleTimers();
+      });
+    }
+    document.addEventListener('focusin', (evt) => syncSwarmIdleTimers(evt.target));
+    document.addEventListener('focusout', (evt) => syncSwarmIdleTimers(evt.relatedTarget));
+    window.addEventListener('blur', () => {
+      swarmInput.down.clear();
+      swarmInput.dragging = swarmInput.composing = false;
+      swarmInput.insideWindow = false;
+      swarmInput.pointer = null;
+      swarmInput.x = NaN;
+      swarmInput.y = NaN;
+      syncSwarmIdleTimers();
+    });
+    window.addEventListener('focus', () => syncSwarmIdleTimers());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        resetSwarmIdleTimers(false);
+        swarmInput.down.clear();
+        swarmInput.dragging = swarmInput.composing = false;
+      } else {
+        syncSwarmIdleTimers();
+      }
+    });
+  }
+
+  function setSwarmMoreOpen(open, returnFocus = true) {
+    if (state.swarmMoreOpen === open) return;
+    const hadFocus = el.swarmMorePanel.contains(document.activeElement);
+    if (!open) closeExportMenu();
+    state.swarmMoreOpen = open;
+    if (open) state.swarmFrontLayer = 'more';
+    el.swarmMorePanel.classList.toggle('hidden', !open);
+    el.swarmMorePanel.inert = !open;
+    el.swarmMoreBtn.setAttribute('aria-expanded', String(open));
+    if (!open && returnFocus && hadFocus && !swarmDialogOpen()) el.swarmMoreBtn.focus();
+    syncSwarmIdleTimers();
+  }
+
+  function setSidebarOpen(open, returnFocus = true) {
+    const effectiveOpen = Boolean(open || (swarmAutoChrome() && state.swarmSidebarPinned));
+    const changed = state.sidebarOpen !== effectiveOpen;
+    const hadFocus = state.swarmDisplayMounted && el.contextSidebar.contains(document.activeElement);
+    if (state.swarmDisplayMounted && changed && !effectiveOpen) {
+      state.swarmSidebarScroll = el.runSidebarList.scrollTop;
+      if (state.projectPopoverOpen) setProjectPopoverOpen(false);
+    }
+    state.sidebarOpen = effectiveOpen;
+    const overlay = swarmSidebarOverlay();
     el.contextSidebar.classList.toggle('is-collapsed', !state.sidebarOpen);
+    el.dashboardShell.classList.toggle('is-sidebar-open', state.sidebarOpen);
     el.toggleSidebarBtn.setAttribute('aria-expanded', state.sidebarOpen ? 'true' : 'false');
-    el.sidebarBackdrop.classList.toggle('hidden', !(state.sidebarOpen && isMobile));
+    el.sidebarBackdrop.classList.toggle('hidden', !(state.sidebarOpen && overlay && !swarmAutoChrome()));
+    if (state.swarmDisplayMounted) {
+      el.swarmLeftEdge?.setAttribute('aria-expanded', String(state.sidebarOpen));
+      el.contextSidebar.inert = !state.sidebarOpen;
+      if (changed && effectiveOpen) {
+        state.swarmFrontLayer = 'sidebar';
+        el.runSidebarList.scrollTop = state.swarmSidebarScroll;
+      }
+      if (!effectiveOpen && returnFocus && hadFocus && !swarmDialogOpen()) (state.swarmTopbarOpen ? el.toggleSidebarBtn : el.swarmLeftEdge)?.focus();
+      if (changed) syncSwarmIdleTimers();
+    }
   }
 
   function setProjectPopoverOpen(open) {
+    const changed = state.projectPopoverOpen !== Boolean(open);
+    if (open && state.swarmDisplayMounted) closeExportMenu();
     state.projectPopoverOpen = Boolean(open);
     el.projectPopover.classList.toggle('hidden', !state.projectPopoverOpen);
     el.projectSwitcherBtn.setAttribute('aria-expanded', state.projectPopoverOpen ? 'true' : 'false');
@@ -2291,6 +2920,7 @@
       renderProjectPopover();
       el.projectSearchInput.focus();
     }
+    if (changed) syncSwarmIdleTimers();
   }
 
   function projectName(project) {
@@ -2646,6 +3276,10 @@
   function renderRunSidebar() {
     const q = state.runSearchQuery.trim().toLowerCase();
     const filter = state.runStatusFilter;
+    if (state.swarmDisplayMounted) {
+      const count = Number(filter !== 'all') + Number(state.allModes) + Number(state.runSource !== 'all');
+      el.swarmFilterCount.textContent = count ? ` · ${count} 项生效` : '';
+    }
     renderRunModeToggle();
     for (const pill of el.runSourceToggle.querySelectorAll('[data-run-source]')) {
       const active = pill.dataset.runSource === state.runSource;
@@ -2903,6 +3537,7 @@
     el.cmdPaletteBackdrop.classList.remove('hidden');
     renderCommandPalette();
     el.cmdPaletteInput.focus();
+    syncSwarmIdleTimers();
   }
 
   function closeCommandPalette(returnFocus = true) {
@@ -2910,7 +3545,11 @@
     state.cmdPaletteOpen = false;
     el.cmdPaletteBackdrop.setAttribute('aria-hidden', 'true');
     el.cmdPaletteBackdrop.classList.add('hidden');
-    if (returnFocus) (state.cmdActiveOnly ? el.globalActiveBadge : el.cmdPaletteTrigger).focus();
+    if (returnFocus) {
+      const target = state.cmdActiveOnly ? el.globalActiveBadge : el.cmdPaletteTrigger;
+      (target.closest('.hidden, [inert]') && swarmAutoChrome() ? el.swarmTopEdge : target).focus();
+    }
+    syncSwarmIdleTimers();
   }
 
   async function executeCommandEntry(kind, id) {
@@ -3012,7 +3651,7 @@
   }
 
   function renderProjectWriteRisk() {
-    const warning = document.getElementById('projectWriteRisk');
+    const warning = el.projectWriteRisk;
     const project = projectFor(state.selectedProjectId);
     const id = project?.canonical_project_id || project?.id ||
       (state.run ? canonicalRunProject(state.run) : state.selectedProjectId);
@@ -3142,13 +3781,16 @@
     renderProjectWriteRisk();
     renderRunAlertsBanner();
     const run = state.run || state.runs.find((r) => String(r.id) === String(state.selectedRunId));
+    if (swarmPlacements.length && (run || !state.selectedRunId)) setSwarmDisplayMounted(isSwarmDashboard());
     const effectiveMode = String(run?.mode || PAGE_MODE || '').toLowerCase();
     if (effectiveMode && el.dashboardShell?.setAttribute) {
       el.dashboardShell.setAttribute('data-mode', effectiveMode);
     }
-    el.contextStatus.textContent = state.loadState === 'error' ? `加载失败：${state.loadError}。可切换项目或入口，也可点击「立即同步」重试。` : state.loadState === 'loading' ? '正在加载所选任务…' : '';
+    el.dashboardShell.classList.toggle('swarm-dashboard', isSwarmDashboard());
+    el.contextStatus.textContent = state.snapshotSyncError ? `同步失败，当前显示上次成功加载的快照：${state.snapshotSyncError}` :
+      state.loadState === 'error' ? `加载失败：${state.loadError}。可切换项目或入口，也可点击「立即同步」重试。` : state.loadState === 'loading' ? '正在加载所选任务…' : '';
     el.contextStatus.classList.toggle('hidden', !el.contextStatus.textContent);
-    el.contextStatus.classList.toggle('is-error', state.loadState === 'error');
+    el.contextStatus.classList.toggle('is-error', state.loadState === 'error' || Boolean(state.snapshotSyncError));
     if (el.runArchiveBtn) {
       const canClose = Boolean(run && String(run.status || '').toLowerCase() === 'active');
       el.runArchiveBtn.classList.toggle('hidden', !canClose);
@@ -3272,19 +3914,19 @@
     }
 
     if (tabName !== 'graph') stopGraphReplay();
-    if (tabName === 'board' && state.autoScroll) {
+    if (tabName === 'board' && state.autoScroll && (!isSwarmDashboard() || !state.boardNewCount)) {
       scrollFeedToBottom();
     } else if (tabName === 'members') {
       renderWorkers();
     } else if (tabName === 'graph') {
-      renderGraph();
+      renderRelationshipTab();
     }
     el.tabButtons.find((btn) => btn.getAttribute('data-tab') === tabName)?.focus();
   }
 
   function syncInspectorMode() {
     const modal = state.inspectorOpen && window.innerWidth <= 1080;
-    for (const background of el.inspectorBackground) background.inert = modal;
+    for (const background of el.inspectorBackground) background.inert = modal || (background === el.dashboardTopbar && !state.swarmTopbarOpen);
     if (modal) {
       el.inspectorDrawer.setAttribute('role', 'dialog');
       el.inspectorDrawer.setAttribute('aria-modal', 'true');
@@ -3298,23 +3940,36 @@
 
   function setInspectorOpen(open) {
     const wasOpen = state.inspectorOpen;
+    if (!open && swarmAutoChrome() && state.swarmInspectorPinned) {
+      state.swarmInspectorPinned = false;
+      renderSwarmDisplayPreference();
+      saveSwarmDisplay();
+    }
     if (open && !wasOpen) {
       const trigger = document.activeElement;
       state.inspectorReturnFocus = { trigger, workerId: trigger?.closest('[data-worker-id]')?.getAttribute('data-worker-id') };
     }
     state.inspectorOpen = Boolean(open);
     el.inspectorDrawer.classList.toggle('hidden', !state.inspectorOpen);
+    el.dashboardShell.classList.toggle('is-inspector-open', state.inspectorOpen);
+    el.swarmRightEdge?.setAttribute('aria-expanded', String(state.inspectorOpen));
     el.toggleInspectorBtn.classList.toggle('active', state.inspectorOpen);
     el.toggleInspectorBtn.setAttribute('aria-expanded', state.inspectorOpen ? 'true' : 'false');
     syncInspectorMode();
-    if (open && !wasOpen) el.inspectorTitle.focus();
+    if (open && !wasOpen && !(swarmAutoChrome() && swarmInput.pointer === el.swarmRightEdge)) el.inspectorTitle.focus();
     if (!open && wasOpen) {
-      const { trigger, workerId } = state.inspectorReturnFocus;
-      let target = trigger?.isConnected ? trigger : workerId ? el.workersList.querySelector(`[data-worker-id="${CSS.escape(workerId)}"]`) : null;
-      if (!target || target.closest('.hidden')) target = el.toggleInspectorBtn;
-      target.focus();
+      const { trigger, workerId } = state.inspectorReturnFocus || {};
+      const hadFocus = el.inspectorDrawer.contains(document.activeElement);
+      if (hadFocus || !swarmAutoChrome()) {
+        let target = trigger?.isConnected ? trigger : workerId ? el.workersList.querySelector(`[data-worker-id="${CSS.escape(workerId)}"]`) : null;
+        if (!target || target.closest('.hidden, [inert]')) {
+          target = !state.swarmTopbarOpen ? (el.swarmRightEdge || el.swarmTopEdge) : state.swarmDisplayMounted && !state.swarmMoreOpen ? el.swarmMoreBtn : el.toggleInspectorBtn;
+        }
+        target?.focus();
+      }
       state.inspectorReturnFocus = null;
     }
+    if (wasOpen !== state.inspectorOpen) syncSwarmIdleTimers();
   }
 
   // ---------- 页签 2：任务包、文件所有权矩阵与成员列表 ----------
@@ -3489,6 +4144,15 @@
 
   function renderSessionSubagentsSection() {
     if (!state.sessionSubagents.length) return '';
+    if (isSwarmDashboard()) {
+      const detailKey = 'members-session-subagents';
+      return `
+        <details class="ag-retired-group unregistered-subagents-wrap" data-overview-detail="${detailKey}" ${state.overviewExpanded.has(detailKey) ? 'open' : ''}>
+          <summary><span class="tabular">主会话未登记原生子代理 · ${state.sessionSubagents.length}</span>${AG_CHEVRON_DOWN_SVG}</summary>
+          ${renderSubagentTree(state.sessionSubagents, false)}
+        </details>
+      `;
+    }
     return `
       <div class="member-group-block unregistered-subagents-wrap">
         <div class="member-group-label tabular">主会话未登记原生子代理 · ${state.sessionSubagents.length}</div>
@@ -3496,6 +4160,78 @@
       </div>
     `;
   }
+
+  function swarmAvatarTone(name) {
+    const text = String(name || '');
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+    return hash % 6;
+  }
+
+  function renderSwarmAvatar(name, role = 'unknown', size = 'md') {
+    const clean = normalizeHandle(name || '');
+    const lower = clean.toLowerCase();
+    const normRole = String(role || '').toLowerCase();
+    const isCoord = lower === 'coordinator' || normRole === 'coordinator';
+    const isHuman = lower === 'human' || normRole === 'human';
+    if (isCoord) {
+      const iconSize = size === 'sm' ? 14 : size === 'lg' ? 22 : 18;
+      return `<span class="ag-avatar ag-avatar-${size} ag-avatar-coord" aria-hidden="true"><svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"></circle></svg></span>`;
+    }
+    if (isHuman) {
+      return `<span class="ag-avatar ag-avatar-${size} ag-avatar-human" aria-hidden="true">人</span>`;
+    }
+    const initials = (clean.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || clean.slice(0, 2) || '?').toUpperCase();
+    const tone = swarmAvatarTone(clean || normRole);
+    return `<span class="ag-avatar ag-avatar-${size} ag-avatar-tone-${tone}" aria-hidden="true">${escapeHtml(initials)}</span>`;
+  }
+
+  function formatShortBoardTime(raw) {
+    const ms = parseTimestampMs(raw);
+    if (ms === null) return formatLocalTime(raw);
+    const d = new Date(ms);
+    const month = d.getMonth() + 1;
+    const day = d.getDate();
+    const hours = d.getHours();
+    const mins = String(d.getMinutes()).padStart(2, '0');
+    return `${month}月${day}日 ${hours}:${mins}`;
+  }
+
+  function formatDurationChinese(messages) {
+    if (!Array.isArray(messages) || messages.length < 2) return '';
+    const first = parseTimestampMs(messages[0]?.created_at);
+    const last = parseTimestampMs(messages[messages.length - 1]?.created_at);
+    if (first === null || last === null || last <= first) return '';
+    const sec = Math.max(1, Math.round((last - first) / 1000));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `共耗时 ${h} 小时 ${m} 分钟`;
+    if (m > 0) return `共耗时 ${m} 分钟 ${s} 秒`;
+    return `共耗时 ${s} 秒`;
+  }
+
+  function swarmWorkerModelBadge(name) {
+    if (!name) return '';
+    const clean = normalizeHandle(name);
+    if (clean.toLowerCase() === 'coordinator') {
+      const rm = resolveRunModels(state.run);
+      const model = rm.liveModel || rm.primaryModel;
+      const effort = rm.liveModel ? rm.liveEffort : rm.primaryEffort;
+      return model ? renderModelBadge(model, effort, { source: rm.liveModel ? 'live' : rm.primarySource, provider: state.run?.codex_model_provider, threadId: state.run?.session_id, compact: true }) : '';
+    }
+    const worker = state.workers.find((item) => item.name === name || normalizeHandle(item.name) === clean);
+    if (!worker || !worker.model) return '';
+    return renderModelBadge(worker.model, worker.reasoning_effort, {
+      source: worker.model_source || 'snapshot',
+      provider: worker.model_provider,
+      threadId: worker.codex_thread_id,
+      compact: true,
+    });
+  }
+
+  const AG_CHEVRON_DOWN_SVG = '<svg class="ag-chevron" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"></path></svg>';
+  const AG_CHEVRON_RIGHT_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"></path></svg>';
 
   function renderMemberRow(w) {
     const isSelected = String(w.id) === String(state.selectedWorkerId);
@@ -3512,9 +4248,74 @@
       threadId: w.codex_thread_id,
       compact: true,
     });
+    const swarm = isSwarmDashboard();
+    const assignedSteps = swarm ? state.workflow?.steps.filter((step) => step.owner === w.name || step.verifier === w.name) : null;
+    const latest = swarm ? state.messages.findLast((msg) => normalizeHandle(msg.sender) === normalizeHandle(w.name)) : null;
     const subTree = Array.isArray(w.subagents) && w.subagents.length > 0
       ? renderSubagentTree(w.subagents, false)
       : '';
+
+    if (swarm) {
+      const handle = normalizeHandle(w.name);
+      const summaryLine = latest ? messageSummary(latest) : (w.current_task || '尚未记录工作内容');
+      const endedOrRetired = isRunEnded() || status === 'stopped' || status === 'killed';
+      const showHeartbeat = (!isRunEnded() && (status === 'working' || status === 'waiting')) || stalled;
+      const hasHostObs = Boolean(hostObservation(w));
+      const hostObs = (!endedOrRetired || hasHostObs) ? renderHostObservation(w) : '';
+      const effortChip = renderEffortPlanChip(w);
+      const wsInfo = ws && (unmergedCount > 0 || (!endedOrRetired && unmergedCount !== null))
+        ? `<span>${unmergedCount > 0 ? `${unmergedCount} 处变更` : '无未合入变更'}</span>`
+        : (!endedOrRetired && ws ? '<span>工作区未检查</span>' : '');
+      const extraBits = [
+        assignedSteps?.length ? `<span>步骤：${assignedSteps.map(swarmStepButton).join(' ')}</span>` : '',
+        port ? `<span class="mono">:${escapeHtml(port)}</span>` : '',
+        wsInfo,
+        hostObs ? `<span>${hostObs}</span>` : '',
+      ].filter(Boolean);
+      const rightMetaParts = [
+        modelBadge,
+        showHeartbeat ? `<span
+          class="pill-badge heartbeat-age ${stalled ? 'tint-warning' : 'tint-muted'}"
+          data-heartbeat="${escapeHtml(w.last_heartbeat_at || '')}"
+          data-threshold="${escapeHtml(w.stall_threshold_sec || 300)}"
+          data-status="${escapeHtml(status)}"
+          data-alerted="${w.stalled_alerted ? '1' : '0'}"
+        >${escapeHtml(formatAge(ageSec))}</span>` : '',
+        latest ? `<span class="mono">#${escapeHtml(latest.seq)}</span>` : '',
+      ].filter(Boolean);
+      return `
+        <div class="member-list-item" role="listitem">
+          <button
+            type="button"
+            class="member-row ${isSelected ? 'selected' : ''}"
+            data-worker-id="${escapeHtml(w.id)}"
+          >
+            ${renderSwarmAvatar(handle, role, 'md')}
+            <div class="ag-member-body">
+              <div class="ag-member-top">
+                <div class="ag-member-id-wrap">
+                  <span class="ag-member-handle">@${escapeHtml(handle)}</span>
+                  <span class="ag-member-role-desc">${escapeHtml(labelRole(role))}</span>
+                  ${effortChip}
+                  ${status === 'working' || status === 'waiting' ? renderMemberStatusPill(status, false) : ''}
+                  ${stalled ? '<span class="pill-badge tint-warning">心跳过期 · 待观察</span>' : ''}
+                  ${isPostCloseSpawnUnconfirmed(w) && !isLeftoverWorker(w) ? '<span class="pill-badge tint-warning">归档后确认派发 · 待收尾</span>' : ''}
+                </div>
+                <div class="ag-member-right-meta tabular">
+                  ${rightMetaParts.join('<span aria-hidden="true">·</span>')}
+                </div>
+              </div>
+              <p class="ag-member-summary">${escapeHtml(summaryLine)}</p>
+            </div>
+          </button>
+          ${extraBits.length || latest ? `<div class="ag-member-extra" style="padding:0 14px 8px 65px;">
+            ${extraBits.join('<span aria-hidden="true">·</span>')}
+            ${latest ? `<button type="button" class="ag-member-seq-btn" data-open-seq="${escapeHtml(latest.seq)}">查看 #${escapeHtml(latest.seq)}</button>` : ''}
+          </div>` : ''}
+          ${subTree}
+        </div>
+      `;
+    }
 
     return `
       <div class="member-list-item" role="listitem">
@@ -3573,26 +4374,70 @@
     `;
   }
 
+  function renderSwarmCoordinatorMemberRow() {
+    const run = state.run;
+    if (!run) return '';
+    const latest = state.messages.findLast((msg) => normalizeHandle(msg.sender).toLowerCase() === 'coordinator');
+    const rm = resolveRunModels(run);
+    const model = rm.liveModel || rm.primaryModel;
+    const effort = rm.liveModel ? rm.liveEffort : rm.primaryEffort;
+    const modelBadge = model ? renderModelBadge(model, effort, {
+      source: rm.liveModel ? 'live' : rm.primarySource,
+      provider: run.codex_model_provider,
+      threadId: run.session_id,
+      compact: true,
+    }) : '';
+    const summary = latest ? messageSummary(latest) : (state.taskPacket?.goal || run.trigger_prompt || '主协调者负责编排、验收门禁与集成收尾。');
+    return `
+      <div class="member-list-item" role="listitem">
+        <div class="member-row" style="cursor:default;">
+          ${renderSwarmAvatar('coordinator', 'coordinator', 'md')}
+          <div class="ag-member-body">
+            <div class="ag-member-top">
+              <div class="ag-member-id-wrap">
+                <span class="ag-member-handle">@coordinator</span>
+                <span class="ag-member-role-desc">协调者</span>
+              </div>
+              <div class="ag-member-right-meta tabular">
+                ${modelBadge}
+                ${latest ? `<button type="button" class="ag-member-seq-btn" data-open-seq="${escapeHtml(latest.seq)}">· #${escapeHtml(latest.seq)}</button>` : ''}
+              </div>
+            </div>
+            <p class="ag-member-summary">${escapeHtml(summary)}</p>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderWorkers() {
-    const focusedWorker = el.workersList.contains(document.activeElement)
-      ? document.activeElement.closest('.member-row')?.getAttribute('data-worker-id') : null;
-    const workers = state.workers;
-    const stalledCount = workers.filter(isWorkerStalled).length;
+    if (state.swarmDisplayMounted) el.swarmWorkspaceRisk.classList.toggle('hidden', !swarmConflictWorker());
+    const focused = el.workersList.contains(document.activeElement) ? document.activeElement : null;
+    const focusKey = ['data-worker-id', 'data-swarm-step', 'data-open-seq'].find((key) => focused?.getAttribute(key) != null);
+    const focusSelector = focusKey ? `[${focusKey}="${CSS.escape(focused.getAttribute(focusKey))}"]` : null;
+    const swarm = isSwarmDashboard();
+    const query = swarm ? state.swarmMemberSearchQuery.trim().toLowerCase() : '';
+    const allWorkers = state.workers;
+    const workers = query
+      ? allWorkers.filter((w) => [w.name, w.role, labelRole(w.role), w.current_task, w.model, w.reasoning_effort].filter(Boolean).join(' ').toLowerCase().includes(query))
+      : allWorkers;
+    const stalledCount = allWorkers.filter(isWorkerStalled).length;
     const totalHelpers = state.helperSubagents.length + state.sessionSubagents.length;
     el.workersSummaryMeta.innerHTML = `
-      <span class="pill-badge tint-muted tabular">共 ${workers.length} 名</span>
+      <span class="pill-badge tint-muted tabular">共 ${allWorkers.length} 名</span>
       ${totalHelpers > 0 ? `<span class="pill-badge tint-cyan tabular">辅助子代理 ${totalHelpers} 名</span>` : ''}
-      ${stalledCount > 0 ? `<span class="pill-badge tint-danger tabular">${stalledCount} 名心跳异常</span>` : ''}
+      ${stalledCount > 0 ? `<span class="pill-badge tabular ${swarm ? 'tint-warning' : 'tint-danger'}">${stalledCount} 名${swarm ? '心跳过期 · 待观察' : '心跳异常'}</span>` : ''}
     `;
 
-    if (workers.length === 0) {
+    if (allWorkers.length === 0 && !swarm) {
       el.workersList.innerHTML = '<div class="empty-state">当前运行任务尚未注册成员。</div>' + renderSessionSubagentsSection();
-      if (focusedWorker) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'members').focus();
+      if (focused) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'members').focus();
       return;
     }
 
     const activeWorkers = workers.filter((w) => ['waiting', 'working'].includes(String(w.status || 'unknown').toLowerCase()));
     const retiredWorkers = workers.filter((w) => ['stopped', 'killed'].includes(String(w.status || '').toLowerCase()));
+    const unknownWorkers = workers.filter((w) => !['waiting', 'working', 'stopped', 'killed'].includes(String(w.status || '').toLowerCase()));
 
     const activeSort = (a, b) => {
       const aStall = isWorkerStalled(a) ? 0 : 1;
@@ -3607,38 +4452,65 @@
     activeWorkers.sort(activeSort);
 
     const blocks = [];
-    blocks.push(isRunEnded() && activeWorkers.length > 0 ? renderLeftoverMembersBlock(activeWorkers) : `
-      <div class="member-group-block">
-        <div class="member-group-label tabular">登记为执行中 / 待命 · ${activeWorkers.length}</div>
-        <div class="member-list-card" ${activeWorkers.length > 0 ? 'role="list"' : ''}>
-          ${
-            activeWorkers.length > 0
-              ? activeWorkers.map(renderMemberRow).join('')
-              : '<div class="empty-state">当前无正在执行或待命的活跃成员。</div>'
-          }
-        </div>
-      </div>
-    `);
-
-    if (retiredWorkers.length > 0) {
-      blocks.push(`
+    if (swarm) {
+      const showCoord = !query || 'coordinator 协调者 主协调者'.includes(query) ||
+        String(resolveRunModels(state.run).liveModel || resolveRunModels(state.run).primaryModel || '').toLowerCase().includes(query);
+      const coordRow = showCoord ? renderSwarmCoordinatorMemberRow() : '';
+      if (isRunEnded() && activeWorkers.length > 0) {
+        if (coordRow) blocks.push(`<div class="member-list-card" role="list">${coordRow}</div>`);
+        blocks.push(renderLeftoverMembersBlock(activeWorkers));
+      } else {
+        const topRows = coordRow + activeWorkers.map(renderMemberRow).join('');
+        if (topRows) blocks.push(`<div class="member-list-card" role="list">${topRows}</div>`);
+      }
+      if (retiredWorkers.length > 0) {
+        blocks.push(`
+          <details class="ag-retired-group" open>
+            <summary><span>已退役 ${retiredWorkers.length}</span>${AG_CHEVRON_DOWN_SVG}</summary>
+            <div class="member-list-card is-retired" role="list">
+              ${retiredWorkers.map(renderMemberRow).join('')}
+            </div>
+          </details>
+        `);
+      }
+      if (unknownWorkers.length > 0) {
+        blocks.push(`<div class="member-group-block"><div class="member-group-label">其他 / 未记录状态</div><div class="member-list-card" role="list">${unknownWorkers.map(renderMemberRow).join('')}</div></div>`);
+      }
+      if (!blocks.length) {
+        blocks.push(`<div class="empty-state">${query ? '没有匹配当前关键词的成员。' : '当前运行任务尚未注册成员。'}</div>`);
+      }
+      if (state.sessionSubagents.length > 0) blocks.push(renderSessionSubagentsSection());
+    } else {
+      blocks.push(isRunEnded() && activeWorkers.length > 0 ? renderLeftoverMembersBlock(activeWorkers) : `
         <div class="member-group-block">
-          <div class="member-group-label tabular">登记为暂停 / 终止 · ${retiredWorkers.length}</div>
-          <div class="member-list-card is-retired" role="list">
-            ${retiredWorkers.map(renderMemberRow).join('')}
+          <div class="member-group-label tabular">登记为执行中 / 待命 · ${activeWorkers.length}</div>
+          <div class="member-list-card" ${activeWorkers.length > 0 ? 'role="list"' : ''}>
+            ${
+              activeWorkers.length > 0
+                ? activeWorkers.map(renderMemberRow).join('')
+                : '<div class="empty-state">当前无正在执行或待命的活跃成员。</div>'
+            }
           </div>
         </div>
       `);
+      if (retiredWorkers.length > 0) {
+        blocks.push(`
+          <div class="member-group-block">
+            <div class="member-group-label tabular">登记为暂停 / 终止 · ${retiredWorkers.length}</div>
+            <div class="member-list-card is-retired" role="list">
+              ${retiredWorkers.map(renderMemberRow).join('')}
+            </div>
+          </div>
+        `);
+      }
+      if (unknownWorkers.length) blocks.push(`<div class="member-group-block"><div class="member-group-label">其他 / 未记录状态</div><div class="member-list-card" role="list">${unknownWorkers.map(renderMemberRow).join('')}</div></div>`);
+      if (state.sessionSubagents.length > 0) blocks.push(renderSessionSubagentsSection());
     }
 
-    const unknownWorkers = workers.filter((w) => !['waiting', 'working', 'stopped', 'killed'].includes(w.status));
-    if (unknownWorkers.length) blocks.push(`<div class="member-group-block"><div class="member-group-label">其他 / 未记录状态</div><div class="member-list-card" role="list">${unknownWorkers.map(renderMemberRow).join('')}</div></div>`);
-    if (state.sessionSubagents.length > 0) blocks.push(renderSessionSubagentsSection());
     el.workersList.innerHTML = blocks.join('');
-    if (focusedWorker) {
-      const row = el.workersList.querySelector(`[data-worker-id="${CSS.escape(focusedWorker)}"]`);
-      if (row) row.focus();
-      else el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'members').focus();
+    if (focused) {
+      (focusSelector && el.workersList.querySelector(focusSelector) ||
+        el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'members')).focus({ preventScroll: true });
     }
   }
 
@@ -3652,11 +4524,13 @@
       node.textContent = formatAge(age);
 
       const overdue = state.run?.status === 'active' && status === 'working' && age !== null && age > threshold;
-      node.classList.toggle('tint-danger', overdue);
+      const swarm = isSwarmDashboard();
+      node.classList.toggle('tint-danger', overdue && !swarm);
+      if (swarm) node.classList.toggle('tint-warning', overdue);
       node.classList.toggle('tint-muted', !overdue);
       const row = node.closest('.member-row');
       if (row) {
-        row.classList.toggle('stalled', overdue);
+        row.classList.toggle('stalled', overdue && !swarm);
       }
     }
   }
@@ -3766,12 +4640,21 @@
     }
   }
 
+  function isWorkflowSystemMessage(msg) {
+    if (!msg) return false;
+    return normalizeChannel(msg.channel) === 'workflow' || normalizeHandle(msg.sender).toLowerCase() === 'workflow';
+  }
+
   function getFilteredMessages() {
     const chFilter = state.activeChannel;
     const mentionFilter = state.mentionFilter.trim().toLowerCase();
     const q = state.searchQuery.trim().toLowerCase();
+    const hideWorkflow = isSwarmDashboard() && !state.boardShowWorkflow && chFilter !== 'workflow';
 
     return state.messages.filter((msg) => {
+      if (hideWorkflow && isWorkflowSystemMessage(msg)) {
+        return false;
+      }
       if (chFilter !== 'all' && normalizeChannel(msg.channel) !== chFilter) {
         return false;
       }
@@ -3815,7 +4698,14 @@
 
   function scrollFeedToBottom() {
     el.boardFeed.scrollTop = el.boardFeed.scrollHeight;
+    if (isSwarmDashboard()) state.boardNewCount = 0;
     el.jumpLatestBtn.classList.add('hidden');
+  }
+
+  function renderBoardNewCount() {
+    if (!isSwarmDashboard()) return;
+    el.jumpLatestBtn.textContent = state.boardNewCount ? `本页新到 ${state.boardNewCount} 条 · 跳至最新` : '跳至最新';
+    el.jumpLatestBtn.classList.toggle('hidden', state.boardNewCount === 0);
   }
 
   function roleResponsibility(role) {
@@ -3862,10 +4752,21 @@
     if (progress === null) return `<section class="overview-section">${heading}<p class="muted-caption">推进状态未加载，请同步后查看。</p></section>`;
     const labels = {ready: '有可推进事项', completed: '步骤已完成', inactive: '任务非活动', normal_wait: '正常等待', dependency_wait: '等待前序步骤', user_decision: '等待用户决策', needs_reconciliation: '需要核对', host_unknown: '需要观察宿主状态', no_progress: '无可执行推进'};
     const toneMap = {ready: 'tint-success', completed: 'tint-primary', inactive: 'tint-muted', normal_wait: 'tint-cyan', dependency_wait: 'tint-violet', user_decision: 'tint-warning', needs_reconciliation: 'tint-danger', host_unknown: 'tint-warning', no_progress: 'tint-muted'};
-    const label = labels[progress.classification] || `未识别推进状态：${progress.classification}`;
-    const tone = toneMap[progress.classification] || 'tint-muted';
-    const blockers = progress.blockers.map((item) => `<li>${escapeHtml(item.reason)}</li>`).join('');
-    return `<section class="overview-section" aria-label="当前推进与协调待办"><div class="overview-section-heading"><h2>当前推进</h2><span class="pill-badge ${tone}">${escapeHtml(label)}${progress.coordinator_required ? ' · 等待协调者处理' : ''}</span></div><p class="overview-footnote">依据登记事实判断，不代表宿主实时状态；心跳过期只要求观察，不会自动唤醒成员。</p>${blockers ? `<details class="workflow-blockers" data-overview-detail="progress-blockers" ${state.overviewExpanded.has('progress-blockers') ? 'open' : ''}><summary>查看 ${progress.blockers.length} 项阻塞依据</summary><ul>${blockers}</ul></details>` : ''}</section>`;
+    const rework = progress.incomplete && !isRunEnded()
+      ? progress.potential_candidates.filter((item) => item.kind === 'workflow_gate_required' && item.state === 'rework')
+      : [];
+    const waitingForRework = progress.classification === 'normal_wait' && rework.length > 0;
+    const label = waitingForRework ? '待协调者派发返工' : labels[progress.classification] || `未识别推进状态：${progress.classification}`;
+    const tone = waitingForRework ? 'tint-warning' : toneMap[progress.classification] || 'tint-muted';
+    const blockers = progress.blockers.map((item) => {
+      const identity = item.kind === 'native_failure' ? `@${item.recipient} · ${item.action_id} · ` : '';
+      return `<li>${escapeHtml(identity + item.reason)}</li>`;
+    }).join('');
+    const reworkRows = rework.map((step) => {
+      const next = step.execution_kind === 'coordinator_local' ? '由协调者处理本地返工' : '先核对原作者的宿主状态，再派发返工';
+      return `<li><strong>${escapeHtml(step.step_key)} · @${escapeHtml(step.owner)}</strong>：${next}</li>`;
+    }).join('');
+    return `<section class="overview-section" aria-label="当前推进与协调待办"><div class="overview-section-heading"><h2>当前推进</h2><span class="pill-badge ${tone}">${escapeHtml(label)}${progress.coordinator_required && !waitingForRework ? ' · 等待协调者处理' : ''}</span></div><p class="overview-footnote">依据登记事实判断，不代表宿主实时状态；心跳过期只要求观察，不会自动唤醒成员。</p>${reworkRows ? `<ul>${reworkRows}</ul>` : ''}${blockers ? `<details class="workflow-blockers" data-overview-detail="progress-blockers" ${state.overviewExpanded.has('progress-blockers') ? 'open' : ''}><summary>查看 ${progress.blockers.length} 项阻塞依据</summary><ul>${blockers}</ul></details>` : ''}</section>`;
   }
 
   function renderResumeContext() {
@@ -3945,7 +4846,8 @@
 
   function hostObservation(worker) {
     if (!worker.agent_id || state.workflow === null) return null;
-    const observations = state.workflow.steps.map((step) => step.checkpoint?.native_observation)
+    const observations = state.workflow.steps.map((step) =>
+      step.checkpoint?.native_observations?.[worker.agent_id] ?? step.checkpoint?.native_observation)
       .filter((observation) => observation?.agent_id === worker.agent_id);
     observations.sort((a, b) => parseTimestampMs(b.observed_at) - parseTimestampMs(a.observed_at));
     return observations[0] || null;
@@ -3956,7 +4858,7 @@
     if (!observation) return '宿主：未观察';
     const timestamp = parseTimestampMs(observation.observed_at);
     if (timestamp === null || timestamp > Date.now()) return '宿主：观察时间异常';
-    const labels = { running: '执行中', active: '执行中', idle: '空闲', completed: '本轮结束', interrupted: '已中断', stopped: '已暂停', killed: '已终止', errored: '错误' };
+    const labels = { running: '执行中', active: '执行中', idle: '空闲', completed: '本轮结束', ended: '已结束', interrupted: '已中断', stopped: '已暂停', killed: '已终止', errored: '错误' };
     const stale = Date.now() - timestamp > 30000;
     const iso = new Date(timestamp).toISOString();
     // 任务结束后旧观察只是历史快照，不能当作宿主仍在执行。
@@ -3988,7 +4890,7 @@
     const btn = `          <button type="button" class="overview-member" data-worker-id="${escapeHtml(w.id)}">
             <span class="overview-member-role">${renderRoleBadge(w.role, false)}<span>${escapeHtml(labelRole(w.role))}<small>@${escapeHtml(w.name)}</small></span></span>
             <span class="overview-member-work"><span>${escapeHtml(roleResponsibility(w.role))}</span><span class="overview-current-task">最近登记工作：${escapeHtml(w.current_task || '尚未记录')}</span></span>
-            <span class="overview-member-state">${modelBadge}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, isWorkerStalled(w))}${renderHostObservation(w)}</span>
+            <span class="overview-member-state">${modelBadge}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, !isSwarmDashboard() && isWorkerStalled(w))}${renderHostObservation(w)}</span>
           </button>`;
     return subTree ? `<div class="overview-member-wrap">${btn}${subTree}</div>` : btn;
   }
@@ -4046,7 +4948,8 @@
     const stepCount = state.workflow?.steps?.length || 0;
     const doneStepCount = (state.workflow?.steps || []).filter((s) => s.state === 'done').length;
 
-    const attentionCardClass = stalledCount > 0 || totalAttention > 2 ? 'is-danger' : totalAttention > 0 ? 'is-alert' : 'is-healthy';
+    const swarm = isSwarmDashboard();
+    const attentionCardClass = !swarm && (stalledCount > 0 || totalAttention > 2) ? 'is-danger' : totalAttention > 0 ? 'is-alert' : 'is-healthy';
     return `
       <div class="overview-kpi-strip tabular">
         <div class="kpi-card">
@@ -4059,8 +4962,8 @@
           <div class="kpi-value">${totalAttention} 项</div>
           <div class="kpi-sub">门禁阻塞 ${workflowBlockers} · 未处置任务 ${inboxBlocking}</div>
         </div>
-        <div class="kpi-card ${stalledCount > 0 ? 'is-danger' : ''}">
-          <div class="kpi-label"><span>活跃代理 / 成员</span>${leftover.length > 0 ? `<span class="chip-tag tint-warning">${leftover.length} 名登记未收尾</span>` : `<span class="chip-tag ${stalledCount > 0 ? 'tint-danger' : 'tint-primary'}">${stalledCount > 0 ? `${stalledCount} 停滞` : '心跳正常'}</span>`}</div>
+        <div class="kpi-card ${stalledCount > 0 && !swarm ? 'is-danger' : ''}">
+          <div class="kpi-label"><span>活跃代理 / 成员</span>${leftover.length > 0 ? `<span class="chip-tag tint-warning">${leftover.length} 名登记未收尾</span>` : `<span class="chip-tag ${stalledCount > 0 ? (swarm ? 'tint-warning' : 'tint-danger') : 'tint-primary'}">${stalledCount > 0 ? `${stalledCount} ${swarm ? '心跳过期 · 待观察' : '停滞'}` : swarm ? '无过期心跳告警' : '心跳正常'}</span>`}</div>
           <div class="kpi-value">${workingCount} 执行 · ${waitingCount} 待命</div>
           <div class="kpi-sub">共 ${state.workers.length} 名登记（已暂停/终止 ${retired.length}${leftover.length > 0 ? ` · 任务已结束、登记未收尾 ${leftover.length}` : ''}）</div>
         </div>
@@ -4072,12 +4975,429 @@
       </div>`;
   }
 
+  function swarmStepButton(step) {
+    return `<button type="button" class="swarm-link" data-swarm-step="${escapeHtml(step.id)}">${escapeHtml(step.step_key)}</button>`;
+  }
+
+  function swarmWorkerLink(name) {
+    if (!name) return '未登记';
+    const worker = state.workers.find((item) => item.name === name);
+    return worker ? `<button type="button" class="swarm-link" data-worker-id="${escapeHtml(worker.id)}">@${escapeHtml(name)}</button>` : `@${escapeHtml(name)}`;
+  }
+
+  function renderSwarmPeople(step) {
+    return `${step.kind === 'integration' ? '' : `原作者 ${swarmWorkerLink(step.owner)} · `}验收者 ${swarmWorkerLink(step.verifier)}`;
+  }
+
+  function swarmStepStatus(step) {
+    const blockers = (state.progressStatus?.blockers ?? []).filter((item) => item.step_id === step.id);
+    const waits = state.progressStatus?.dependency_waits.find((item) => item.step_id === step.id)?.dependencies ?? [];
+    const rework = state.progressStatus?.potential_candidates.find((item) =>
+      item.step_id === step.id && item.kind === 'workflow_gate_required' && item.state === 'rework');
+    const authorStopped = state.workers.some((worker) => worker.name === step.owner && ['stopped', 'killed'].includes(worker.status));
+    const endedBinding = state.resumeContext?.binding_issues?.some((item) =>
+      item.step_id === step.id && item.role === 'owner' && item.decision_required);
+    if (step.state === 'needs_decision' || blockers.some((item) => item.kind === 'user_decision') ||
+        (step.state === 'rework' && (authorStopped || endedBinding))) {
+      return { label: '等待决策', tone: 'tint-warning', next: '原协调者核实后等待明确决定，不自动唤回' };
+    }
+    if (blockers.some((item) => ['binding_changed', 'reconcile_step'].includes(item.kind)) || step.state === 'reconciliation_required') {
+      return { label: '需要核对', tone: 'tint-warning', next: '由协调者检查已登记的门禁或绑定' };
+    }
+    if (waits.length) return { label: '等待前序步骤', tone: 'tint-violet', waits };
+    if (blockers.some((item) => item.kind === 'observe_host')) {
+      return { label: '宿主待观察', tone: 'tint-warning', next: '心跳过期；由协调者核实宿主，不据此判定停止' };
+    }
+    if (blockers.some((item) => item.kind === 'idle_incomplete')) {
+      return { label: '已观察到未推进', tone: 'tint-warning', next: '查看已记录的宿主观察' };
+    }
+    if (step.state === 'rework') {
+      const next = !rework ? '查看已登记的退回原因' : rework.execution_kind === 'coordinator_local'
+        ? '由协调者处理本地返工' : '先核对原作者的宿主状态，再由协调者派发';
+      return { label: rework ? '待派发返工' : '待原作者返工', tone: 'tint-warning', next };
+    }
+    const next = {
+      planned: '等待协调者派发', dispatched: '等待原作者开始', implementing: '等待原作者提交',
+      candidate_review: '由验收者核对候选产物', ready_to_merge: '等待协调者合入', integrating: '等待合入',
+      integrated_review: '候选通过不等于集成通过；等待集成门禁完成',
+      handoff: '等待交接确认', done: '已记录完成',
+    };
+    return { label: labelWorkflowState(step.state), tone: step.state === 'done' ? 'tint-success' : 'tint-muted', next: next[step.state] };
+  }
+
+  function renderSwarmStepEvidence(step, history = false, surface = 'tasks') {
+    const records = state.workflow.verifications.filter((item) => item.step_id === step.id);
+    if (!records.length) return '<span class="muted-caption">暂无验收记录</span>';
+    const artifacts = new Map(state.workflow.artifacts.map((item) => [item.id, item]));
+    const current = records.filter((record) => {
+      const artifact = artifacts.get(record.artifact_id);
+      return artifact && record.packet_version === step.packet_version && record.attempt === step.attempt &&
+        record.verifier === step.verifier && artifact.contract_revision === step.contract_revision &&
+        (artifact.scope !== 'integrated' ||
+          (artifact.integrated_generation ?? null) === (step.checkpoint?.integrated_generation ?? null));
+    });
+    const past = history ? records.filter((record) => !current.includes(record)).reverse() : [];
+    const render = (record) => {
+      const artifact = artifacts.get(record.artifact_id);
+      const scope = artifact?.scope === 'integrated' ? '集成验收' : '候选验收';
+      return `<li><strong>${scope} · ${escapeHtml(record.verdict)}</strong> · ${swarmWorkerLink(record.verifier)}
+        <p class="muted-caption">尝试 ${Number(record.attempt) + 1} · ${escapeHtml(formatLocalTime(record.created_at))} · <code>${escapeHtml(record.id)}</code></p>
+        <ul>${record.criteria_results.map((item) => `<li>${escapeHtml(item.criterion)}：${escapeHtml(item.status)}</li>`).join('')}
+          ${record.evidence_manifest.map((item) => `<li><code>${escapeHtml(item.path)}</code></li>`).join('')}</ul></li>`;
+    };
+    const key = `step-evidence-${history ? 'graph' : surface}-${step.id}`;
+    const label = current.length ? `本次尝试 · ${current.at(-1).verdict} · 查看证据` : '本次尝试暂无验收记录';
+    if (!current.length && !past.length) return `<span class="muted-caption">${label}</span>`;
+    return `<details class="swarm-evidence" data-overview-detail="${escapeHtml(key)}" ${state.overviewExpanded.has(key) ? 'open' : ''}>
+      <summary>${escapeHtml(current.length ? label : `查看历史验收（${past.length}）`)}</summary>
+      <p class="muted-caption">以下为登记记录，证据有效性由门禁重新核对。</p>
+      ${current.length ? `<ul>${[...current].reverse().map(render).join('')}</ul>` : `<p class="muted-caption">${label}</p>`}
+      ${past.length ? `<details><summary>历史尝试或已更换的证据（${past.length}）</summary><ul>${past.map(render).join('')}</ul></details>` : ''}
+    </details>`;
+  }
+
+  function renderSwarmNext(status, byId) {
+    if (isRunEnded()) return '';
+    if (!status.waits) return status.next ? escapeHtml(status.next) : '';
+    return `等待 ${status.waits.map((id) => byId.has(id) ? swarmStepButton(byId.get(id)) : escapeHtml(id)).join('、')}`;
+  }
+
+  function renderSwarmAttention(steps, leftover) {
+    const labels = {
+      native_failure: ['coordinator', '原生动作失败待处置', '先核对宿主，再由原协调者登记处置'],
+      reconcile_native: ['coordinator', '调用结果需核对', '先核对原调用，不自动重放'],
+      reconcile_step: ['coordinator', '步骤需要核对', '查看已登记门禁'],
+      binding_changed: ['coordinator', '绑定需要核对', '原绑定不可用，不自动更换'],
+      clarify_source: ['decision', '收件目标待澄清', '核对消息的接收对象'],
+      reconcile_inbox: ['coordinator', '回执需要核对', '检查已接收但未处置的业务回执'],
+      user_decision: ['decision', '等待明确决定', '由原协调者核实后等待明确决定'],
+      observe_host: ['observe', '心跳过期', '仅提示观察，不代表宿主已停止'],
+      idle_incomplete: ['observe', '已观察到未推进', '对照已记录的宿主状态'],
+    };
+    const ended = isRunEnded();
+    const byId = new Map(steps.map((step) => [step.id, step]));
+    const blockers = state.progressStatus?.blockers ?? [];
+    const groups = { decision: [], coordinator: [], observe: [], leftover: [] };
+    for (const item of blockers) {
+      if (!Object.hasOwn(labels, item.kind)) continue;
+      if (ended && !['native_failure', 'reconcile_native', 'reconcile_inbox'].includes(item.kind)) continue;
+      const [group, label, next] = labels[item.kind];
+      const step = byId.get(item.step_id);
+      const person = item.recipient || item.worker;
+      const detailKey = `blocker-${item.kind}-${item.action_id ?? item.step_id ?? item.source_id ?? item.message_id ?? ''}`;
+      const identity = [item.action_type, item.action_id, item.source_type, item.source_id, item.message_id].filter(Boolean).join(' · ');
+      const failure = item.kind === 'native_failure';
+      groups[ended ? 'leftover' : group].push(`<li><strong${failure ? ' class="swarm-action-failure"' : ''}>${ended && failure ? '原生动作失败（未处置）' : label}</strong>${step ? ' · ' + swarmStepButton(step) : ''}
+        ${person || step ? `<div class="swarm-step-person">${person ? swarmWorkerLink(person) : renderSwarmPeople(step)}</div>` : ''}
+        <p class="swarm-step-next">${ended && failure ? '核实宿主并保留证据；结束后不再登记失败处置。' : next}</p>
+        <details class="swarm-evidence" data-overview-detail="${escapeHtml(detailKey)}" ${state.overviewExpanded.has(detailKey) ? 'open' : ''}>
+          <summary>查看阻塞证据</summary>
+          ${identity ? `<p><code>${escapeHtml(identity)}</code></p>` : ''}<p>${escapeHtml(item.reason)}</p>
+          ${item.source_type === 'human' && item.source_id ? `<button type="button" class="swarm-link" data-open-seq="${escapeHtml(item.source_id)}">原始消息 #${escapeHtml(item.source_id)}</button>` : ''}
+        </details></li>`);
+    }
+    if (!ended) {
+      for (const step of steps) {
+        const status = swarmStepStatus(step);
+        const decision = status.label === '等待决策';
+        if (decision
+          ? blockers.some((item) => item.step_id === step.id && item.kind === 'user_decision')
+          : status.label !== '待派发返工') continue;
+        groups[decision ? 'decision' : 'coordinator'].push(`<li><strong>${status.label}</strong> · ${swarmStepButton(step)}
+          <div class="swarm-step-person">${renderSwarmPeople(step)}</div>
+          <p class="swarm-step-next">${escapeHtml(status.next)}</p>${renderSwarmStepEvidence(step, false, 'attention')}</li>`);
+      }
+    }
+    if (ended && leftover.length > 2) {
+      const postCloseCount = leftover.filter(isPostCloseSpawnUnconfirmed).length;
+      const regCount = leftover.length - postCloseCount;
+      const summaryParts = [
+        regCount ? `${regCount} 名登记残留` : '',
+        postCloseCount ? `${postCloseCount} 名结束后派生待确认` : '',
+      ].filter(Boolean);
+      const detailKey = 'leftover-workers';
+      groups.leftover.push(`<li><details class="ag-residual-details" data-overview-detail="${detailKey}" ${state.overviewExpanded.has(detailKey) ? 'open' : ''}>
+        <summary>
+          <span class="ag-residual-summary-main">
+            <strong>${leftover.length} 名登记未收尾成员</strong>
+            <span class="ag-residual-meta">${escapeHtml(summaryParts.join(' · '))}（点击核对）</span>
+          </span>
+          ${AG_CHEVRON_DOWN_SVG}
+        </summary>
+        <p class="ag-residual-note">仅为登记残留，不代表宿主子代理仍在运行；先核实宿主是否已停止，再点击成员名在检查器中确认收尾。</p>
+        <ul class="ag-residual-compact-list">
+          ${leftover.map((worker) => {
+            const postClose = isPostCloseSpawnUnconfirmed(worker);
+            return `<li class="ag-residual-compact-row">
+              <strong>${swarmWorkerLink(worker.name)}</strong>
+              <span class="ag-residual-tag">${postClose ? '结束后派生待确认' : escapeHtml(labelMemberStatus(worker.status))}</span>
+              ${worker.current_task ? `<span class="ag-residual-task" title="${escapeHtml(worker.current_task)}">${escapeHtml(worker.current_task)}</span>` : ''}
+            </li>`;
+          }).join('')}
+        </ul>
+      </details></li>`);
+    } else {
+      for (const worker of leftover) {
+        const postClose = isPostCloseSpawnUnconfirmed(worker);
+        groups.leftover.push(`<li><strong>${swarmWorkerLink(worker.name)}</strong> · ${postClose ? '结束后派生待确认' : escapeHtml(labelMemberStatus(worker.status))}
+          <p class="swarm-step-next">${postClose ? '运行结束后才确认派生；核实宿主是否已停止。' : '仅为登记残留；先核实宿主，再到成员详情确认。'}</p></li>`);
+      }
+    }
+    const list = (rows) => `<ul class="swarm-attention">${rows.join('')}</ul>`;
+    if (ended) return groups.leftover.length ? `<section class="swarm-callout"><h2>收尾残留</h2>${list(groups.leftover)}</section>` : '';
+    const actions = groups.decision.length || groups.coordinator.length ? `<section class="swarm-callout"><h2>现在该处理</h2>
+      ${groups.decision.length ? `<h3>需用户决策</h3>${list(groups.decision)}` : ''}
+      ${groups.coordinator.length ? `<h3>需协调者处理</h3>${list(groups.coordinator)}` : ''}</section>` : '';
+    return actions + (groups.observe.length ? `<section><h2>宿主待观察</h2>${list(groups.observe)}</section>` : '');
+  }
+
+  function swarmIntegrationLabel(run, business, gate) {
+    if (gate) return gate.state === 'done' ? '已通过' : labelWorkflowState(gate.state);
+    if (run.workflow_version === 5 && run.metadata?.integration_gate === 'run_final') {
+      if (!business.length) return '未建立计划';
+      return business.length >= 2 || business.some((step) => step.workspace_id) ? '未启动' : '沿用单步门禁';
+    }
+    return run.workflow_version > 0 ? '按步骤验收（无独立最终集成）' : '未启用结构化门禁';
+  }
+
+  function renderSwarmOverview(run, recent, advanced) {
+    const steps = [...new Map((state.workflow?.steps ?? []).map((step) => [step.id, step])).values()];
+    const byId = new Map(steps.map((step) => [step.id, step]));
+    const business = steps.filter((step) => step.kind !== 'integration');
+    const done = business.filter((step) => step.state === 'done').length;
+    const gate = steps.find((step) => step.kind === 'integration');
+    const gateLabel = swarmIntegrationLabel(run, business, gate);
+    const ended = isRunEnded();
+    const closed = run.status === 'completed' ? '已关单' : ended ? labelRunStatus(run.status) + '（未通过关单）' : '尚未关单';
+    const progress = business.length ? `${done}/${business.length} 步已完成` : '未建立业务步骤';
+    const integration = gate?.state === 'done' ? '集成通过' : `本轮集成：${gateLabel}`;
+    const goal = state.taskPacket?.goal || '';
+    const goalTitle = state.taskPacket?.title || run.title || '运行目标';
+    const packetStatus = state.taskPacket?.status;
+    const goalNote = packetStatus === 'draft' ? '目标未冻结' :
+      packetStatus && !['active', 'frozen'].includes(packetStatus) ? `任务包：${labelTaskPacketStatus(packetStatus)}` : '';
+    const ordered = [...business].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'));
+    const goalKey = 'swarm-goal';
+    const goalExpanded = state.overviewExpanded.has(goalKey);
+    const attention = renderSwarmAttention(steps, state.workers.filter(needsEndedStopConfirm));
+    const normalWait = !ended && state.progressStatus?.classification === 'normal_wait' && !attention;
+    const rm = resolveRunModels(run);
+    const mainModelBadge = (rm.liveModel || rm.primaryModel)
+      ? renderModelBadge(rm.liveModel || rm.primaryModel, rm.liveModel ? rm.liveEffort : rm.primaryEffort, {
+          source: rm.liveModel ? 'live' : rm.primarySource,
+          provider: run.codex_model_provider,
+          threadId: run.session_id,
+          switched: rm.switched,
+          compact: true,
+        })
+      : '';
+    const modelDistHtml = state.modelSummary.length > 0
+      ? state.modelSummary.map((entry) => {
+          const roles = Array.isArray(entry.roles) && entry.roles.length
+            ? `（${entry.roles.map((r) => labelSubagentRole(r)).join(' / ')}）` : '';
+          return `<span class="metric-chip tabular">${renderModelBadge(entry.model, entry.reasoning_effort, { compact: true })} <span>×${escapeHtml(entry.count)}${escapeHtml(roles)}</span></span>`;
+        }).join('')
+      : '';
+
+    const progressIconClass = attention ? 'is-warn' : (run.status === 'completed' || (business.length > 0 && done === business.length)) ? 'is-done' : 'is-active';
+    const progressIconSvg = progressIconClass === 'is-done'
+      ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"></polyline></svg>'
+      : progressIconClass === 'is-warn'
+        ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="4.5" x2="8" y2="8.8"></line><circle cx="8" cy="11.5" r="0.8" fill="currentColor" stroke="none"></circle></svg>'
+        : '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="3.5"></circle></svg>';
+
+    const stepCriteriaProgress = (step) => {
+      const criteria = Array.isArray(step.criteria) ? step.criteria : [];
+      const total = Math.max(1, criteria.length || 1);
+      if (step.state === 'done') return { done: total, total, pct: 100 };
+      const records = (state.workflow?.verifications ?? []).filter((v) => v.step_id === step.id && v.attempt === step.attempt);
+      const latest = records.at(-1);
+      if (latest && Array.isArray(latest.criteria_results) && latest.criteria_results.length > 0) {
+        const passed = latest.criteria_results.filter((c) => String(c.status || '').toUpperCase() === 'PASS').length;
+        const t = latest.criteria_results.length;
+        return { done: passed, total: t, pct: Math.round((passed / t) * 100) };
+      }
+      const pct = ['implementing', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review'].includes(step.state) ? 55 : 0;
+      return { done: 0, total, pct };
+    };
+
+    const threadCards = ordered.map((step) => {
+      const status = swarmStepStatus(step);
+      const next = step.state === 'done' ? '' : renderSwarmNext(status, byId);
+      const urgent = status.tone === 'tint-warning' && !['宿主待观察', '已观察到未推进'].includes(status.label);
+      const dotCls = step.state === 'done' ? 'is-done' : urgent ? 'is-warn' : ['implementing', 'dispatched', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review'].includes(step.state) ? 'is-active' : '';
+      const fillCls = step.state === 'done' ? '' : urgent ? 'is-warn' : 'is-active';
+      const ratio = stepCriteriaProgress(step);
+      const ownerWorker = state.workers.find((w) => w.name === step.owner);
+      const ownerModel = swarmWorkerModelBadge(step.owner);
+      const descText = next || (ownerWorker?.current_task ? escapeHtml(ownerWorker.current_task) : '');
+      const peopleHtml = renderSwarmPeople(step);
+      const evidenceHtml = renderSwarmStepEvidence(step);
+      return `<div class="ag-thread-card" data-overview-region="task-${escapeHtml(step.id)}">
+        <div class="ag-thread-main">
+          <div class="ag-thread-left">
+            <div class="ag-thread-title-row">
+              <span class="ag-status-dot ${dotCls}" aria-hidden="true"></span>
+              <button type="button" class="ag-thread-name" data-swarm-step="${escapeHtml(step.id)}">${escapeHtml(step.step_key)}</button>
+              <span class="ag-thread-status${urgent ? ' is-actionable' : ''}">${escapeHtml(status.label)}</span>
+              ${ownerModel}
+            </div>
+            ${descText ? `<p class="ag-thread-desc">${descText}</p>` : ''}
+            ${peopleHtml || evidenceHtml ? `<div class="ag-thread-meta-row">${peopleHtml ? `<div class="ag-thread-people">${peopleHtml}</div>` : ''}${evidenceHtml}</div>` : ''}
+          </div>
+          <div class="ag-thread-right">
+            <span class="ag-mini-bar" aria-hidden="true"><span class="ag-mini-bar-fill ${fillCls}" style="width:${ratio.pct}%"></span></span>
+            <span class="ag-thread-ratio tabular">${ratio.done}/${ratio.total}</span>
+            <button type="button" class="ag-thread-chevron" data-swarm-step="${escapeHtml(step.id)}" title="查看步骤依赖与详情" aria-label="查看 ${escapeHtml(step.step_key)} 详情">${AG_CHEVRON_RIGHT_SVG}</button>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+
+    const coordLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender).toLowerCase() === 'coordinator');
+    const coordSub = coordLatest ? messageSummary(coordLatest) : (goal || run.trigger_prompt || '负责任务拆解、门禁核对与最终集成。');
+    const activeTeamWorkers = state.workers.filter((w) => !['stopped', 'killed'].includes(String(w.status || '').toLowerCase()) && !isLeftoverWorker(w));
+    const retiredCount = state.workers.filter((w) => ['stopped', 'killed'].includes(String(w.status || '').toLowerCase())).length;
+
+    const teamCards = `
+      <button type="button" class="ag-team-card" ${coordLatest ? `data-open-seq="${escapeHtml(coordLatest.seq)}"` : 'data-view="members"'}>
+        ${renderSwarmAvatar('coordinator', 'coordinator', 'lg')}
+        <div class="ag-team-card-body">
+          <div class="ag-team-card-top">
+            <span class="ag-team-card-name">协调者</span>
+            ${mainModelBadge}
+          </div>
+          <p class="ag-team-card-sub">${escapeHtml(coordSub)}</p>
+        </div>
+      </button>
+      ${activeTeamWorkers.map((w) => {
+        const wLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender) === normalizeHandle(w.name));
+        const wModel = renderModelBadge(w.model, w.reasoning_effort, { source: w.model_source || (w.model ? 'snapshot' : null), provider: w.model_provider, threadId: w.codex_thread_id, compact: true });
+        const wSub = wLatest ? messageSummary(wLatest) : (w.current_task || roleResponsibility(w.role));
+        const subTree = Array.isArray(w.subagents) && w.subagents.length > 0 ? renderSubagentTree(w.subagents, true) : '';
+        return `<div><button type="button" class="ag-team-card" data-worker-id="${escapeHtml(w.id)}">
+          ${renderSwarmAvatar(w.name, w.role, 'lg')}
+          <div class="ag-team-card-body">
+            <div class="ag-team-card-top">
+              <span class="ag-team-card-name">@${escapeHtml(normalizeHandle(w.name))}</span>
+              <span class="ag-team-card-role">${escapeHtml(labelRole(w.role))}</span>
+              ${wModel}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, false)}
+            </div>
+            <p class="ag-team-card-sub">${escapeHtml(wSub)}</p>
+          </div>
+        </button>${subTree}</div>`;
+      }).join('')}
+      ${retiredCount > 0 ? `<button type="button" class="ag-section-link" data-view="members" style="align-self:flex-start;padding:2px 4px;">已退役 ${retiredCount} 名成员 · 在「成员」页查看全部 ›</button>` : ''}
+      ${state.sessionSubagents.length ? `<details class="retired-members unregistered-subagents-wrap" data-overview-detail="session-subagents" ${state.overviewExpanded.has('session-subagents') ? 'open' : ''}><summary>主会话未登记原生子代理（${state.sessionSubagents.length}）</summary>${renderSubagentTree(state.sessionSubagents, true)}</details>` : ''}
+    `;
+
+    const hasGoalMeta = Boolean(mainModelBadge || modelDistHtml || run.session_id);
+    const goalIsLong = goal.length > 140 || goal.includes('\n');
+    const modeTag = labelMode(run.mode || PAGE_MODE);
+    const kickerRight = [modeTag, run.session_seq ? `#${run.session_seq}` : ''].filter(Boolean).join(' · ');
+    const tpCriteriaRaw = state.taskPacket?.acceptance_criteria ?? state.taskPacket?.acceptance_criteria_json;
+    const tpCriteria = safeJsonParse(tpCriteriaRaw, []);
+    const hasTpCriteria = Array.isArray(tpCriteria) ? tpCriteria.length > 0 : Boolean(tpCriteria);
+
+    return `<div class="ag-overview swarm-overview">
+      <section class="ag-card ag-goal-card" aria-label="目标" data-overview-region="goal">
+        <div class="ag-card-kicker">
+          <span>目标</span>
+          ${goalNote ? `<span class="pill-badge tint-warning">${escapeHtml(goalNote)}</span>` : ''}
+          ${kickerRight ? `<span class="mono" style="margin-inline-start:auto;">${escapeHtml(kickerRight)}</span>` : ''}
+        </div>
+        <h2 class="ag-goal-title">${escapeHtml(goalTitle)}</h2>
+        ${goal ? `<p class="ag-goal-desc${goalIsLong && !goalExpanded ? ' is-clamped' : ''}">${escapeHtml(goal)}</p>
+          ${goalIsLong ? `<button type="button" class="ag-goal-expand-btn" data-toggle-goal>${goalExpanded ? '收起完整目标' : '展开完整目标'}</button>` : ''}`
+          : '<p class="ag-goal-desc muted-caption">任务包尚未记录目标。</p>'}
+        ${hasGoalMeta ? `<div class="ag-goal-meta-bar">
+          ${mainModelBadge ? `<span class="ag-goal-meta-label">主模型</span>${mainModelBadge}` : ''}
+          ${modelDistHtml ? `<span class="ag-goal-meta-label">模型分布</span>${modelDistHtml}` : ''}
+        </div>` : ''}
+      </section>
+
+      <section class="ag-card ag-progress-card" aria-label="运行进度" data-overview-region="progress">
+        <details class="ag-progress-details" data-overview-detail="swarm-progress" ${state.overviewExpanded.has('swarm-progress') ? 'open' : ''}>
+          <summary>
+            <div class="ag-progress-left">
+              <span class="ag-progress-icon ${progressIconClass}">${progressIconSvg}</span>
+              ${business.length
+                ? `<span><strong class="ag-progress-count tabular">${done} / ${business.length}</strong> 项任务已完成</span>`
+                : `<span><strong>${escapeHtml(labelRunStatus(run.status))}</strong> · ${state.workers.length} 名成员 · ${state.messages.length} 条消息</span>`}
+              ${business.length ? `<span>· <strong>${escapeHtml(closed)}</strong></span>` : ''}
+              ${gate
+                ? `<button type="button" class="ag-progress-gate-btn${gate.state === 'done' ? ' is-pass' : ''}" data-swarm-step="${escapeHtml(gate.id)}">${escapeHtml(integration)}</button>`
+                : (business.length || run.workflow_version > 0 ? `<span class="ag-progress-gate-btn">${escapeHtml(integration)}</span>` : '')}
+            </div>
+            ${AG_CHEVRON_DOWN_SVG}
+          </summary>
+          <div class="ag-progress-body">
+            ${steps.length
+              ? `<ul class="ag-progress-steps">${steps.map((s) => {
+                  const st = swarmStepStatus(s);
+                  return `<li><span class="ag-status-dot ${s.state === 'done' ? 'is-done' : st.tone === 'tint-warning' ? 'is-warn' : 'is-active'}"></span>
+                    <button type="button" class="swarm-link" data-swarm-step="${escapeHtml(s.id)}">${escapeHtml(s.kind === 'integration' ? '最终集成' : s.step_key)}</button>
+                    <span class="muted-caption">${escapeHtml(st.label)}</span>
+                    ${s.owner ? `<span class="muted-caption">· @${escapeHtml(normalizeHandle(s.owner))}</span>` : ''}</li>`;
+                }).join('')}</ul>`
+              : '<p class="muted-caption" style="margin:0;">当前运行未拆分子步骤，可展开下方「运行详情与高级诊断」查看完整记录。</p>'}
+          </div>
+        </details>
+      </section>
+
+      ${attention ? `<div class="ag-attention-panel swarm-attention-panel" data-overview-region="attention">${attention}</div>` : ''}
+
+      ${(ordered.length || normalWait || hasTpCriteria) ? `<section class="ag-section" data-overview-region="tasks">
+        <div class="ag-section-head">
+          <h2 class="ag-section-title">${ordered.length ? '工作线程' : '验收标准'}</h2>
+          <button type="button" class="ag-section-link" data-view="members" data-packet>成员与任务包 ›</button>
+        </div>
+        ${normalWait ? '<p class="muted-caption" style="margin:0;">正常等待，当前没有登记为需处置的事项。</p>' : ''}
+        ${ordered.length
+          ? `<div class="ag-threads-list">${threadCards}</div>`
+          : hasTpCriteria ? `<div class="ag-card" style="padding:14px 18px;">${renderAcceptanceCriteria(tpCriteria)}</div>` : ''}
+      </section>` : ''}
+
+      <section class="ag-section" data-overview-region="team">
+        <div class="ag-section-head">
+          <h2 class="ag-section-title">团队成员</h2>
+          <button type="button" class="ag-section-link" data-view="members">查看全部成员 ›</button>
+        </div>
+        <div class="ag-team-list">${teamCards}</div>
+      </section>
+
+      ${recent.length ? `<section class="ag-section" data-overview-region="updates">
+        <div class="ag-section-head">
+          <h2 class="ag-section-title">最近动态</h2>
+          <button type="button" class="ag-section-link" data-view="board">查看已加载消息 ›</button>
+        </div>
+        <div class="ag-card ag-updates-card">
+          ${recent.map((msg) => `<button type="button" class="ag-update-row" data-open-seq="${escapeHtml(msg.seq)}">
+            ${renderSwarmAvatar(msg.sender, inferSenderRole(msg), 'sm')}
+            <div class="ag-update-main">
+              <span class="ag-update-text">${escapeHtml(messageSummary(msg))}</span>
+              <span class="ag-update-meta">@${escapeHtml(normalizeHandle(msg.sender))} · #${escapeHtml(msg.seq)} · ${escapeHtml(formatShortBoardTime(msg.created_at))}</span>
+            </div>
+          </button>`).join('')}
+        </div>
+      </section>` : ''}
+
+      <details class="swarm-diagnostics" data-overview-region="diagnostics" data-overview-detail="swarm-advanced" ${state.overviewExpanded.has('swarm-advanced') ? 'open' : ''}>
+        <summary><span>运行详情与高级诊断</span>${AG_CHEVRON_DOWN_SVG}</summary>
+        <div class="ag-progress-body">${advanced}</div>
+      </details>
+    </div>`;
+  }
+
   function renderOverview() {
     const focused = el.overviewContent.contains(document.activeElement) ? document.activeElement : null;
-    const focusKey = ['id', 'data-action', 'data-view', 'data-open-seq', 'data-worker-id'].find((key) => focused?.getAttribute(key) != null);
-    const detail = focused?.tagName === 'SUMMARY' ? focused.closest('[data-overview-detail]') : null;
-    const focusSelector = focusKey ? `[${focusKey}="${CSS.escape(focused.getAttribute(focusKey))}"]`
-      : detail ? `[data-overview-detail="${CSS.escape(detail.getAttribute('data-overview-detail'))}"] > summary` : null;
+    const focusKey = ['id', 'data-action', 'data-view', 'data-open-seq', 'data-worker-id', 'data-swarm-step'].find((key) => focused?.getAttribute(key) != null);
+    const region = focused?.closest('[data-overview-region]');
+    const detail = region || focused?.tagName === 'SUMMARY' ? focused.closest('[data-overview-detail]') : null;
+    const scope = detail ? `[data-overview-detail="${CSS.escape(detail.getAttribute('data-overview-detail'))}"] `
+      : region ? `[data-overview-region="${CSS.escape(region.getAttribute('data-overview-region'))}"] ` : '';
+    const focusSelector = focusKey ? `${scope}[${focusKey}="${CSS.escape(focused.getAttribute(focusKey))}"]`
+      : detail && focused.tagName === 'SUMMARY' ? `${scope}> summary` : null;
     if (state.loadState !== 'ready') {
       let emptyMsg;
       if (state.loadState === 'loading') {
@@ -4100,7 +5420,8 @@
     const projectRoot = projectFor(canonicalRunProject(run))?.root_path;
     const pathKey = (path) => /^[A-Z]:[\\/]|^\\\\/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path;
     const executionRoot = run.execution_root && pathKey(run.execution_root) !== pathKey(projectRoot || '') ? run.execution_root : '';
-    const recent = state.messages.slice(-6).reverse();
+    const recent = (isSwarmDashboard() ? state.messages.filter((msg) => msg.channel !== 'workflow').slice(-3)
+      : state.messages.slice(-6)).reverse();
     const retired = state.workers.filter((w) => ['stopped', 'killed'].includes(w.status));
     // 已结束任务里仍登记为执行中/待命的成员单列为残留，不计入执行/待命。
     const leftover = state.workers.filter(isLeftoverWorker);
@@ -4140,8 +5461,7 @@
       const label = isLeftoverWorker(worker) ? '登记未收尾' : labelWorkerStatus(worker.status);
       counts.set(label, (counts.get(label) || 0) + 1);
     }
-    el.overviewContent.innerHTML = `
-      ${run.concurrent_local_write_risk ? `<p class="banner banner-warning concurrent-write-warning" role="status"><strong>并发写冲突风险</strong> · 同一工作区有 ${escapeHtml(run.concurrent_project_active_count)} 个活跃任务，至少一个任务可能直接写入项目目录。</p>` : ''}
+    const sessionOverview = `
       ${hasSessionOverview ? `<div class="session-overview">
         ${run.session_id ? `<strong>Codex 会话：${escapeHtml(sessionName(run))}</strong>
         <span class="mono" title="${escapeHtml(run.session_id)}">${escapeHtml(run.session_id)}</span>
@@ -4150,7 +5470,10 @@
         ${modelSummaryHtml}
         ${run.trigger_prompt ? `<p class="session-overview-detail"><strong>触发原话</strong> ${escapeHtml(run.trigger_prompt)}</p>` : ''}
         ${executionRoot ? `<p class="session-overview-detail"><strong>执行目录</strong> <span class="mono">${escapeHtml(executionRoot)}</span></p>` : ''}
-      </div>` : ''}
+      </div>` : ''}`;
+    const writeRisk = run.concurrent_local_write_risk ? `<p class="banner banner-warning concurrent-write-warning" role="status"><strong>并发写冲突风险</strong> · 同一工作区有 ${escapeHtml(run.concurrent_project_active_count)} 个活跃任务，至少一个任务可能直接写入项目目录。</p>` : '';
+    const legacy = `
+      ${sessionOverview}
       ${renderOverviewKpiStrip(run, current, retired, leftover)}
       <section class="overview-section overview-task">
         <h2>任务概况 <span class="pill-badge ${getModeTone(run.mode)}">${escapeHtml(labelMode(run.mode))}</span> <span class="pill-badge ${getRunStatusTone(run.status)}">${escapeHtml(labelRunStatus(run.status))}</span></h2>
@@ -4179,6 +5502,9 @@
         <div class="overview-updates">${recent.length ? recent.map((msg) => `<button type="button" class="overview-update" data-open-seq="${escapeHtml(msg.seq)}"><span>${escapeHtml(messageSummary(msg))}</span><small>${escapeHtml(labelRole(inferSenderRole(msg)))} · @${escapeHtml(msg.sender)} · #${escapeHtml(msg.seq)} · ${escapeHtml(formatLocalTime(msg.created_at))}</small></button>`).join('') : '<p class="muted-caption">尚无协作动态。</p>'}</div>
       </section>
       </div>`;
+    el.overviewContent.innerHTML = writeRisk + (isSwarmDashboard()
+      ? renderSwarmOverview(run, recent, legacy)
+      : legacy);
     if (focused) {
       const target = focusSelector ? el.overviewContent.querySelector(focusSelector) : null;
       let closedDetails = target?.closest('details:not([open])');
@@ -4192,11 +5518,25 @@
 
 
   function renderBoardFeed(opts = {}) {
+    const swarm = isSwarmDashboard();
+    if (swarm) {
+      if (el.boardShowWorkflowToggle) el.boardShowWorkflowToggle.checked = state.boardShowWorkflow;
+      syncSwarmBoardFiltersUI();
+    }
     const wasNearBottom = isFeedNearBottom();
+    const scrollTop = el.boardFeed.scrollTop;
+    const focused = swarm && el.boardFeed.contains(document.activeElement) ? document.activeElement : null;
+    const sequence = focused?.closest('[data-seq]')?.getAttribute('data-seq');
+    const jumpRef = focused?.getAttribute('data-jump-seq');
     const filtered = getFilteredMessages();
+    const hiddenWorkflowCount = swarm && !state.boardShowWorkflow && state.activeChannel !== 'workflow'
+      ? state.messages.filter(isWorkflowSystemMessage).length
+      : 0;
 
-    if (filtered.length !== state.messages.length) {
-      el.boardStatsSubtitle.textContent = `显示 ${filtered.length} / ${state.messages.length} 条`;
+    if (swarm || filtered.length !== state.messages.length) {
+      el.boardStatsSubtitle.textContent = swarm
+        ? `显示 ${filtered.length} / 已加载 ${state.messages.length} 条${hiddenWorkflowCount ? `（已隐藏 ${hiddenWorkflowCount} 条系统日志）` : ''}${state.boardSnapshotHasTail ? ' · 另有未加载历史' : ''}`
+        : `显示 ${filtered.length} / ${state.messages.length} 条`;
       el.boardStatsSubtitle.classList.remove('hidden');
     } else {
       el.boardStatsSubtitle.classList.add('hidden');
@@ -4215,7 +5555,11 @@
       el.boardFeed.innerHTML =
         state.messages.length === 0
           ? turns.map(renderTurn).join('') + '<div class="empty-state empty-board">暂无消息，等待运行任务产生协作动态...</div>'
-          : '<div class="empty-state empty-board">没有匹配当前频道、@提及或关键词筛选条件的消息。</div>';
+          : (hiddenWorkflowCount > 0 && hiddenWorkflowCount === state.messages.length
+            ? '<div class="empty-state empty-board">当前已加载消息均为 @workflow 系统日志，点击右上角筛选按钮可勾选「显示系统日志」。</div>'
+            : `<div class="empty-state empty-board">${swarm ? '已加载消息中' : ''}没有匹配当前频道、@提及或关键词筛选条件的消息。</div>`);
+      if (focused) el.boardSearchInput.focus({ preventScroll: true });
+      renderBoardNewCount();
       return;
     }
 
@@ -4249,6 +5593,36 @@
           : '';
         const showChannelChip = channel !== 'main';
         const showTypeChip = msgType !== 'info';
+
+        if (swarm) {
+          const fullText = bodyMd || msg.summary || '（正文为空）';
+          const isLong = fullText.length > 220 || fullText.split('\n').length > 4;
+          const highlighted = (senderHandle.toLowerCase() === 'coordinator' && mentions.length > 0) || expanded;
+          return `${dividers}
+            <article class="feed-row ag-msg-row ${rowClass} ${highlighted ? 'is-highlighted' : ''}" data-seq="${escapeHtml(msg.seq)}">
+              ${renderSwarmAvatar(senderHandle, role, 'sm')}
+              <div class="ag-msg-main">
+                <div class="ag-msg-head">
+                  <div class="ag-msg-identity">
+                    <span class="ag-msg-sender">@${escapeHtml(senderHandle)}</span>
+                    ${mentions.length > 0
+                      ? `<span class="ag-msg-arrow" aria-hidden="true">→</span>
+                         <span class="ag-msg-recipients">${mentions.map((m) => `@${escapeHtml(m)}`).join(' ')}</span>`
+                      : ''}
+                    ${senderModelHtml}
+                    ${showChannelChip ? `<span class="chip-tag tint-muted ${channel !== 'human' ? 'mono' : ''}">${escapeHtml(labelChannel(channel))}</span>` : ''}
+                    ${showTypeChip ? `<span class="chip-tag ${getMsgTypeTone(msgType)}">${escapeHtml(labelMsgType(msgType))}</span>` : ''}
+                  </div>
+                  <span class="ag-msg-seq-time mono tabular" title="${escapeHtml(msg.created_at || '')}">#${escapeHtml(msg.seq)} · ${escapeHtml(formatShortBoardTime(msg.created_at))}</span>
+                </div>
+                <div class="ag-msg-body${isLong && !expanded ? ' is-clamped' : ''}" data-toggle-msg="${escapeHtml(msg.seq)}">
+                  <div class="md-body">${renderMarkdown(fullText)}</div>
+                </div>
+                ${isLong ? `<button type="button" class="ag-msg-expand-btn" data-toggle-msg="${escapeHtml(msg.seq)}">${expanded ? '收起全文' : '展开全文'}</button>` : ''}
+              </div>
+            </article>
+          `;
+        }
 
         return `${dividers}
           <article class="feed-row ${rowClass}" data-seq="${escapeHtml(msg.seq)}">
@@ -4290,7 +5664,25 @@
       })
       .join('') + turns.slice(nextTurn).map((turn, offset) => renderTurn(turn, nextTurn + offset)).join('');
 
-    if (state.autoScroll && (wasNearBottom || !opts.isLiveAppend)) {
+    if (swarm) {
+      const row = sequence ? el.boardFeed.querySelector(`[data-seq="${CSS.escape(sequence)}"]`) : null;
+      if (row) {
+        if (focused === focused.closest('[data-seq]')) {
+          row.setAttribute('tabindex', '-1');
+          row.focus({ preventScroll: true });
+        } else {
+          const target = jumpRef ? row.querySelector(`[data-jump-seq="${CSS.escape(jumpRef)}"]`) : row.querySelector('summary, [data-toggle-msg]');
+          (target || row).focus({ preventScroll: true });
+        }
+      } else if (focused) {
+        el.boardSearchInput.focus({ preventScroll: true });
+      }
+      if (state.activeTab === 'board') {
+        if (state.autoScroll && wasNearBottom && !focused && !opts.preserveScroll) scrollFeedToBottom();
+        else el.boardFeed.scrollTop = scrollTop;
+      }
+      renderBoardNewCount();
+    } else if (state.autoScroll && (wasNearBottom || !opts.isLiveAppend)) {
       scrollFeedToBottom();
     } else if (opts.isLiveAppend && !wasNearBottom) {
       el.jumpLatestBtn.classList.remove('hidden');
@@ -4299,9 +5691,22 @@
 
   function jumpToSeqRow(seq) {
     const targetSeq = String(seq);
+    const swarm = isSwarmDashboard();
+    const message = swarm ? state.messages.find((item) => String(item.seq) === targetSeq) : null;
     switchTab('board');
+    if (swarm) {
+      if (!message) {
+        el.boardNotice.textContent = `当前运行的已加载消息中找不到 #${targetSeq}；未加载或属于其他运行的消息不会打开。`;
+        return;
+      }
+      if (isWorkflowSystemMessage(message) && !state.boardShowWorkflow) {
+        state.boardShowWorkflow = true;
+        if (el.boardShowWorkflowToggle) el.boardShowWorkflowToggle.checked = true;
+      }
+      el.boardNotice.textContent = '';
+    }
     state.expandedMessages.add(targetSeq);
-    renderBoardFeed();
+    renderBoardFeed({ preserveScroll: true });
     let row = el.boardFeed.querySelector(`[data-seq="${CSS.escape(targetSeq)}"]`);
     if (!row) {
       state.activeChannel = 'all';
@@ -4310,7 +5715,8 @@
       el.mentionFilterSelect.value = '';
       el.boardSearchInput.value = '';
       renderChannelTabsOnly();
-      renderBoardFeed();
+      renderBoardFeed({ preserveScroll: true });
+      if (swarm) el.boardNotice.textContent = `已清除频道、@提及和关键词筛选，以定位 #${targetSeq}。`;
       row = el.boardFeed.querySelector(`[data-seq="${CSS.escape(targetSeq)}"]`);
     }
     if (row) {
@@ -4344,6 +5750,8 @@
     const total = state.messages.length;
     if (total === 0) return;
 
+    const anchored = isSwarmDashboard();
+    if (anchored && state.graphStep !== null && graphStepLimit() >= total) return;
     stopGraphReplay();
     state.graphPlaying = true;
     el.graphPlayIcon.classList.add('hidden');
@@ -4351,12 +5759,33 @@
     el.graphPlayBtn.title = '暂停回放';
     el.graphPlayBtn.setAttribute('aria-label', '暂停回放');
 
-    if (state.graphStep === null || state.graphStep >= total) {
+    const renderFrame = () => {
+      if (anchored && state.swarmGraphView === 'hive') renderRelationshipTab();
+      else renderGraph();
+    };
+
+    if (anchored) {
+      if (state.graphStep === null) state.graphStep = Number(state.messages[0].seq);
+      if (graphStepLimit() >= total) {
+        stopGraphReplay();
+        renderFrame();
+        return;
+      }
+    } else if (state.graphStep === null || state.graphStep >= total) {
       state.graphStep = 1;
     }
-    renderGraph();
+    renderFrame();
 
+    const speed = Math.max(0.25, Number(state.graphPlaySpeed) || 1);
+    const intervalMs = Math.max(120, Math.round(GRAPH_PLAY_INTERVAL_MS / speed));
     state.graphPlayTimer = setInterval(() => {
+      if (anchored) {
+        const next = state.messages[graphStepLimit()];
+        if (next) state.graphStep = Number(next.seq);
+        if (graphStepLimit() >= state.messages.length) stopGraphReplay();
+        renderFrame();
+        return;
+      }
       if (state.graphStep === null || state.graphStep >= state.messages.length) {
         state.graphStep = null;
         stopGraphReplay();
@@ -4369,10 +5798,19 @@
         stopGraphReplay();
       }
       renderGraph();
-    }, GRAPH_PLAY_INTERVAL_MS);
+    }, intervalMs);
+  }
+
+  function graphStepLimit() {
+    const total = state.messages.length;
+    if (total === 0 || state.graphStep === null) return total;
+    if (!isSwarmDashboard()) return Math.max(1, Math.min(total, state.graphStep));
+    const next = state.messages.findIndex((m) => Number(m.seq) > state.graphStep);
+    return next === -1 ? total : next;
   }
 
   function buildGraphModel(stepLimit) {
+    const historical = isSwarmDashboard() && state.graphStep !== null;
     const slice = state.messages.slice(0, stepLimit);
     const nodesMap = new Map();
 
@@ -4422,7 +5860,7 @@
     }
 
     const workerNodeIdByThread = new Map();
-    for (const w of state.workers) {
+    for (const w of historical ? [] : state.workers) {
       if (!w.name) continue;
       const wNode = ensureNode(w.name, {
         role: String(w.role || 'unknown').toLowerCase(),
@@ -4440,15 +5878,18 @@
       }
     }
 
+    const skipIsolatedWorkflow = isSwarmDashboard() && !state.boardShowWorkflow;
     for (const m of slice) {
+      const mentions = normalizeMentions(m);
+      if (skipIsolatedWorkflow && isWorkflowSystemMessage(m) && mentions.length === 0) continue;
       const sender = normalizeHandle(m.sender || 'unknown');
-      const role = inferSenderRole(m);
+      const role = historical ? String(m.sender_role || 'unknown').toLowerCase() : inferSenderRole(m);
       const sNode = ensureNode(sender, { role });
       if (sNode) {
         sNode.sentCount += 1;
         sNode.lastSeq = Math.max(sNode.lastSeq, Number(m.seq || 0));
       }
-      for (const ment of normalizeMentions(m)) {
+      for (const ment of mentions) {
         if (ment.toLowerCase() === 'all') continue;
         const rNode = ensureNode(ment);
         if (rNode) {
@@ -4458,7 +5899,7 @@
       }
     }
 
-    const rm = resolveRunModels(state.run);
+    const rm = resolveRunModels(historical ? null : state.run);
     const coordModel = rm.liveModel || rm.primaryModel || null;
     const coordEffort = rm.liveModel ? rm.liveEffort : rm.primaryEffort;
     const coordSource = rm.liveModel ? 'live' : rm.primarySource;
@@ -4476,6 +5917,7 @@
     }
 
     const edgeMap = new Map();
+    const broadcasts = [];
     const lastSliceMsg = slice.length > 0 ? slice[slice.length - 1] : null;
     const allIds = Array.from(nodesMap.keys());
 
@@ -4520,6 +5962,7 @@
       const hasAll = mentions.some((x) => x.toLowerCase() === 'all');
 
       if (hasAll) {
+        broadcasts.push({sender, seq});
         const sNode = nodesMap.get(sender);
         if (sNode) sNode.broadcastCount += 1;
         if (state.graphExpandAll) {
@@ -4537,7 +5980,7 @@
       }
     }
 
-    if (state.graphShowHelpers) {
+    if (state.graphShowHelpers && !historical) {
       const helperNodeIdByThread = new Map();
       const registerHelperNode = (sub, isUnregistered) => {
         const base = normalizeHandle(sub.agent_path || sub.agent_nickname || shortId(sub.thread_id) || 'helper');
@@ -4611,7 +6054,7 @@
     let nodes = Array.from(nodesMap.values());
     let edges = Array.from(edgeMap.values());
 
-    if (state.graphHideInactive) {
+    if (state.graphHideInactive && !historical) {
       const connectedIds = new Set();
       for (const e of edges) {
         connectedIds.add(e.from);
@@ -4633,10 +6076,36 @@
       edges = edges.filter((e) => visibleIds.has(e.from) && visibleIds.has(e.to));
     }
 
-    return { nodes, edges, slice, lastSliceMsg };
+    return { nodes, edges, slice, lastSliceMsg, broadcasts, historical };
   }
 
   function layoutGraphNodes(nodes) {
+    // shortcut: larger sets retain the row layout until a radial view can group nodes without overlaps.
+    if (isSwarmDashboard() && nodes.length <= 12) {
+      const width = 780;
+      const height = 400;
+      const calcPillWidth = (node) => {
+        const raw = node.isHelper ? subagentDisplayLabel(node.helper) : String(node.id || '');
+        const clipped = raw.length > 16 ? raw.slice(0, 16) : raw;
+        let units = 0;
+        for (const ch of clipped) units += ch.charCodeAt(0) > 127 ? 1.65 : 1;
+        return Math.max(114, Math.min(172, Math.round(units * 7.4 + 48)));
+      };
+      const ordered = [...nodes].sort((a, b) => Number(b.role === 'coordinator') - Number(a.role === 'coordinator'));
+      const pos = new Map(ordered.map((node, index) => {
+        const angle = index * 2 * Math.PI / ordered.length - Math.PI / 2;
+        const w = calcPillWidth(node);
+        const rawX = 390 + (ordered.length > 1 ? 286 * Math.cos(angle) : 0);
+        const x = Math.max(w / 2 + 12, Math.min(width - w / 2 - 12, rawX));
+        return [node.id, {
+          x,
+          y: 195 + (ordered.length > 1 ? 145 * Math.sin(angle) : 0),
+          w,
+          h: 38,
+        }];
+      }));
+      return { pos, width, height };
+    }
     const topNodes = [];
     const midNodes = [];
     const helperNodes = [];
@@ -4674,7 +6143,7 @@
       });
     }
 
-    const useCircularFallback = (topNodes.length === 0 && bottomNodes.length === 0 && helperNodes.length === 0) && nodes.length > 1;
+    const useCircularFallback = (topNodes.length === 0 && bottomNodes.length === 0 && helperNodes.length === 0) && nodes.length > 1 && (!isSwarmDashboard() || nodes.length <= 4);
     let totalHeight = 380;
 
     if (useCircularFallback) {
@@ -4700,13 +6169,13 @@
         placeRow(bottomNodes, bottomY);
         totalHeight = bottomNodes.length > 0 ? 390 : (midNodes.length > 0 ? 265 : 140);
       } else {
-        const splitIdx = Math.ceil(midNodes.length / 2);
-        const rowA = midNodes.slice(0, splitIdx);
-        const rowB = midNodes.slice(splitIdx);
-        placeRow(rowA, 160);
-        placeRow(rowB, 260);
-        placeRow(bottomNodes, 368);
-        totalHeight = bottomNodes.length > 0 ? 430 : 340;
+        const perRow = isSwarmDashboard() ? 4 : Math.ceil(midNodes.length / 2);
+        let y = 160;
+        for (let i = 0; i < midNodes.length; i += perRow, y += 100) {
+          placeRow(midNodes.slice(i, i + perRow), y);
+        }
+        placeRow(bottomNodes, y + 8);
+        totalHeight = bottomNodes.length > 0 ? y + 70 : y - 20;
       }
     } else {
       const rows = [];
@@ -4769,7 +6238,7 @@
   }
 
   function getGraphNodeStrokeColor(node) {
-    if (node.stalled) return 'var(--danger-dot)';
+    if (node.stalled) return isSwarmDashboard() ? 'var(--warning-dot)' : 'var(--danger-dot)';
     if (node.role === 'coordinator' || node.role === 'human') return 'var(--primary)';
     if (node.role === 'verifier') return 'var(--success-dot)';
     if (node.status === 'working') return 'var(--warning-dot)';
@@ -4778,12 +6247,28 @@
     return 'var(--border-strong)';
   }
 
+  function graphFocusedNode() {
+    return isSwarmDashboard()
+      ? state.graphSelectedNode || state.graphHoverNode
+      : state.graphHoverNode || state.graphSelectedNode;
+  }
+
+  function graphSeqButton(seq, label, key) {
+    return `<button type="button" class="btn btn-xs" data-graph-action="jump-seq" data-jump-key="${escapeHtml(key)}" data-seq="${escapeHtml(seq)}">${escapeHtml(label)} #${escapeHtml(seq)}</button>`;
+  }
+
   function renderGraphDetail(model, stepLimit) {
     const focused = el.graphDetailBar.contains(document.activeElement) ? document.activeElement : null;
     const action = focused?.getAttribute('data-graph-action');
-    const targetKey = focused?.getAttribute('data-node-id') !== null ? 'data-node-id' : 'data-worker-id';
-    const focusSelector = action ? `[data-graph-action="${CSS.escape(action)}"][${targetKey}="${CSS.escape(focused.getAttribute(targetKey))}"]` : null;
-    const focusId = state.graphHoverNode || state.graphSelectedNode;
+    const targetKey = {'jump-seq': 'data-jump-key', 'filter-board': 'data-node-id', 'inspect-worker': 'data-worker-id'}[action];
+    const focusSelector = targetKey ? `[data-graph-action="${CSS.escape(action)}"][${targetKey}="${CSS.escape(focused.getAttribute(targetKey))}"]` : null;
+    const restoreFocus = () => {
+      if (!focused) return;
+      const target = focusSelector ? el.graphDetailBar.querySelector(focusSelector) : null;
+      (target || el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph')).focus();
+    };
+    const focusId = graphFocusedNode();
+    const swarm = isSwarmDashboard();
     if (focusId) {
       const node = model.nodes.find((n) => n.id === focusId);
       if (node) {
@@ -4797,7 +6282,7 @@
           ? `L${node.depth || 2} 辅助 · ${labelSubagentRole(node.helper?.agent_role || node.role)}`
           : labelRole(node.role);
         const broadcastStr = node.broadcastCount > 0 ? ` · @all 广播 ${node.broadcastCount} 次` : '';
-        const nodeModelBadge = renderModelBadge(node.model, node.reasoning_effort, {
+        const nodeModelBadge = model.historical ? '' : renderModelBadge(node.model, node.reasoning_effort, {
           source: node.model_source || (node.model ? 'live' : null),
           provider: node.model_provider,
           threadId: node.codex_thread_id,
@@ -4809,16 +6294,27 @@
           node.codex_thread_id ? `线程: ${node.codex_thread_id}` : '',
           node.helper?.agent_nickname ? `昵称: ${node.helper.agent_nickname}` : '',
         ].filter(Boolean).join(' · ');
+        const related = swarm ? model.edges
+          .filter((edge) => !edge.isSpawn && (edge.from === node.id || edge.to === node.id))
+          .sort((a, b) => b.lastSeq - a.lastSeq)
+          .slice(0, 4)
+          .map((edge) => graphSeqButton(edge.lastSeq, `${edge.isBroadcast ? '@all 映射' : '直接 @'} · @${edge.from} → @${edge.to} ×${edge.count}`, JSON.stringify([edge.from, edge.to, edge.isBroadcast])))
+          .join('') : '';
+        const lastBroadcast = swarm ? model.broadcasts.findLast((m) => m.sender === node.id) : null;
         el.graphDetailBar.classList.remove('hidden');
         el.graphDetailBar.innerHTML = `
           <div class="graph-detail-main">
             <span class="mono" style="font-weight:600;">${escapeHtml(displayName)}</span>
             <span class="pill-badge tint-muted">${escapeHtml(roleLabel)}${escapeHtml(statusStr)}</span>
             ${nodeModelBadge}
+            ${swarm ? '<span class="muted-caption">' + (model.historical ? '仅此时点已加载消息' : '身份、状态及派生为当前登记；连线不代表已读或通过') + '</span>' : ''}
             ${metaParts ? `<span class="muted-caption mono">${escapeHtml(metaParts)}</span>` : ''}
             ${node.isHelper ? '' : `<span class="muted-caption tabular">发出 ${node.sentCount} 条 · 被 @提及 ${node.recvCount} 次${escapeHtml(broadcastStr)}</span>`}
           </div>
           <div class="graph-detail-actions">
+            ${related}
+            ${lastBroadcast ? graphSeqButton(lastBroadcast.seq, '最近广播', 'node-broadcast') : ''}
+            ${swarm && node.lastSeq && !related && !lastBroadcast ? graphSeqButton(node.lastSeq, '最近消息', 'node-message') : ''}
             ${node.isHelper ? '' : `<button type="button" class="btn btn-xs" data-graph-action="filter-board" data-node-id="${escapeHtml(node.id)}">在消息板筛选</button>`}
             ${
               node.worker && !node.isHelper
@@ -4827,11 +6323,7 @@
             }
           </div>
         `;
-        if (focused) {
-          const target = focusSelector ? el.graphDetailBar.querySelector(focusSelector) : null;
-          if (target) target.focus();
-          else el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
-        }
+        restoreFocus();
         return;
       }
     }
@@ -4845,36 +6337,92 @@
       el.graphDetailBar.classList.remove('hidden');
       el.graphDetailBar.innerHTML = `
         <div class="graph-detail-main">
-          <span class="pill-badge tint-primary mono tabular">#${escapeHtml(m.seq)}</span>
+          ${swarm ? graphSeqButton(m.seq, '原消息', 'frame-message') : `<span class="pill-badge tint-primary mono tabular">#${escapeHtml(m.seq)}</span>`}
           <span class="mono" style="font-weight:600;">@${escapeHtml(senderName)}</span>
           ${targetStr ? `<span class="mono" style="color:var(--link);">${escapeHtml(targetStr)}</span>` : ''}
           <span class="muted-caption">${escapeHtml(summary.slice(0, 90))}${summary.length > 90 ? '...' : ''}</span>
         </div>
         <div class="graph-detail-actions">
-          <span class="muted-caption tabular">时间点 ${stepLimit} / ${state.messages.length}</span>
+          ${swarm ? '<span class="muted-caption">直接 @、广播和派生不是已读或已答复</span>' : `<span class="muted-caption tabular">时间点 ${stepLimit} / ${state.messages.length}</span>`}
+          ${swarm && model.broadcasts.length ? graphSeqButton(model.broadcasts.at(-1).seq, `已加载广播 ${model.broadcasts.length} 条 · 最近`, 'frame-broadcast') : ''}
         </div>
       `;
     } else {
       el.graphDetailBar.classList.add('hidden');
       el.graphDetailBar.innerHTML = '';
     }
-    if (focused) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
+    restoreFocus();
   }
 
-  function renderGraph() {
-    const focusedNode = el.graphCanvasHost.contains(document.activeElement) ? document.activeElement.closest('.graph-node') : null;
-    const focusedId = focusedNode?.getAttribute('data-node-id');
+  function syncGraphToolbar(stepLimit) {
     const total = state.messages.length;
-    const stepLimit = total === 0
-      ? 0
-      : (state.graphStep === null ? total : Math.max(1, Math.min(total, state.graphStep)));
+    const swarm = isSwarmDashboard();
 
     el.graphSlider.min = total > 0 ? '1' : '0';
     el.graphSlider.max = String(total);
     el.graphSlider.value = String(stepLimit);
     el.graphSlider.disabled = total === 0;
+    const scrubPct = total <= 1 ? (total === 1 ? 100 : 0) : Math.max(0, Math.min(100, Math.round(((stepLimit - 1) / (total - 1)) * 100)));
+    el.graphSlider?.style?.setProperty?.('--scrub-pct', `${scrubPct}%`);
     el.graphPlayBtn.disabled = total === 0;
-    el.graphReadout.textContent = `${stepLimit} / ${total} 条消息`;
+
+    if (swarm) {
+      const live = state.graphStep === null;
+      const missing = !live && Number(state.messages[stepLimit - 1]?.seq) !== state.graphStep;
+      const duration = formatDurationChinese(state.messages);
+      const positionLabel = live ? '最新 · 当前登记' : `正在看 #${state.graphStep}${missing ? '（原消息未加载）' : ''}`;
+      if (live) {
+        el.graphReadout.innerHTML = `<strong>${total} 条消息</strong>${duration ? ` ${escapeHtml(duration)}` : ''}`;
+        el.graphReadout.title = `${positionLabel} / 已加载 ${total} 条`;
+      } else {
+        el.graphReadout.textContent = `${positionLabel} / 已加载 ${total} 条`;
+        el.graphReadout.title = el.graphReadout.textContent;
+      }
+      el.graphSlider.setAttribute('aria-valuetext', positionLabel);
+      el.graphPlayBtn.disabled = total === 0 || (!live && !state.graphPlaying && stepLimit >= total);
+      el.graphHideInactiveToggle.disabled = !live;
+      el.graphExpandAllToggle.checked = state.graphExpandAll;
+      if (el.graphShowHelpersToggle) {
+        el.graphShowHelpersToggle.disabled = !live;
+        el.graphShowHelpersToggle.checked = state.graphShowHelpers;
+      }
+      if (el.graphLatestBtn) {
+        el.graphLatestBtn.classList.toggle('is-historical', !live);
+        const span = el.graphLatestBtn.querySelector?.('span:last-child');
+        if (span) span.textContent = live ? '实时' : '回到实时';
+      }
+      const prevIndex = stepLimit - (missing ? 1 : 2);
+      for (const [button, disabled] of [
+        [el.graphFirstBtn, !total || (!live && !missing && stepLimit === 1)],
+        [el.graphPrevBtn, prevIndex < 0],
+        [el.graphNextBtn, live || stepLimit >= total],
+        [el.graphLatestBtn, live],
+      ]) {
+        if (!button) continue;
+        button.classList.remove('hidden');
+        button.disabled = disabled;
+      }
+    } else {
+      el.graphReadout.textContent = `${stepLimit} / ${total} 条消息`;
+      el.graphSlider.removeAttribute('aria-valuetext');
+      el.graphHideInactiveToggle.disabled = false;
+      el.graphExpandAllToggle.checked = state.graphExpandAll;
+      if (el.graphShowHelpersToggle) el.graphShowHelpersToggle.disabled = false;
+      for (const button of [el.graphFirstBtn, el.graphPrevBtn, el.graphNextBtn, el.graphLatestBtn]) {
+        button?.classList.add('hidden');
+      }
+    }
+  }
+
+  function renderGraph() {
+    const focused = el.graphCanvasHost.contains(document.activeElement) ? document.activeElement : null;
+    const focusedNode = focused?.closest('.graph-node');
+    const focusedEdge = focusedNode ? null : focused?.closest('[data-edge-key]');
+    const focusedId = focusedNode?.getAttribute('data-node-id');
+    const stepLimit = graphStepLimit();
+    const swarm = isSwarmDashboard();
+
+    syncGraphToolbar(stepLimit);
 
     const model = buildGraphModel(stepLimit);
     if (model.nodes.length === 0) {
@@ -4882,12 +6430,12 @@
         '<div class="empty-state">暂无协作消息，收到 #seq 消息或注册成员后将实时生成拓扑图。</div>';
       const detailHadFocus = el.graphDetailBar.contains(document.activeElement);
       el.graphDetailBar.classList.add('hidden');
-      if (focusedNode || detailHadFocus) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
+      if (focusedNode || focusedEdge || detailHadFocus) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
       return;
     }
 
     const { pos, width, height } = layoutGraphNodes(model.nodes);
-    const activeFocus = state.graphHoverNode || state.graphSelectedNode;
+    const activeFocus = graphFocusedNode();
     const latestSeq = model.lastSliceMsg ? Number(model.lastSliceMsg.seq) : -1;
 
     const edgeSetLookup = new Set(model.edges.map((e) => `${e.from}:::${e.to}`));
@@ -4904,19 +6452,26 @@
         const isLatest = edge.lastSeq === latestSeq && state.graphPlaying;
         const dimmed = activeFocus && !isConnectedToFocus;
 
-        const strokeColor = isLatest || isConnectedToFocus ? 'var(--primary)' : (edge.isSpawn ? 'var(--cyan)' : 'var(--text-muted)');
+        const strokeColor = isLatest || isConnectedToFocus
+          ? (swarm ? 'var(--link)' : 'var(--primary)')
+          : (edge.isSpawn ? 'var(--cyan)' : (swarm ? 'var(--ag-edge-stroke)' : 'var(--text-muted)'));
         const markerId = isLatest || isConnectedToFocus ? 'url(#graphArrowActive)' : 'url(#graphArrow)';
-        const strokeWidth = (1.5 + Math.min(2.8, (edge.count - 1) * 0.55)).toFixed(2);
-        const opacity = dimmed ? '0.16' : (isConnectedToFocus || isLatest ? '0.95' : (edge.isBroadcast ? '0.48' : (edge.isSpawn ? '0.75' : '0.68')));
-        const dash = edge.isSpawn ? 'stroke-dasharray="4 3"' : (edge.isBroadcast ? 'stroke-dasharray="5 4"' : '');
+        const strokeWidth = (1.35 + Math.min(2.6, (edge.count - 1) * 0.55)).toFixed(2);
+        const opacity = dimmed ? '0.16' : (isConnectedToFocus || isLatest ? '0.96' : (edge.isBroadcast ? '0.52' : (edge.isSpawn ? '0.75' : '0.72')));
+        const dash = edge.isSpawn ? 'stroke-dasharray="4 3"' : (edge.isBroadcast ? 'stroke-dasharray="4 4"' : '');
         const edgeLabel = edge.isSpawn ? '派生' : String(edge.count);
         const labelW = edge.isSpawn ? 32 : Math.max(20, edgeLabel.length * 7 + 10);
+        const edgeKey = JSON.stringify([edge.from, edge.to, edge.isBroadcast, edge.isSpawn]);
+        const edgeText = `@${edge.from} → @${edge.to}：${edge.isSpawn ? '宿主派生（当前登记）' : `${edge.isBroadcast ? '@all 当前可见名单映射' : '直接 @'} ${edge.count} 次；打开 #${edge.lastSeq}`}`;
 
         return `
-          <g class="graph-edge" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" data-broadcast="${edge.isBroadcast ? '1' : '0'}" data-spawn="${edge.isSpawn ? '1' : '0'}" data-latest="${isLatest ? '1' : '0'}">
+          <g class="graph-edge" data-from="${escapeHtml(edge.from)}" data-to="${escapeHtml(edge.to)}" data-broadcast="${edge.isBroadcast ? '1' : '0'}" data-spawn="${edge.isSpawn ? '1' : '0'}" data-latest="${isLatest ? '1' : '0'}"${swarm ? ` data-edge-key="${escapeHtml(edgeKey)}" data-seq="${edge.isSpawn ? '' : edge.lastSeq}" role="button" tabindex="0" aria-label="${escapeHtml(edgeText)}"` : ''}>
+            ${swarm ? `<title>${escapeHtml(edgeText)}</title>` : ''}
             <path d="${geom.d}" stroke="${strokeColor}" stroke-width="${strokeWidth}" ${dash} fill="none" marker-end="${markerId}" style="opacity:${opacity}"></path>
-            <rect class="graph-edge-label-bg" x="${Number(geom.lx) - labelW / 2}" y="${Number(geom.ly) - 9}" width="${labelW}" height="17" rx="8"></rect>
-            <text x="${geom.lx}" y="${Number(geom.ly) + 3.5}" text-anchor="middle" font-size="10.5" font-weight="600" class="mono" fill="${isConnectedToFocus ? 'var(--link)' : 'var(--text-secondary)'}">${edgeLabel}</text>
+            ${swarm
+              ? `<text x="${geom.lx}" y="${Number(geom.ly) + 3}" text-anchor="middle" font-size="10.5" font-weight="600" fill="${isConnectedToFocus ? 'var(--link)' : 'var(--text-muted)'}" stroke="var(--bg-canvas)" stroke-width="3" paint-order="stroke">${edgeLabel}</text>`
+              : `<rect class="graph-edge-label-bg" x="${Number(geom.lx) - labelW / 2}" y="${Number(geom.ly) - 9}" width="${labelW}" height="17" rx="8"></rect>
+                 <text x="${geom.lx}" y="${Number(geom.ly) + 3.5}" text-anchor="middle" font-size="10.5" font-weight="600" class="mono" fill="${isConnectedToFocus ? 'var(--link)' : 'var(--text-secondary)'}">${edgeLabel}</text>`}
           </g>
         `;
       })
@@ -4931,6 +6486,9 @@
       }
     }
 
+    const avatarColors = ['#7c3aed', '#15803d', '#0369a1', '#c2410c', '#be185d', '#b45309'];
+    const avatarBgs = ['#f3e8ff', '#dcfce7', '#e0f2fe', '#ffedd5', '#fce7f3', '#fef3c7'];
+
     const nodesSvg = model.nodes
       .map((node) => {
         const box = pos.get(node.id);
@@ -4940,9 +6498,9 @@
         const strokeColor = node.isHelper && !node.stalled ? 'var(--cyan)' : getGraphNodeStrokeColor(node);
         const isSelected = activeFocus === node.id;
         const dimmed = activeFocus && !connectedToFocus.has(node.id);
-        const displayTitle = node.isHelper ? subagentDisplayLabel(node.helper) : `@${node.id}`;
-        const truncatedTitle = displayTitle.length > 18
-          ? (displayTitle.startsWith('/') ? `…${displayTitle.slice(-17)}` : `${displayTitle.slice(0, 17)}…`)
+        const displayTitle = node.isHelper ? subagentDisplayLabel(node.helper) : (swarm ? node.id : `@${node.id}`);
+        const truncatedTitle = displayTitle.length > 16
+          ? (displayTitle.startsWith('/') ? `…${displayTitle.slice(-15)}` : `${displayTitle.slice(0, 15)}…`)
           : displayTitle;
         const subText = node.isHelper
           ? `L${node.depth || 2} 辅助 · ${labelSubagentRole(node.helper?.agent_role || node.role)}`
@@ -4953,14 +6511,47 @@
         const displaySubText = truncateVisual(compactSubText, 25);
         const modelLine = formatModelText(node.model, node.reasoning_effort);
         const truncModel = modelLine.length > 21 ? `${modelLine.slice(0, 20)}…` : modelLine;
-        const ariaLabel = modelLine ? `${displayTitle} ${subText} ${modelLine}` : `${displayTitle} ${subText}`;
+        const ariaLabel = modelLine ? `${node.isHelper ? displayTitle : '@' + node.id} ${subText} ${modelLine}` : `${node.isHelper ? displayTitle : '@' + node.id} ${subText}`;
         const titleTip = [
-          displayTitle,
+          node.isHelper ? displayTitle : `@${node.id}`,
           subText,
           modelLine ? `模型：${modelLine}` : '模型未观测',
           node.model_provider ? `Provider：${node.model_provider}` : '',
           node.codex_thread_id ? `线程：${node.codex_thread_id}` : '',
         ].filter(Boolean).join(' | ');
+        const compact = swarm && model.nodes.length <= 12;
+
+        if (compact) {
+          const isCoord = node.role === 'coordinator' || node.id === 'coordinator';
+          const tone = swarmAvatarTone(node.id);
+          const dotFill = isCoord ? '#18181b' : avatarBgs[tone];
+          const dotInk = isCoord ? '#f59e0b' : avatarColors[tone];
+          const initTxt = isCoord ? '★' : (String(node.id).replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 1) || '?').toUpperCase();
+          const pillStroke = isSelected ? 'var(--text-primary)' : (node.stalled ? 'var(--ag-amber)' : 'var(--border-strong)');
+          const pillDash = isSelected ? '' : 'stroke-dasharray="3 3"';
+          const modelY = box.y < height * 0.42 ? (box.y - box.h / 2 - 8) : (box.y + box.h / 2 + 13);
+          return `
+            <g class="graph-node" data-node-id="${escapeHtml(node.id)}" data-default-stroke="${escapeHtml(pillStroke)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLabel)}" aria-pressed="${state.graphSelectedNode === node.id ? 'true' : 'false'}">
+              <title>${escapeHtml(titleTip)}</title>
+              <rect
+                style="opacity:${dimmed ? '0.28' : '1'}"
+                x="${x}"
+                y="${y}"
+                width="${box.w}"
+                height="${box.h}"
+                rx="19"
+                fill="${isSelected ? 'var(--bg-subtle)' : 'var(--bg-card)'}"
+                stroke="${pillStroke}"
+                stroke-width="${isSelected ? '1.8' : '1.2'}"
+                ${pillDash}
+              ></rect>
+              <circle style="opacity:${dimmed ? '0.42' : '1'}" cx="${(Number(x) + 19).toFixed(1)}" cy="${box.y.toFixed(1)}" r="10" fill="${dotFill}"></circle>
+              <text x="${(Number(x) + 19).toFixed(1)}" y="${(box.y + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${dotInk}">${escapeHtml(initTxt)}</text>
+              <text x="${(Number(x) + 35).toFixed(1)}" y="${(box.y + 4).toFixed(1)}" text-anchor="start" font-size="12" font-weight="600" fill="var(--text-primary)">${escapeHtml(truncatedTitle)}</text>
+              ${!model.historical && modelLine ? `<text x="${box.x.toFixed(1)}" y="${modelY.toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)" stroke="var(--bg-canvas)" stroke-width="3" paint-order="stroke" class="mono">${escapeHtml(truncModel)}</text>` : ''}
+            </g>
+          `;
+        }
 
         return `
           <g class="graph-node" data-node-id="${escapeHtml(node.id)}" data-default-stroke="${escapeHtml(strokeColor)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLabel)}" aria-pressed="${state.graphSelectedNode === node.id ? 'true' : 'false'}">
@@ -4978,30 +6569,43 @@
             ></rect>
             <text x="${box.x.toFixed(1)}" y="${(box.y - 11).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--text-primary)" class="${node.id === 'coordinator' ? '' : 'mono'}">${escapeHtml(truncatedTitle)}</text>
             <text x="${box.x.toFixed(1)}" y="${(box.y + 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${escapeHtml(displaySubText)}</text>
-            <text x="${box.x.toFixed(1)}" y="${(box.y + 20).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="${modelLine ? 'var(--link)' : 'var(--text-muted)'}" class="mono">${escapeHtml(truncModel || '模型未观测')}</text>
+            ${model.historical ? '' : `<text x="${box.x.toFixed(1)}" y="${(box.y + 20).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="${modelLine ? 'var(--link)' : 'var(--text-muted)'}" class="mono">${escapeHtml(truncModel || '模型未观测')}</text>`}
           </g>
         `;
       })
       .join('');
 
+    const mentionsLegend = swarm ? `
+      <div class="ag-graph-legend">
+        <span class="ag-legend-item">→ @提及，线宽 = 次数</span>
+        <span class="ag-legend-item">⇢ 通过 @all</span>
+        <span class="ag-legend-item"><span class="ag-legend-pill">虚线</span> 已发言但未提及他人</span>
+        ${model.broadcasts.length ? `<span class="ag-legend-item"><span class="ag-legend-all-tag">@all ${model.broadcasts.length}</span> @all 消息，启用"展开 @all"时绘制</span>` : ''}
+      </div>
+    ` : '';
+
     el.graphCanvasHost.innerHTML = `
       <svg class="graph-svg" viewBox="0 0 ${width} ${height}" role="group" aria-label="成员消息协作拓扑图">
         <defs>
           <marker id="graphArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="${swarm ? 'var(--ag-edge-stroke)' : 'var(--text-muted)'}"></path>
           </marker>
           <marker id="graphArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"></path>
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="${swarm ? 'var(--link)' : 'var(--primary)'}"></path>
           </marker>
         </defs>
         <g>${edgesSvg}</g>
         <g>${nodesSvg}</g>
       </svg>
+      ${mentionsLegend}
     `;
 
     renderGraphDetail(model, stepLimit);
-    if (focusedNode) {
-      const target = el.graphCanvasHost.querySelector(`.graph-node[data-node-id="${CSS.escape(focusedId)}"]`);
+    if (focusedNode || focusedEdge) {
+      const selector = focusedNode
+        ? `.graph-node[data-node-id="${CSS.escape(focusedId)}"]`
+        : `[data-edge-key="${CSS.escape(focusedEdge.getAttribute('data-edge-key'))}"]`;
+      const target = el.graphCanvasHost.querySelector(selector);
       if (target) target.focus();
       else el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
     }
@@ -5010,12 +6614,9 @@
   function applyGraphHighlightInPlace() {
     const svg = el.graphCanvasHost.querySelector('.graph-svg');
     if (!svg) return;
-    const total = state.messages.length;
-    const stepLimit = total === 0
-      ? 0
-      : (state.graphStep === null ? total : Math.max(1, Math.min(total, state.graphStep)));
+    const stepLimit = graphStepLimit();
     const model = buildGraphModel(stepLimit);
-    const activeFocus = state.graphHoverNode || state.graphSelectedNode;
+    const activeFocus = graphFocusedNode();
 
     const connectedToFocus = new Set();
     if (activeFocus) {
@@ -5040,7 +6641,8 @@
       if (pathEl) {
         pathEl.style.opacity = dimmed ? '0.16' : (isConnected || isLatest ? '0.95' : (isBroadcast ? '0.48' : (isSpawn ? '0.75' : '0.68')));
         const active = isConnected || isLatest;
-        pathEl.setAttribute('stroke', active ? 'var(--primary)' : (isSpawn ? 'var(--cyan)' : 'var(--text-muted)'));
+        const swarm = isSwarmDashboard();
+        pathEl.setAttribute('stroke', active ? (swarm ? 'var(--link)' : 'var(--primary)') : (isSpawn ? 'var(--cyan)' : (swarm ? 'var(--ag-edge-stroke)' : 'var(--text-muted)')));
         pathEl.setAttribute('marker-end', active ? 'url(#graphArrowActive)' : 'url(#graphArrow)');
       }
       if (textEl) {
@@ -5552,23 +7154,622 @@ ${situation}
     renderChannelControls();
     renderMentionFilterOptions();
     renderBoardFeed();
-    renderGraph();
+    renderRelationshipTab();
     renderInspector();
+  }
+
+  function buildTaskGraphModel(steps, dependencyWaits) {
+    const ordered = [...steps].sort((a, b) => (a.id > b.id) - (a.id < b.id));
+    const byId = new Map(ordered.map((step) => [step.id, step]));
+    const business = ordered.filter((step) => step.kind !== 'integration');
+    const integration = ordered.find((step) => step.kind === 'integration');
+    const outgoing = new Map(ordered.map((step) => [step.id, []]));
+    const incoming = new Map(ordered.map((step) => [step.id, []]));
+    const waits = new Map(dependencyWaits.map((item) => [item.step_id, new Set(item.dependencies)]));
+    const edges = [];
+    const missing = [];
+    for (const next of ordered) {
+      for (const parentId of next.dependencies) {
+        const previous = byId.get(parentId);
+        if (!previous) {
+          missing.push({ step: next, parentId });
+          continue;
+        }
+        const edge = { previous, next, blocked: waits.get(next.id)?.has(parentId) === true };
+        edges.push(edge);
+        outgoing.get(parentId).push(edge);
+        incoming.get(next.id).push(edge);
+      }
+    }
+
+    const pending = new Map(business.map((step) => [step.id, incoming.get(step.id).length]));
+    const ready = business.filter((step) => pending.get(step.id) === 0);
+    const levels = new Map(ready.map((step) => [step.id, 0]));
+    for (let i = 0; i < ready.length; i++) {
+      const step = ready[i];
+      for (const { next } of outgoing.get(step.id)) {
+        if (next.kind === 'integration') continue;
+        const remaining = pending.get(next.id) - 1;
+        pending.set(next.id, remaining);
+        levels.set(next.id, Math.max(levels.get(next.id) ?? 0, levels.get(step.id) + 1));
+        if (remaining === 0) ready.push(next);
+      }
+    }
+    const layers = [];
+    const unordered = [];
+    for (const step of business) {
+      if (pending.get(step.id) !== 0) {
+        unordered.push(step);
+        continue;
+      }
+      (layers[levels.get(step.id)] ??= []).push(step);
+    }
+    return { ordered, byId, business, integration, edges, outgoing, incoming, layers, missing, unordered };
+  }
+
+  function renderSwarmTaskGraph() {
+    const root = `<div class="overview-section-heading"><h2>任务依赖</h2><button type="button" class="btn btn-ghost btn-xs" data-swarm-overview>主协调者 · 运行概览</button></div>`;
+    const steps = state.workflow?.steps ?? [];
+    if (!steps.length) {
+      return `<section class="swarm-task-map">${root}<p class="empty-state">当前没有结构化步骤，暂无任务图。可切到「提及」查看已加载消息。</p></section>`;
+    }
+    const model = buildTaskGraphModel(steps, state.progressStatus?.dependency_waits ?? []);
+    const { ordered, byId, business, integration, edges, outgoing, incoming, layers, missing, unordered } = model;
+    const selected = byId.get(state.swarmStepId)
+      ?? edges.find((edge) => edge.blocked)?.next
+      ?? ordered.find((step) => step.state !== 'done')
+      ?? ordered[0];
+    const statuses = new Map(ordered.map((step) => [step.id, swarmStepStatus(step)]));
+    const status = (step) => {
+      const {tone, label} = statuses.get(step.id);
+      return `<span class="pill-badge ${escapeHtml(tone)}">${escapeHtml(label)}</span>`;
+    };
+    const selectedChain = new Set();
+    for (const [adjacent, direction] of [[incoming, 'previous'], [outgoing, 'next']]) {
+      const visited = new Set([selected.id]);
+      const pending = [selected.id];
+      for (let i = 0; i < pending.length; i++) {
+        for (const edge of adjacent.get(pending[i])) {
+          if (!edge.blocked) continue;
+          selectedChain.add(edge);
+          const next = edge[direction].id;
+          if (visited.has(next)) continue;
+          visited.add(next);
+          pending.push(next);
+        }
+      }
+    }
+    const button = (step) => `<button type="button" class="btn btn-ghost btn-xs" data-swarm-step="${escapeHtml(step.id)}" title="${escapeHtml(step.step_key)}">${escapeHtml(step.step_key)}</button>`;
+    const related = (step, adjacent, direction) => {
+      const items = adjacent.get(step.id).map((edge) => {
+        const wait = edge.blocked ? '<span class="pill-badge tint-warning">等待</span>' : '';
+        return `<span class="swarm-task-link">${button(edge[direction])}${wait}</span>`;
+      });
+      if (direction === 'previous') {
+        for (const item of missing) {
+          if (item.step === step) items.push(`<span class="workflow-warning">前序未加载：${escapeHtml(item.parentId)}</span>`);
+        }
+      }
+      return items.join('') || '<span class="muted-caption">无登记</span>';
+    };
+
+    const nodeWidth = 138, nodeHeight = 68, xGap = 44, yGap = 14, padding = 12;
+    const plotLayers = integration ? [...layers, [integration]] : layers;
+    const plotColumns = new Map(plotLayers.flatMap((column, x) => column.map((step) => [step.id, x])));
+    const plotEdges = edges.filter(({ previous, next }) => plotColumns.has(previous.id) && plotColumns.has(next.id));
+    const plotted = new Set(plotEdges);
+    const portY = (box, adjacent, edge) => {
+      const ports = adjacent.filter((item) => plotted.has(item));
+      return box.top + nodeHeight * (0.25 + 0.5 * (ports.indexOf(edge) + 1) / (ports.length + 1));
+    };
+    const anyBlocked = plotEdges.some((edge) => edge.blocked);
+    const longEdges = plotEdges.filter(({ previous, next }) => plotColumns.get(next.id) - plotColumns.get(previous.id) > 1);
+    const longLanes = new Map(longEdges.map((edge, index) => [edge, index]));
+    const width = 2 * padding + plotLayers.length * nodeWidth + Math.max(0, plotLayers.length - 1) * xGap;
+    const lanePadding = longEdges.length ? (Math.min(longEdges.length, 8) * 8 + padding) : 0;
+    const maxRows = Math.max(1, ...plotLayers.map((column) => column.length));
+    const height = lanePadding + 2 * padding + maxRows * nodeHeight + (maxRows - 1) * yGap;
+    const positions = new Map();
+    const nodes = plotLayers.flatMap((column, x) => column.map((step, y) => {
+      const left = padding + x * (nodeWidth + xGap);
+      const top = lanePadding + padding + (maxRows - column.length) * (nodeHeight + yGap) / 2 + y * (nodeHeight + yGap);
+      positions.set(step.id, {left, top});
+      const label = escapeHtml(step.step_key);
+      return `<button type="button" class="swarm-task-node" data-swarm-step="${escapeHtml(step.id)}" aria-pressed="${step === selected}" title="${label}" style="left:${left}px;top:${top}px;width:${nodeWidth}px;height:${nodeHeight}px"><strong>${label}</strong><span class="swarm-task-node-meta">${status(step)}<span class="swarm-task-owner">@${escapeHtml(step.owner)}</span></span></button>`;
+    })).join('');
+    const paths = plotEdges.map((edge) => {
+      const {previous, next} = edge;
+      const from = positions.get(previous.id), to = positions.get(next.id);
+      const x1 = from.left + nodeWidth, x2 = to.left - 2;
+      const y1 = portY(from, outgoing.get(previous.id), edge), y2 = portY(to, incoming.get(next.id), edge);
+      const midX = (x1 + x2) / 2;
+      const lane = longLanes.get(edge);
+      let path = `M${x1} ${y1} C${midX} ${y1} ${midX} ${y2} ${x2} ${y2}`;
+      if (lane !== undefined) {
+        // shortcut: long links share eight lanes; add collision routing only when dense plans need it.
+        const laneY = padding + (lane % 8) * 8;
+        path = `M${x1} ${y1} C${x1 + 15} ${y1} ${x1 + 20} ${laneY} ${x1 + 28} ${laneY} H${x2 - 28} C${x2 - 20} ${laneY} ${x2 - 15} ${y2} ${x2} ${y2}`;
+      }
+      const emphasized = selectedChain.size ? selectedChain.has(edge) : edge.blocked;
+      const muted = anyBlocked && !emphasized;
+      const label = `${previous.step_key} → ${next.step_key}${edge.blocked ? '（等待）' : ''}`;
+      return `<g class="swarm-task-connection" role="button" tabindex="0" data-swarm-step="${escapeHtml(next.id)}" data-swarm-edge-from="${escapeHtml(previous.id)}" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title><path class="swarm-task-edge-hit" d="${path}" fill="none" stroke="transparent" stroke-width="15" pointer-events="stroke"></path><path class="swarm-task-edge ${emphasized ? 'is-blocking' : muted ? 'is-muted' : ''}" d="${path}" fill="none" marker-end="url(#swarmTaskArrow${emphasized ? 'Blocking' : ''})"></path></g>`;
+    }).join('');
+    const plot = nodes ? `<div class="swarm-task-viewport"><div class="swarm-task-stage" style="min-width:${width}px;height:${height}px"><svg class="swarm-task-edges" width="${width}" height="${height}" aria-label="步骤方向：前序指向后续"><defs><marker id="swarmTaskArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow" d="M0 0L10 5L0 10z"></path></marker><marker id="swarmTaskArrowBlocking" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow is-blocking" d="M0 0L10 5L0 10z"></path></marker></defs>${paths}</svg>${nodes}</div></div>` : '';
+
+    const rows = [...plotLayers.flat(), ...unordered].map((step) => `<li><div class="swarm-task-list-title">${button(step)}${status(step)}<span class="swarm-task-owner">@${escapeHtml(step.owner)}</span></div><div class="swarm-task-links">前序 ${related(step, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(step, outgoing, 'next')}</div></li>`).join('');
+    const list = rows ? `<ul class="swarm-task-list${unordered.length ? ' is-invalid' : ''}" aria-label="任务依赖列表">${rows}</ul>` : '';
+    const invalid = unordered.length ? '<p class="workflow-warning" role="status">部分步骤无法按依赖排序，具体关系仍可在列表核对。</p>' : '';
+    const absent = missing.length ? `<p class="workflow-warning" role="status">${missing.length} 条前序记录未加载；只绘制已登记且可定位的连接。</p>` : '';
+    const gate = `<div class="swarm-task-gate"><h3>最终集成</h3><div class="swarm-task-links">${integration ? button(integration) : ''}<span class="muted-caption">${escapeHtml(swarmIntegrationLabel(state.run, business, integration))}</span></div></div>`;
+    const next = renderSwarmNext(statuses.get(selected.id), byId);
+    const detail = `<section class="swarm-task-detail" aria-labelledby="swarmTaskDetailHeading"><div class="overview-section-heading"><h3 id="swarmTaskDetailHeading" tabindex="-1">${escapeHtml(selected.step_key)}</h3>${status(selected)}</div><div class="swarm-task-links">${renderSwarmPeople(selected)}</div>${next ? `<p class="muted-caption">下一步：${next}</p>` : ''}<div class="swarm-task-links">前序 ${related(selected, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(selected, outgoing, 'next')}</div><div class="swarm-task-links">证据 ${renderSwarmStepEvidence(selected, true)}</div></section>`;
+    const legend = anyBlocked ? '箭头：前序 → 后续；强调线：登记为等待的连接。' : '箭头：前序 → 后续。';
+    return `<section class="swarm-task-map">${root}<p class="muted-caption">${legend}仅显示当前登记，不回放历史任务状态。</p>${invalid}${absent}<div class="swarm-task-layout"><div>${plot}${list}${gate}</div>${detail}</div></section>`;
+  }
+
+  function hexPolygonPoints(cx, cy, r) {
+    const pts = [];
+    for (let k = 0; k < 6; k += 1) {
+      const a = (Math.PI / 3) * k;
+      pts.push(`${(cx + r * Math.cos(a)).toFixed(1)},${(cy + r * Math.sin(a)).toFixed(1)}`);
+    }
+    return pts.join(' ');
+  }
+
+  function wrapSvgLabel(text, maxChars = 15, maxLines = 2) {
+    const str = String(text || '').trim();
+    if (!str) return [''];
+    if (str.length <= maxChars) return [str];
+    const lines = [];
+    let rest = str;
+    while (rest.length > 0 && lines.length < maxLines) {
+      if (rest.length <= maxChars || lines.length === maxLines - 1) {
+        lines.push(rest.length > maxChars ? `${rest.slice(0, maxChars - 1)}…` : rest);
+        break;
+      }
+      let cut = rest.lastIndexOf(' ', maxChars);
+      if (cut < Math.floor(maxChars * 0.45)) cut = maxChars;
+      lines.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    return lines;
+  }
+
+  function renderSwarmHive() {
+    const steps = state.workflow?.steps ?? [];
+    const business = steps.filter((step) => step.kind !== 'integration');
+    const done = business.filter((step) => step.state === 'done').length;
+    const ordered = [...steps].sort((a, b) => Number(a.kind === 'integration') - Number(b.kind === 'integration') || Number(a.state === 'done') - Number(b.state === 'done'));
+    const useWorkerCells = ordered.length === 0 && state.workers.length > 0;
+    const cells = useWorkerCells ? state.workers.slice(0, 12) : ordered.slice(0, 12);
+
+    const stepLimit = graphStepLimit();
+    const activeMsg = state.graphStep !== null && stepLimit > 0 ? state.messages[stepLimit - 1] : null;
+    const activeActors = new Set();
+    if (activeMsg) {
+      activeActors.add(normalizeHandle(activeMsg.sender).toLowerCase());
+      for (const m of normalizeMentions(activeMsg)) activeActors.add(normalizeHandle(m).toLowerCase());
+    }
+
+    const R = 86;
+    const D = R * Math.sqrt(3) + 14;
+    const s3 = Math.sqrt(3) / 2;
+    const ring1Triad = [
+      [0, -D],
+      [D * s3, D * 0.5],
+      [-D * s3, D * 0.5],
+      [D * s3, -D * 0.5],
+      [0, D],
+      [-D * s3, -D * 0.5],
+    ];
+    const ring2 = [
+      [0, -2 * D],
+      [D * s3, -1.5 * D],
+      [2 * D * s3, -D],
+      [2 * D * s3, 0],
+      [D * s3, 1.5 * D],
+      [-D * s3, 1.5 * D],
+    ];
+    const slots = [...ring1Triad, ...ring2];
+
+    const coords = new Map();
+    let minX = -R - 20, maxX = R + 20, minY = -R - 20, maxY = R + 20;
+    const positioned = cells.map((item, i) => {
+      const [cx, cy] = slots[i] || [0, (i + 1) * D];
+      coords.set(item.id, { cx, cy });
+      minX = Math.min(minX, cx - R - 20);
+      maxX = Math.max(maxX, cx + R + 20);
+      minY = Math.min(minY, cy - R - 20);
+      maxY = Math.max(maxY, cy + R + 20);
+      return { item, cx, cy };
+    });
+
+    const avatarColors = ['#7c3aed', '#15803d', '#0369a1', '#c2410c', '#be185d', '#b45309'];
+    const avatarBgs = ['#f3e8ff', '#dcfce7', '#e0f2fe', '#ffedd5', '#fce7f3', '#fef3c7'];
+
+    const allDone = useWorkerCells ? isRunEnded() : (business.length > 0 && done === business.length);
+    const coordHot = activeActors.has('coordinator');
+    const coordStroke = coordHot ? 'var(--ag-blue)' : allDone ? 'var(--ag-green-border)' : 'var(--border-strong)';
+    const coordFill = coordHot ? 'var(--ag-blue-bg)' : allDone ? 'var(--ag-green-bg)' : 'var(--bg-surface)';
+    const rm = resolveRunModels(state.run);
+    const coordModelTxt = formatModelText(rm.liveModel || rm.primaryModel, rm.liveModel ? rm.liveEffort : rm.primaryEffort);
+    const centerSub = useWorkerCells
+      ? `${state.workers.length} 名成员 · ${labelRunStatus(state.run?.status)}`
+      : `${done}/${business.length} 步已完成`;
+
+    const centerHex = `
+      <g class="ag-hex-group" data-hive-center tabindex="0" role="button" aria-label="Coordinator ${escapeHtml(centerSub)}">
+        <polygon class="ag-hex-poly" points="${hexPolygonPoints(0, 0, R)}" fill="${coordFill}" stroke="${coordStroke}" stroke-width="${coordHot ? '2.2' : '1.6'}"></polygon>
+        <rect x="-15" y="-42" width="30" height="30" rx="8" fill="#18181b"></rect>
+        <polygon points="0,-36 7,-32 7,-22 0,-18 -7,-22 -7,-32" fill="none" stroke="#f59e0b" stroke-width="1.6"></polygon>
+        <circle cx="0" cy="-27" r="2.2" fill="#f59e0b"></circle>
+        <text x="0" y="10" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">协调者 · Coordinator</text>
+        <text x="0" y="27" text-anchor="middle" font-size="11" fill="var(--text-muted)">${escapeHtml(centerSub)}</text>
+        ${coordModelTxt ? `<text x="0" y="44" text-anchor="middle" font-size="9.5" fill="var(--text-muted)" class="mono">${escapeHtml(coordModelTxt.length > 20 ? coordModelTxt.slice(0, 19) + '…' : coordModelTxt)}</text>` : ''}
+      </g>
+    `;
+
+    const hexesSvg = positioned.map(({ item, cx, cy }) => {
+      if (useWorkerCells) {
+        const w = item;
+        const handle = normalizeHandle(w.name);
+        const roleLabel = labelRole(w.role);
+        const statusLabel = labelMemberStatus(w.status);
+        const isHot = activeActors.has(handle.toLowerCase());
+        const isDone = isRunEnded() || ['stopped', 'killed'].includes(String(w.status || '').toLowerCase());
+        const isWarn = isWorkerStalled(w);
+        const stroke = isHot ? 'var(--ag-blue)' : isWarn ? 'var(--ag-amber)' : isDone ? 'var(--ag-green-border)' : 'var(--border-strong)';
+        const fill = isHot ? 'var(--ag-blue-bg)' : isWarn ? 'var(--ag-amber-bg)' : isDone ? 'var(--ag-green-bg)' : 'var(--bg-surface)';
+        const t = swarmAvatarTone(handle);
+        const init = (handle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || '?').toUpperCase();
+        const modelTxt = formatModelText(w.model, w.reasoning_effort);
+        const shortM = modelTxt.length > 18 ? `${modelTxt.slice(0, 17)}…` : modelTxt;
+        return `
+          <g class="ag-hex-group" data-worker-id="${escapeHtml(w.id)}" tabindex="0" role="button" aria-label="@${escapeHtml(handle)} ${escapeHtml(roleLabel)} ${escapeHtml(statusLabel)}">
+            <title>@${escapeHtml(handle)} · ${escapeHtml(roleLabel)} · ${escapeHtml(statusLabel)}${modelTxt ? ` · ${escapeHtml(modelTxt)}` : ''}</title>
+            <polygon class="ag-hex-poly" points="${hexPolygonPoints(cx, cy, R)}" fill="${fill}" stroke="${stroke}" stroke-width="${isHot ? '2.2' : '1.6'}"></polygon>
+            <text x="${cx.toFixed(1)}" y="${(cy - 34).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="650" fill="var(--text-primary)">${escapeHtml(handle.length > 14 ? handle.slice(0, 13) + '…' : handle)}</text>
+            <text x="${cx.toFixed(1)}" y="${(cy - 17).toFixed(1)}" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">${escapeHtml(roleLabel)} · ${escapeHtml(statusLabel)}</text>
+            <circle cx="${cx.toFixed(1)}" cy="${(cy + 15).toFixed(1)}" r="14" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
+            <text x="${cx.toFixed(1)}" y="${(cy + 19).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>
+            ${shortM ? `<text x="${cx.toFixed(1)}" y="${(cy + 43).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--text-muted)" class="mono">${escapeHtml(shortM)}</text>` : ''}
+          </g>
+        `;
+      }
+      const step = item;
+      const { label, tone } = swarmStepStatus(step);
+      const shortName = step.kind === 'integration' ? '最终集成' : step.step_key;
+      const lines = wrapSvgLabel(shortName, 16, 2);
+      const people = [];
+      if (step.owner && step.kind !== 'integration') people.push(normalizeHandle(step.owner));
+      if (step.verifier && !people.includes(normalizeHandle(step.verifier))) people.push(normalizeHandle(step.verifier));
+      const isHot = people.some((p) => activeActors.has(p.toLowerCase()));
+      const isSelected = String(state.swarmHiveSelectedId) === String(step.id);
+      const isDone = step.state === 'done';
+      const isWarn = tone === 'tint-warning';
+      const stroke = isSelected ? 'var(--text-primary)' : isHot ? 'var(--ag-blue)' : isDone ? 'var(--ag-green-border)' : isWarn ? 'var(--ag-amber)' : 'var(--border-strong)';
+      const fill = isHot ? 'var(--ag-blue-bg)' : isDone ? 'var(--ag-green-bg)' : isWarn ? 'var(--ag-amber-bg)' : 'var(--bg-surface)';
+      const criteria = Array.isArray(step.criteria) ? step.criteria : [];
+      const totalC = Math.max(1, criteria.length || 1);
+      const ratioText = isDone ? `${totalC}/${totalC}` : label;
+
+      const peopleSvg = people.slice(0, 2).map((handle, idx) => {
+        const offsetX = people.length === 1 ? 0 : (idx === 0 ? -26 : 26);
+        const px = cx + offsetX;
+        const py = cy + 20;
+        const t = swarmAvatarTone(handle);
+        const init = (handle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || '?').toUpperCase();
+        const shortH = handle.length > 10 ? `${handle.slice(0, 9)}…` : handle;
+        return `
+          <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="13" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
+          <text x="${px.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>
+          <text x="${px.toFixed(1)}" y="${(py + 25).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${escapeHtml(shortH)}</text>
+        `;
+      }).join('');
+
+      return `
+        <g class="ag-hex-group" data-hive-step="${escapeHtml(step.id)}" tabindex="0" role="button" aria-pressed="${isSelected}" aria-label="${escapeHtml(shortName)} ${escapeHtml(label)}">
+          <title>${escapeHtml(shortName)} · ${escapeHtml(label)}${step.owner ? ` · @${escapeHtml(step.owner)}` : ''}</title>
+          <polygon class="ag-hex-poly" points="${hexPolygonPoints(cx, cy, R)}" fill="${fill}" stroke="${stroke}" stroke-width="${isSelected || isHot ? '2.2' : '1.6'}"></polygon>
+          ${lines.length === 1
+            ? `<text x="${cx.toFixed(1)}" y="${(cy - 34).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="650" fill="var(--text-primary)">${escapeHtml(lines[0])}</text>
+               <text x="${cx.toFixed(1)}" y="${(cy - 17).toFixed(1)}" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">${escapeHtml(ratioText)}</text>`
+            : `<text x="${cx.toFixed(1)}" y="${(cy - 40).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="650" fill="var(--text-primary)">${escapeHtml(lines[0])}</text>
+               <text x="${cx.toFixed(1)}" y="${(cy - 26).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="650" fill="var(--text-primary)">${escapeHtml(lines[1])}</text>
+               <text x="${cx.toFixed(1)}" y="${(cy - 11).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${escapeHtml(ratioText)}</text>`}
+          ${peopleSvg}
+        </g>
+      `;
+    }).join('');
+
+    const waitsSvg = useWorkerCells ? '' : (state.progressStatus?.dependency_waits ?? []).flatMap((w) => {
+      const to = coords.get(w.step_id);
+      if (!to) return [];
+      return (w.dependencies ?? []).map((depId) => {
+        const from = coords.get(depId);
+        if (!from) return '';
+        const dx = to.cx - from.cx, dy = to.cy - from.cy, dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        const x1 = from.cx + ux * (R * 0.85), y1 = from.cy + uy * (R * 0.85);
+        const x2 = to.cx - ux * (R * 0.92), y2 = to.cy - uy * (R * 0.92);
+        return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="var(--ag-amber)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#hiveWaitArrow)"></line>`;
+      });
+    }).join('');
+
+    let sentArrowsSvg = '';
+    let frameBarHtml = '';
+    if (activeMsg && cells.length) {
+      const actorPrimary = new Map();
+      const actorFallback = new Map();
+      actorPrimary.set('coordinator', { cx: 0, cy: 0 });
+      for (const { item, cx, cy } of positioned) {
+        if (useWorkerCells) {
+          const h = normalizeHandle(item.name).toLowerCase();
+          if (h && !actorPrimary.has(h)) actorPrimary.set(h, { cx, cy });
+        } else {
+          const ownerH = item.owner ? normalizeHandle(item.owner).toLowerCase() : '';
+          const verH = item.verifier ? normalizeHandle(item.verifier).toLowerCase() : '';
+          if (ownerH && item.kind !== 'integration' && !actorPrimary.has(ownerH)) actorPrimary.set(ownerH, { cx, cy });
+          if (verH && !actorFallback.has(verH)) actorFallback.set(verH, { cx, cy });
+          if (item.kind === 'integration' && verH && !actorPrimary.has(verH)) actorPrimary.set(verH, { cx, cy });
+        }
+      }
+      const lookupActor = (handle) => {
+        const key = normalizeHandle(handle).toLowerCase();
+        return actorPrimary.get(key) || actorFallback.get(key) || null;
+      };
+      const senderHandle = normalizeHandle(activeMsg.sender || 'unknown');
+      const mentions = normalizeMentions(activeMsg);
+      const fromCoord = lookupActor(senderHandle);
+      const targetCoords = [];
+      const seenTargets = new Set();
+      if (mentions.some((m) => m.toLowerCase() === 'all')) {
+        for (const { cx, cy } of positioned) {
+          const k = `${cx.toFixed(1)},${cy.toFixed(1)}`;
+          if (!seenTargets.has(k)) { seenTargets.add(k); targetCoords.push({ cx, cy }); }
+        }
+      } else {
+        for (const m of mentions) {
+          const tc = lookupActor(m);
+          if (!tc) continue;
+          const k = `${tc.cx.toFixed(1)},${tc.cy.toFixed(1)}`;
+          if (!seenTargets.has(k)) { seenTargets.add(k); targetCoords.push(tc); }
+        }
+      }
+      if (fromCoord && targetCoords.length) {
+        sentArrowsSvg = targetCoords.map((toCoord) => {
+          const dx = toCoord.cx - fromCoord.cx;
+          const dy = toCoord.cy - fromCoord.cy;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 16) return '';
+          const ux = dx / dist, uy = dy / dist;
+          const nx = -uy, ny = ux;
+          const x1 = fromCoord.cx + ux * (R * 0.56);
+          const y1 = fromCoord.cy + uy * (R * 0.56);
+          const x2 = toCoord.cx - ux * (R * 0.72);
+          const y2 = toCoord.cy - uy * (R * 0.72);
+          const ctrlX = (x1 + x2) / 2 + nx * 18;
+          const ctrlY = (y1 + y2) / 2 + ny * 18;
+          return `<path class="ag-hive-sent-arrow" d="M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}" fill="none" stroke="var(--ag-blue)" stroke-width="2.2" marker-end="url(#hiveSentArrow)"></path>`;
+        }).join('');
+      }
+      frameBarHtml = `<button type="button" class="ag-hive-frame-bar" data-open-seq="${escapeHtml(activeMsg.seq)}" title="点击在消息板中查看原消息">
+        <span class="ag-hive-frame-seq tabular">#${escapeHtml(activeMsg.seq)}</span>
+        <span class="ag-hive-frame-route">@${escapeHtml(senderHandle)}${mentions.length ? ` → ${mentions.map((m) => `@${m}`).join(' ')}` : ''}</span>
+        <span class="ag-hive-frame-text">${escapeHtml(messageSummary(activeMsg))}</span>
+      </button>`;
+    }
+
+    const selectedStep = useWorkerCells ? null : cells.find((s) => String(s.id) === String(state.swarmHiveSelectedId));
+    const detailHtml = selectedStep ? (() => {
+      const st = swarmStepStatus(selectedStep);
+      const ownerModel = swarmWorkerModelBadge(selectedStep.owner);
+      return `<div class="ag-hive-detail">
+        <div class="ag-section-head">
+          <div class="ag-thread-title-row">
+            <strong>${escapeHtml(selectedStep.kind === 'integration' ? '最终集成' : selectedStep.step_key)}</strong>
+            <span class="pill-badge ${escapeHtml(st.tone)}">${escapeHtml(st.label)}</span>
+            ${ownerModel}
+          </div>
+          <button type="button" class="ag-section-link" data-swarm-step="${escapeHtml(selectedStep.id)}">查看任务依赖 ›</button>
+        </div>
+        <div class="swarm-task-links">${renderSwarmPeople(selectedStep)}</div>
+        ${renderSwarmStepEvidence(selectedStep, true)}
+      </div>`;
+    })() : '';
+
+    const vbW = Math.max(420, Math.round(maxX - minX));
+    const vbH = Math.max(260, Math.round(maxY - minY));
+
+    return `<section class="ag-hive-wrap">
+      ${cells.length
+        ? `<svg class="ag-hive-svg" viewBox="${Math.round(minX)} ${Math.round(minY)} ${vbW} ${vbH}" role="group" aria-label="蜂巢任务视图">
+            <defs>
+              <marker id="hiveWaitArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ag-amber)"></path>
+              </marker>
+              <marker id="hiveSentArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ag-blue)"></path>
+              </marker>
+            </defs>
+            ${centerHex}
+            ${hexesSvg}
+            ${waitsSvg}
+            ${sentArrowsSvg}
+          </svg>`
+        : '<p class="empty-state">尚无已登记任务；可切到「Mentions」查看已加载消息。</p>'}
+      <div class="ag-graph-legend">
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-done"></span>Tasks done</span>
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-sent"></span>Message just sent</span>
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-wait"></span>Waiting on</span>
+        ${ordered.length > cells.length ? `<button type="button" class="ag-section-link" data-swarm-dependencies style="margin-inline-start:auto;">其余 ${ordered.length - cells.length} 个步骤 · 查看完整依赖 ›</button>` : ''}
+      </div>
+      ${frameBarHtml}
+      ${detailHtml}
+    </section>`;
+  }
+
+  function exportCurrentSwarmGraph() {
+    const view = state.swarmGraphView === 'hive' ? 'hive' : 'mentions';
+    const host = view === 'hive' ? el.swarmHiveGraph : el.graphCanvasHost;
+    const svgEl = host?.querySelector?.('svg');
+    if (!svgEl) {
+      showToast('暂无可导出图形', '当前视图没有可导出的关系图 SVG。', 'warning');
+      return;
+    }
+    const styles = typeof getComputedStyle === 'function' ? getComputedStyle(el.dashboardShell) : null;
+    const resolveVars = (text) => text.replace(/var\((--[a-zA-Z0-9_-]+)(?:,\s*([^)]+))?\)/g, (_m, name, fb) => {
+      const val = styles?.getPropertyValue?.(name)?.trim();
+      return val || (fb ? fb.trim() : '#71717a');
+    });
+    const bgColor = styles?.getPropertyValue?.('--bg-canvas')?.trim() || '#ffffff';
+    const vb = (svgEl.getAttribute('viewBox') || '0 0 780 400').trim().split(/\s+/).map(Number);
+    const [vx, vy, vw, vh] = vb.length === 4 && vb.every(Number.isFinite) ? vb : [0, 0, 780, 400];
+    const pad = 24;
+    const expW = Math.max(480, Math.round(vw + pad * 2));
+    const expH = Math.max(300, Math.round(vh + pad * 2));
+    const clone = svgEl.cloneNode(true);
+    clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    clone.setAttribute('viewBox', `${vx - pad} ${vy - pad} ${vw + pad * 2} ${vh + pad * 2}`);
+    clone.setAttribute('width', String(expW));
+    clone.setAttribute('height', String(expH));
+    let svgText = new XMLSerializer().serializeToString(clone);
+    svgText = resolveVars(svgText).replace(
+      /(<svg\b[^>]*>)/,
+      `$1<rect x="${vx - pad}" y="${vy - pad}" width="${vw + pad * 2}" height="${vh + pad * 2}" fill="${bgColor}"/>`
+    );
+    const baseName = `tri-${PAGE_MODE || 'graph'}-${view}-${shortId(state.selectedRunId || 'view')}`;
+    const triggerDownload = (blob, filename) => {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    const svgBlob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+    const imgUrl = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = 2;
+        const canvas = document.createElement('canvas');
+        canvas.width = expW * scale;
+        canvas.height = expH * scale;
+        const ctx = canvas.getContext('2d');
+        ctx.scale(scale, scale);
+        ctx.fillStyle = bgColor;
+        ctx.fillRect(0, 0, expW, expH);
+        ctx.drawImage(img, 0, 0, expW, expH);
+        canvas.toBlob((pngBlob) => {
+          URL.revokeObjectURL(imgUrl);
+          if (pngBlob) {
+            triggerDownload(pngBlob, `${baseName}.png`);
+            showToast('关系图已导出', `已保存 ${baseName}.png`, 'success');
+          } else {
+            triggerDownload(svgBlob, `${baseName}.svg`);
+          }
+        }, 'image/png');
+      } catch {
+        URL.revokeObjectURL(imgUrl);
+        triggerDownload(svgBlob, `${baseName}.svg`);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(imgUrl);
+      triggerDownload(svgBlob, `${baseName}.svg`);
+    };
+    img.src = imgUrl;
+  }
+
+  function renderRelationshipTab() {
+    const swarm = isSwarmDashboard();
+    const tasks = swarm && state.swarmGraphView === 'tasks';
+    const hive = swarm && state.swarmGraphView === 'hive';
+    const mentions = !tasks && !hive;
+    el.swarmGraphViews.classList.toggle('hidden', !swarm);
+    el.swarmTaskGraph.classList.toggle('hidden', !tasks);
+    el.swarmHiveGraph.classList.toggle('hidden', !hive);
+    el.graphMentionsToolbar.classList.toggle('hidden', false);
+    el.graphMentionsStage.classList.toggle('hidden', tasks || hive);
+    el.dashboardShell.classList.toggle('is-graph-hive', hive);
+    el.dashboardShell.classList.toggle('is-graph-mentions', swarm && mentions);
+    el.dashboardShell.classList.toggle('is-graph-tasks', tasks);
+    el.swarmGraphHiveBtn.setAttribute('aria-pressed', String(hive));
+    el.swarmGraphTasksBtn.setAttribute('aria-pressed', String(tasks));
+    el.swarmGraphMentionsBtn.setAttribute('aria-pressed', String(mentions));
+    if (swarm) syncGraphToolbar(graphStepLimit());
+    if (!swarm || (mentions && state.activeTab === 'graph')) renderGraph();
+    if (hive && state.activeTab === 'graph') {
+      const focused = document.activeElement?.closest('#swarmHiveGraph [data-hive-step]');
+      const html = renderSwarmHive();
+      if (el.swarmHiveGraph.swarmRendered !== html) {
+        el.swarmHiveGraph.swarmRendered = html;
+        el.swarmHiveGraph.innerHTML = html;
+        if (focused) (el.swarmHiveGraph.querySelector(`[data-hive-step="${CSS.escape(focused.dataset.hiveStep)}"]`) || el.swarmGraphHiveBtn).focus({ preventScroll: true });
+      }
+    }
+    if (!tasks || state.activeTab !== 'graph') return;
+    const panel = el.swarmTaskGraph;
+    const focused = panel.contains(document.activeElement) ? document.activeElement : null;
+    const keys = ['id', 'data-swarm-edge-from', 'data-swarm-step', 'data-worker-id', 'data-open-seq'];
+    const selectors = keys.flatMap((key) => {
+      const value = focused?.getAttribute(key);
+      return value ? [`[${key}="${CSS.escape(value)}"]`] : [];
+    });
+    const summary = focused?.tagName === 'SUMMARY' ? focused.closest('[data-overview-detail]') : null;
+    const left = panel.querySelector('.swarm-task-viewport')?.scrollLeft;
+    const html = renderSwarmTaskGraph();
+    if (panel.swarmRendered === html) return;
+    panel.swarmRendered = html;
+    panel.innerHTML = html;
+    const viewport = panel.querySelector('.swarm-task-viewport');
+    if (left !== undefined && viewport) viewport.scrollLeft = left;
+    if (!focused) return;
+    const selector = summary ? `[data-overview-detail="${CSS.escape(summary.dataset.overviewDetail)}"] > summary` : selectors.join('');
+    const replacement = selector ? Array.from(panel.querySelectorAll(selector)).find((node) => node.getClientRects().length) : null;
+    (replacement || el.swarmGraphTasksBtn).focus({ preventScroll: true });
+  }
+
+  function showSwarmStep(stepId) {
+    state.swarmGraphView = 'tasks';
+    state.swarmStepId = String(stepId);
+    if (state.activeTab === 'graph') {
+      stopGraphReplay();
+      renderRelationshipTab();
+    } else {
+      switchTab('graph');
+    }
+    el.swarmTaskGraph.querySelector('#swarmTaskDetailHeading')?.focus();
+  }
+
+  function trackOverviewDetails(evt) {
+    const detail = evt.target;
+    if (!detail.dataset.overviewDetail || !detail.isConnected) return;
+    if (detail.open) state.overviewExpanded.add(detail.dataset.overviewDetail);
+    else state.overviewExpanded.delete(detail.dataset.overviewDetail);
   }
 
   // ---------- 交互处理 ----------
 
   function openExportMenu(last = false) {
+    if (state.swarmDisplayMounted && state.projectPopoverOpen) setProjectPopoverOpen(false);
     el.exportMenu.classList.remove('hidden');
     el.exportMenuBtn.setAttribute('aria-expanded', 'true');
     const items = Array.from(el.exportMenu.querySelectorAll('[role="menuitem"]:not(:disabled)'));
     items[last ? items.length - 1 : 0].focus();
+    syncSwarmIdleTimers();
   }
 
   function closeExportMenu(returnFocus = false) {
+    const wasOpen = !el.exportMenu.classList.contains('hidden');
     el.exportMenu.classList.add('hidden');
     el.exportMenuBtn.setAttribute('aria-expanded', 'false');
     if (returnFocus) el.exportMenuBtn.focus();
+    if (wasOpen) syncSwarmIdleTimers();
   }
 
   async function handleHumanSubmit(evt) {
@@ -5818,6 +8019,7 @@ ${situation}
     if (!el.storageManageBtn || !el.storageManageBadge) return;
     const report = state.storageReport;
     if (!report || typeof report !== 'object') {
+      if (state.swarmDisplayMounted) el.swarmStorageRisk.classList.add('hidden');
       el.storageManageBadge.textContent = '';
       el.storageManageBadge.classList.add('hidden');
       el.storageManageBtn.classList.remove('has-cleanable', 'has-dirty', 'is-highlighted');
@@ -5832,6 +8034,7 @@ ${situation}
     const dirtyCount = Number(ws.dirty_review_count ?? 0);
     const hasCleanable = cleanableBytes > 0 || cleanableCount > 0;
     const hasDirty = dirtyCount > 0;
+    if (state.swarmDisplayMounted) el.swarmStorageRisk.classList.toggle('hidden', !hasDirty);
     const highlighted = hasCleanable || hasDirty;
 
     el.storageManageBtn.classList.toggle('has-cleanable', hasCleanable && !hasDirty);
@@ -6184,6 +8387,7 @@ ${situation}
     el.storageModalBackdrop?.classList.remove('hidden');
     renderStorageModal();
     el.storageModalTitle?.focus();
+    syncSwarmIdleTimers();
     void loadStorageReport();
   }
 
@@ -6195,10 +8399,14 @@ ${situation}
     el.storageModalBackdrop?.setAttribute('aria-hidden', 'true');
     el.storageModalBackdrop?.classList.add('hidden');
     if (returnFocus) {
-      const target = state.storageReturnFocus?.isConnected ? state.storageReturnFocus : el.storageManageBtn;
+      let target = state.storageReturnFocus?.isConnected ? state.storageReturnFocus : el.storageManageBtn;
+      if (state.swarmDisplayMounted && target?.closest('.hidden, [inert]')) {
+        target = !state.swarmTopbarOpen ? el.swarmTopEdge : state.swarmMoreOpen ? el.storageManageBtn : el.swarmMoreBtn;
+      }
       target?.focus();
     }
     state.storageReturnFocus = null;
+    syncSwarmIdleTimers();
   }
 
   // ---------- 活跃任务归档 / 结束确认弹窗 ----------
@@ -6404,6 +8612,7 @@ ${situation}
     }
     const reqVersion = ++state.runStatusRequestVersion;
     state.runStatusModalOpen = true;
+    syncSwarmIdleTimers();
     state.runStatusTargetRunId = String(runId);
     state.runStatusNextStatus = 'archived';
     state.runStatusReason = '';
@@ -6477,6 +8686,7 @@ ${situation}
       if (target && !target.classList?.contains('hidden')) target.focus();
     }
     state.runStatusReturnFocus = null;
+    syncSwarmIdleTimers();
   }
 
   // 任务已离开 active（本次关闭成功，或提交时发现已被结束）：同步各列表并关闭弹窗。
@@ -6569,19 +8779,90 @@ ${situation}
 
   function bindEvents() {
     renderRunModeToggle();
-    el.overviewContent.addEventListener('toggle', (evt) => {
-      const detail = evt.target;
-      if (!detail.dataset.overviewDetail || !detail.isConnected) return;
-      if (detail.open) state.overviewExpanded.add(detail.dataset.overviewDetail);
-      else state.overviewExpanded.delete(detail.dataset.overviewDetail);
-    }, true);
+    el.overviewContent.addEventListener('toggle', trackOverviewDetails, true);
     el.overviewContent.addEventListener('click', (evt) => {
       const target = evt.target.closest('button');
       if (!target) return;
-      if (target.dataset.view) switchTab(target.dataset.view);
+      if (target.hasAttribute('data-toggle-goal')) {
+        if (state.overviewExpanded.has('swarm-goal')) state.overviewExpanded.delete('swarm-goal');
+        else state.overviewExpanded.add('swarm-goal');
+        renderOverview();
+      } else if (target.dataset.view) {
+        switchTab(target.dataset.view);
+        if (target.hasAttribute('data-packet')) {
+          el.taskPacketSection.open = true;
+          el.swarmPacketToggleBtn?.setAttribute('aria-expanded', 'true');
+          el.taskPacketSection.querySelector('summary')?.focus();
+        }
+      }
+      else if (target.dataset.openSeq) jumpToSeqRow(target.dataset.openSeq);
+      else if (target.dataset.swarmStep) showSwarmStep(target.dataset.swarmStep);
+      else if (target.dataset.workerId) selectWorkerAndOpenInspector(target.dataset.workerId);
+    });
+    el.swarmTaskGraph.addEventListener('toggle', trackOverviewDetails, true);
+    const handleHiveSelect = (evt) => {
+      const target = evt.target.closest('[data-hive-step], [data-hive-center], [data-swarm-overview], [data-swarm-dependencies], [data-swarm-step], [data-worker-id], [data-open-seq]');
+      if (!target) return;
+      if (target.hasAttribute('data-hive-step')) {
+        const sid = target.getAttribute('data-hive-step');
+        state.swarmHiveSelectedId = String(state.swarmHiveSelectedId) === String(sid) ? null : sid;
+        renderRelationshipTab();
+      } else if (target.hasAttribute('data-hive-center') || target.hasAttribute('data-swarm-overview')) {
+        state.swarmHiveSelectedId = null;
+        switchTab('overview');
+      } else if (target.hasAttribute('data-swarm-dependencies')) {
+        el.swarmGraphTasksBtn.click();
+      } else if (target.dataset.swarmStep) {
+        showSwarmStep(target.dataset.swarmStep);
+      } else if (target.dataset.workerId) {
+        selectWorkerAndOpenInspector(target.dataset.workerId);
+      } else if (target.dataset.openSeq) {
+        jumpToSeqRow(target.dataset.openSeq);
+      }
+    };
+    el.swarmHiveGraph.addEventListener('click', handleHiveSelect);
+    el.swarmHiveGraph.addEventListener('keydown', (evt) => {
+      if (evt.key !== 'Enter' && evt.key !== ' ') return;
+      const target = evt.target.closest('[data-hive-step], [data-hive-center], [data-worker-id]');
+      if (!target) return;
+      evt.preventDefault();
+      handleHiveSelect(evt);
+    });
+    el.swarmHiveGraph.addEventListener('toggle', trackOverviewDetails, true);
+    el.swarmGraphHiveBtn.addEventListener('click', () => {
+      state.swarmGraphView = 'hive';
+      stopGraphReplay();
+      renderRelationshipTab();
+    });
+    el.swarmTaskGraph.addEventListener('click', (evt) => {
+      const target = evt.target.closest('[data-swarm-step], [data-swarm-overview], [data-swarm-mentions], [data-open-seq], [data-worker-id]');
+      if (!target) return;
+      if (target.hasAttribute('data-swarm-overview')) switchTab('overview');
+      else if (target.hasAttribute('data-swarm-mentions')) el.swarmGraphMentionsBtn.click();
+      else if (target.dataset.swarmStep) showSwarmStep(target.dataset.swarmStep);
       else if (target.dataset.openSeq) jumpToSeqRow(target.dataset.openSeq);
       else if (target.dataset.workerId) selectWorkerAndOpenInspector(target.dataset.workerId);
     });
+    el.swarmTaskGraph.addEventListener('keydown', (evt) => {
+      if (evt.key !== 'Enter' && evt.key !== ' ') return;
+      const step = evt.target.closest('g[data-swarm-step]');
+      if (step) {
+        evt.preventDefault();
+        showSwarmStep(step.dataset.swarmStep);
+      }
+    });
+    el.swarmGraphTasksBtn.addEventListener('click', () => {
+      state.swarmGraphView = 'tasks';
+      stopGraphReplay();
+      renderRelationshipTab();
+    });
+    el.swarmGraphMentionsBtn.addEventListener('click', () => {
+      state.swarmGraphView = 'mentions';
+      renderRelationshipTab();
+      el.swarmGraphMentionsBtn.focus();
+    });
+    el.swarmGraphExportBtn?.addEventListener('click', exportCurrentSwarmGraph);
+    el.workersList.addEventListener('toggle', trackOverviewDetails, true);
     el.boardFeed.addEventListener('toggle', (evt) => {
       const details = evt.target;
       if (!details.matches('.message-details') || !details.isConnected) return;
@@ -6639,13 +8920,15 @@ ${situation}
       if (nextRunId) {
         await selectRun(nextRunId);
       } else {
+        if (state.selectedRunId !== null) resetSwarmIdleTimers();
         state.selectedRunId = null;
         clearRunState();
       }
     });
 
     el.toggleSidebarBtn.addEventListener('click', () => {
-      setSidebarOpen(!state.sidebarOpen);
+      if (state.swarmDisplayMounted && state.swarmSidebarPinned && state.sidebarOpen && !swarmSidebarOverlay()) el.runSearchInput.focus();
+      else setSidebarOpen(!state.sidebarOpen);
     });
 
     el.sidebarBackdrop.addEventListener('click', () => {
@@ -6948,6 +9231,33 @@ ${situation}
         } else if (state.inspectorOpen) {
           evt.preventDefault();
           setInspectorOpen(false);
+        } else if (state.swarmDisplayMounted) {
+          const focused = document.activeElement;
+          const sidebar = state.sidebarOpen && swarmSidebarOverlay();
+          const closeSidebar = sidebar && (!state.swarmMoreOpen || swarmLayerContains(swarmIdle.sidebar, focused) ||
+            (!swarmLayerContains(swarmIdle.top, focused) && state.swarmFrontLayer === 'sidebar'));
+          const filters = state.sidebarOpen && el.swarmSidebarFilters.open;
+          const inFilters = filters && el.swarmSidebarFilters.contains(focused);
+          const closeBottom = swarmAutoChrome() && state.swarmBottomOpen && !state.swarmBottomPinned;
+          const closeTop = swarmAutoChrome() && state.swarmTopbarOpen && !state.swarmTopbarPinned;
+          if (filters && (inFilters || closeSidebar)) {
+            evt.preventDefault();
+            el.swarmSidebarFilters.open = false;
+            if (inFilters) el.swarmSidebarFilters.querySelector('summary').focus();
+          } else if (closeSidebar || state.swarmMoreOpen || closeBottom || closeTop) {
+            evt.preventDefault();
+            if (closeBottom && el.humanComposerDock.contains(focused)) {
+              el.humanComposerDock.dispatchEvent?.(new CustomEvent('swarm:suppress-bottom-hover'));
+              el.humanComposerDock.open = false;
+              setSwarmBottomOpen(false, false);
+            } else if (closeSidebar) setSidebarOpen(false);
+            else if (state.swarmMoreOpen) setSwarmMoreOpen(false);
+            else if (closeBottom) {
+              el.humanComposerDock.dispatchEvent?.(new CustomEvent('swarm:suppress-bottom-hover'));
+              el.humanComposerDock.open = false;
+              setSwarmBottomOpen(false, false);
+            } else setSwarmTopbarOpen(false);
+          }
         }
       } else if (evt.key === 'Tab' && state.runStatusModalOpen && el.runStatusModalDialog) {
         const items = Array.from(el.runStatusModalDialog.querySelectorAll('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'))
@@ -6975,12 +9285,19 @@ ${situation}
     });
     window.addEventListener('resize', () => {
       syncInspectorMode();
-      if (window.innerWidth > 1080) {
+      if (state.swarmDisplayMounted) {
+        setSidebarOpen(state.sidebarOpen);
+        syncSwarmTopbarHeight();
+      } else if (window.innerWidth > 1080) {
         el.sidebarBackdrop.classList.add('hidden');
       }
     });
 
     el.workersList.addEventListener('click', async (evt) => {
+      const jump = evt.target.closest('[data-open-seq]');
+      if (jump) return jumpToSeqRow(jump.dataset.openSeq);
+      const step = evt.target.closest('[data-swarm-step]');
+      if (step) return showSwarmStep(step.dataset.swarmStep);
       const row = evt.target.closest('.member-row');
       if (!row) return;
       const workerId = row.getAttribute('data-worker-id');
@@ -7014,21 +9331,38 @@ ${situation}
       }
     });
 
+    el.boardShowWorkflowToggle?.addEventListener('change', () => {
+      state.boardShowWorkflow = Boolean(el.boardShowWorkflowToggle.checked);
+      renderBoardFeed();
+      renderRelationshipTab();
+    });
+
     el.jumpLatestBtn.addEventListener('click', () => {
       scrollFeedToBottom();
     });
 
     el.boardFeed.addEventListener('scroll', () => {
       if (isFeedNearBottom()) {
+        if (isSwarmDashboard() && state.activeTab === 'board') state.boardNewCount = 0;
         el.jumpLatestBtn.classList.add('hidden');
       }
     });
 
     el.boardFeed.addEventListener('click', (evt) => {
       const seqRef = evt.target.closest('[data-jump-seq]');
-      if (!seqRef) return;
-      const seq = seqRef.getAttribute('data-jump-seq');
-      if (seq) jumpToSeqRow(seq);
+      if (seqRef) {
+        const seq = seqRef.getAttribute('data-jump-seq');
+        if (seq) jumpToSeqRow(seq);
+        return;
+      }
+      const toggleEl = evt.target.closest('[data-toggle-msg]');
+      if (toggleEl && (toggleEl.tagName === 'BUTTON' || toggleEl.classList.contains('is-clamped'))) {
+        const seq = toggleEl.getAttribute('data-toggle-msg');
+        if (!seq) return;
+        if (state.expandedMessages.has(seq)) state.expandedMessages.delete(seq);
+        else state.expandedMessages.add(seq);
+        renderBoardFeed({ preserveScroll: true });
+      }
     });
 
     el.humanChannelSelect.addEventListener('change', () => {
@@ -7074,9 +9408,35 @@ ${situation}
     el.graphSlider.addEventListener('input', () => {
       stopGraphReplay();
       const val = Number(el.graphSlider.value);
-      state.graphStep = val >= state.messages.length ? null : val;
-      renderGraph();
+      if (isSwarmDashboard()) {
+        const message = state.messages[val - 1];
+        if (message) state.graphStep = Number(message.seq);
+        renderRelationshipTab();
+      } else {
+        state.graphStep = val >= state.messages.length ? null : val;
+        renderGraph();
+      }
     });
+
+    for (const [button, direction] of [
+      [el.graphFirstBtn, 'first'], [el.graphPrevBtn, 'prev'],
+      [el.graphNextBtn, 'next'], [el.graphLatestBtn, 'latest'],
+    ]) {
+      button?.addEventListener('click', () => {
+        if (button.disabled) return;
+        stopGraphReplay();
+        if (direction === 'latest') state.graphStep = null;
+        else {
+          const end = graphStepLimit();
+          const missing = state.graphStep !== null && Number(state.messages[end - 1]?.seq) !== state.graphStep;
+          const index = direction === 'first' ? 0 : (direction === 'next' ? end : end - (missing ? 1 : 2));
+          const message = state.messages[index];
+          if (message) state.graphStep = Number(message.seq);
+        }
+        if (isSwarmDashboard()) renderRelationshipTab();
+        else renderGraph();
+      });
+    }
 
     el.graphHideInactiveToggle.addEventListener('change', () => {
       state.graphHideInactive = el.graphHideInactiveToggle.checked;
@@ -7094,6 +9454,17 @@ ${situation}
     });
 
     const selectGraphNode = (evt) => {
+      const edge = evt.target.closest('[data-edge-key]');
+      if (edge) {
+        const seq = edge.getAttribute('data-seq');
+        if (seq) jumpToSeqRow(seq);
+        else {
+          state.graphSelectedNode = edge.getAttribute('data-to');
+          applyGraphHighlightInPlace();
+          el.graphCanvasHost.querySelector(`.graph-node[data-node-id="${CSS.escape(state.graphSelectedNode)}"]`)?.focus();
+        }
+        return;
+      }
       const nodeEl = evt.target.closest('.graph-node');
       if (!nodeEl) {
         if (state.graphSelectedNode !== null) {
@@ -7108,7 +9479,7 @@ ${situation}
     };
     el.graphCanvasHost.addEventListener('click', selectGraphNode);
     el.graphCanvasHost.addEventListener('keydown', (evt) => {
-      if ((evt.key === 'Enter' || evt.key === ' ') && evt.target.closest('.graph-node')) {
+      if ((evt.key === 'Enter' || evt.key === ' ') && (evt.target.closest('.graph-node') || evt.target.closest('[data-edge-key]'))) {
         evt.preventDefault();
         evt.stopPropagation();
         selectGraphNode(evt);
@@ -7135,7 +9506,9 @@ ${situation}
       const btn = evt.target.closest('[data-graph-action]');
       if (!btn) return;
       const action = btn.getAttribute('data-graph-action');
-      if (action === 'filter-board') {
+      if (action === 'jump-seq') {
+        jumpToSeqRow(btn.getAttribute('data-seq'));
+      } else if (action === 'filter-board') {
         const nodeId = btn.getAttribute('data-node-id') || '';
         state.mentionFilter = nodeId;
         el.mentionFilterSelect.value = nodeId;
@@ -7185,8 +9558,10 @@ ${situation}
       el.dashboardShell.setAttribute('data-mode', PAGE_MODE);
     }
     el.modeDescription.textContent = MODE_DESCRIPTIONS[PAGE_MODE];
+    if (isSwarmDashboard()) initSwarmDisplay();
     setSidebarOpen(window.innerWidth > 1080);
     bindEvents();
+    if (isSwarmDashboard()) bindSwarmEdgeDisplay();
     checkHealth();
     try {
       await loadProjects();
