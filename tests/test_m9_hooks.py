@@ -119,7 +119,7 @@ class _MockRpcServer:
 
 def test_m9_manifests_entrypoints_and_spike_report_validity() -> None:
     pyproject = tomllib.loads((PLUGIN_DIR / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.6"
+    assert pyproject["project"]["version"] == "1.0.7"
     scripts = pyproject["project"]["scripts"]
     assert scripts["tri-orchestrator-hook"] == "orchestrator.hook_runner:main"
     assert scripts["tri-orchestrator-challenge"] == "orchestrator.challenge_runner:main"
@@ -128,7 +128,7 @@ def test_m9_manifests_entrypoints_and_spike_report_validity() -> None:
         (PLUGIN_DIR / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8")
     )
     assert codex_manifest["name"] == "tri-orchestrator"
-    assert codex_manifest["version"] == "1.0.6"
+    assert codex_manifest["version"] == "1.0.7"
     assert codex_manifest["hooks"] == "./hooks/hooks.json"
 
     # M9b single-manifest convergence: root plugin/plugin.json must not exist so Codex loads .codex-plugin/plugin.json
@@ -408,7 +408,7 @@ def test_session_start_and_post_compact_resume_context_cap_and_wire_schemas(
         assert code_unb == 0 and out_unb == ""
 
 
-def test_user_prompt_submit_mode_gating_and_subagent_isolation(tmp_path: Path) -> None:
+def test_unqualified_mode_invocation() -> None:
     assert detect_explicit_mode_invocation("Use $boost to build parser") == "boost"
     assert detect_explicit_mode_invocation("/teamwork split modules") == "teamwork"
     assert detect_explicit_mode_invocation("请用 $swarm 并发推进") == "swarm"
@@ -427,6 +427,19 @@ def test_user_prompt_submit_mode_gating_and_subagent_isolation(tmp_path: Path) -
     assert detect_explicit_mode_invocation("http://example.com/boost") is None
     assert detect_explicit_mode_invocation("/usr/bin/swarm_helper") is None
 
+
+@pytest.mark.parametrize("mode", ["boost", "teamwork", "swarm"])
+def test_qualified_plugin_mode_invocation(mode):
+    mention = f"$tri-orchestrator:{mode}"
+    assert detect_explicit_mode_invocation(f"请用{mention}开始") == mode
+    assert detect_explicit_mode_invocation(f"[{mention}](file:///path/SKILL.md)") == mode
+    assert detect_explicit_mode_invocation(f"/tri-orchestrator:{mode} task") == mode
+    assert detect_explicit_mode_invocation(f"$another-plugin:{mode}") is None
+    assert detect_explicit_mode_invocation(f"{mention}-helper") is None
+    assert detect_explicit_mode_invocation(f"https://example.org/tri-orchestrator:{mode}") is None
+
+
+def test_user_prompt_submit_mode_gating_and_subagent_isolation(tmp_path: Path) -> None:
     def _responder(_path: str, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return 200, {
             "ok": True,
@@ -468,7 +481,7 @@ def test_user_prompt_submit_mode_gating_and_subagent_isolation(tmp_path: Path) -
                 "hook_event_name": "UserPromptSubmit",
                 "session_id": "sess-root-tw",
                 "cwd": str(tmp_path),
-                "prompt": "请使用 $teamwork 完成模块重构",
+                "prompt": "请使用 [$tri-orchestrator:teamwork](file:///path/SKILL.md) 完成模块重构",
             },
             env=srv.env,
         )
@@ -864,7 +877,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
     assert upgrade_mod.supported_schema(PLUGIN_DIR) == 11
     assert upgrade_mod.package_identity(PLUGIN_DIR) == {
         "name": "tri-orchestrator",
-        "version": "1.0.6",
+        "version": "1.0.7",
     }
 
     backup_dir = tmp_path / "backup"
@@ -902,7 +915,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
                 "status": "ok",
                 "ok": True,
                 "pid": os.getpid(),
-                "software_version": "1.0.6",
+                "software_version": "1.0.7",
                 "schema_version": 11,
                 "data_dir": str(data_dir.resolve()),
                 "port": self.server.server_port,  # type: ignore[attr-defined]
@@ -923,7 +936,7 @@ def test_upgrade_script_verifies_schema9_capabilities(tmp_path: Path) -> None:
                 {
                     "data_dir": str(data_dir.resolve()),
                     "port": srv.server_port,
-                    "source_identity": {"name": "tri-orchestrator", "version": "1.0.6"},
+                    "source_identity": {"name": "tri-orchestrator", "version": "1.0.7"},
                     "supported_schema": 11,
                 }
             ),

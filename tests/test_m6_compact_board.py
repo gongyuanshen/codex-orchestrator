@@ -135,6 +135,9 @@ def test_compact_board_eliminates_duplication_strips_body_md_and_reduces_size(tm
 
         full_json = json.dumps(full_status, ensure_ascii=False)
         compact_json = json.dumps(compact_status, ensure_ascii=False)
+        plan = compact_status["native_plan"]["plan"]
+        assert [row["step"] for row in plan if row["status"] == "in_progress"] == ["并行实现（已提交 0/2）"]
+        assert not any("slice-" in row["step"] for row in plan)
 
         # In legacy compact=False mode, long_body_1 appears 4 times (top-level next_actions, top-level next_action_groups,
         # native_actions.next_actions, native_actions.next_action_groups).

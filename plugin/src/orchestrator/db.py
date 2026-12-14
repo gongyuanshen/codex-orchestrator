@@ -2925,6 +2925,22 @@ class Database:
             assert row is not None
             return _worker_from_row(row)
 
+    def confirmed_spawn_windows(self, run_id: str) -> dict[str, tuple[float, float]]:
+        """A path is reusable between runs; a confirmed spawn belongs to one invocation."""
+        with self.read_connection() as conn:
+            rows = conn.execute(
+                """SELECT recipient, history_json, updated_at FROM native_actions
+                   WHERE run_id = ? AND action_type = 'spawn_agent' AND status = 'confirmed'""",
+                (run_id,),
+            )
+            windows = {}
+            for row in rows:
+                # Reconciliation can confirm a fenced claim even when begin was never recorded.
+                start = next(entry["at"] for entry in reversed(json.loads(row["history_json"]))
+                             if entry["operation"] in ("begin", "claim"))
+                windows[row["recipient"]] = (start, row["updated_at"])
+            return windows
+
     def update_worker_model_meta(
         self,
         worker_id: str,
@@ -2934,7 +2950,7 @@ class Database:
         reasoning_effort: str | None = None,
         model_provider: str | None = None,
     ) -> dict[str, Any] | None:
-        """Update non-null Codex thread/model metadata on a worker without clearing existing values."""
+        """Preserve partial observations only within the same Codex thread."""
         clean_thread_id = _clean_opt_str(codex_thread_id)
         clean_model = _clean_opt_str(model)
         clean_effort = _clean_opt_str(reasoning_effort)
@@ -2946,9 +2962,10 @@ class Database:
             if existing is None:
                 return None
             new_thread_id = clean_thread_id if clean_thread_id is not None else existing["codex_thread_id"]
-            new_model = clean_model if clean_model is not None else existing["model"]
-            new_effort = clean_effort if clean_effort is not None else existing["reasoning_effort"]
-            new_provider = clean_provider if clean_provider is not None else existing["model_provider"]
+            changed_thread = new_thread_id != existing["codex_thread_id"]
+            new_model = clean_model if changed_thread or clean_model is not None else existing["model"]
+            new_effort = clean_effort if changed_thread or clean_effort is not None else existing["reasoning_effort"]
+            new_provider = clean_provider if changed_thread or clean_provider is not None else existing["model_provider"]
             if (
                 new_thread_id == existing["codex_thread_id"]
                 and new_model == existing["model"]

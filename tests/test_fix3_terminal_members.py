@@ -334,7 +334,8 @@ def test_post_close_cancelled_spawn_does_not_guard_workspace(daemon):
 # ---------------------------------------------------------------------------
 
 
-def test_finished_run_members_render_as_leftovers_not_live():
+@pytest.mark.parametrize("mode", ["boost", "teamwork", "swarm"])
+def test_finished_run_members_render_as_leftovers_not_live(mode):
     run_dashboard(r'''(()=>{
       state.loadState='ready';
       const observedAt=Date.now()/1000-2;
@@ -343,15 +344,20 @@ def test_finished_run_members_render_as_leftovers_not_live():
         {id:'w1',name:'live',role:'coder',status:'working',agent_id:'/root/live',updated_at:5,last_heartbeat_at:observedAt},
         {id:'w2',name:'idle',role:'verifier',status:'waiting',updated_at:6},
         {id:'w3',name:'done',role:'coder',status:'stopped',updated_at:7},
+        {id:'w4',name:'killed',role:'coder',status:'killed',updated_at:8},
       ];
-      state.run={id:'A',mode:'boost',status:'completed'};
+      state.run={id:'A',mode:PAGE_MODE,status:'completed'};
       renderWorkers();
       let html=el.workersList.innerHTML;
       assert.ok(html.includes('任务已结束 · 登记未收尾 2'),html);
       assert.ok(html.includes('残留：执行中（待核实）'));assert.ok(html.includes('残留：待命'));
       assert.ok(!html.includes('登记：执行中'));assert.ok(!html.includes('登记：待命'));
       assert.ok(!html.includes('登记为执行中 / 待命 · '));
-      assert.ok(html.includes('登记为暂停 / 终止 · 1'));
+      assert.ok(html.includes('已退役 2'));
+      const row=(id)=>html.split('data-worker-id="'+id+'"')[1].split('</button>')[0];
+      assert.ok(row('w3').includes('登记：已暂停'));
+      assert.ok(row('w4').includes('登记：已终止'));
+      assert.ok(!row('w3').includes('heartbeat-age') && !row('w4').includes('heartbeat-age'));
       assert.ok(html.includes('最近观察：执行中 · 任务已结束'));
       renderOverview();
       const overview=el.overviewContent.innerHTML;
@@ -368,13 +374,13 @@ def test_finished_run_members_render_as_leftovers_not_live():
       // Members of an active run render exactly as before.
       state.run.status='active';
       renderWorkers();html=el.workersList.innerHTML;
-      assert.ok(html.includes('登记为执行中 / 待命 · 2'));assert.ok(html.includes('登记：执行中'));
+      assert.ok(row('w1').includes('登记：执行中'));assert.ok(row('w2').includes('登记：待命'));
       assert.ok(!html.includes('残留'));assert.ok(!html.includes('任务已结束'));
       renderOverview();assert.ok(el.overviewContent.innerHTML.includes('1 执行 · 1 待命'));
       assert.ok(!el.overviewContent.innerHTML.includes('leftover-members'));
       state.selectedWorkerId='w1';renderInspector();
       assert.ok(!el.inspectorBody.innerHTML.includes('mark-ended-stopped'));
-    })()''')
+    })()''', path='/'+mode)
 
 
 def test_mark_stopped_requires_confirmation_and_sends_record_only_request():
@@ -403,18 +409,20 @@ def test_mark_stopped_requires_confirmation_and_sends_record_only_request():
     })()''')
 
 
-def test_sse_run_update_to_ended_rerenders_workers_graph_and_inspector():
+@pytest.mark.parametrize("mode", ["boost", "teamwork", "swarm"])
+def test_sse_run_update_to_ended_rerenders_workers_graph_and_inspector(mode):
     run_dashboard(r'''(()=>{
       state.loadState='ready';
       state.selectedProjectId='p1';
       state.selectedRunId='r1';
       state.projects=[{id:'p1',name:'Proj',root_path:'/proj'}];
-      const baseRun={id:'r1',project_id:'p1',mode:'boost',title:'No Session Run',status:'active'};
+      const baseRun={id:'r1',project_id:'p1',mode:PAGE_MODE,title:'No Session Run',status:'active'};
       state.run={...baseRun};
       state.runs=[{...baseRun}];
       state.workflow={steps:[],verifications:[],artifacts:[],blockers:[]};
       state.workers=[{id:'w1',name:'live',role:'coder',status:'working',agent_id:'/root/live',updated_at:10}];
       state.selectedWorkerId='w1';
+      state.activeTab='graph';state.swarmGraphView='mentions';state.graphSelectedNode='live';
       renderAll();
 
       assert.ok(el.workersList.innerHTML.includes('登记：执行中'));
@@ -422,7 +430,8 @@ def test_sse_run_update_to_ended_rerenders_workers_graph_and_inspector():
       const activeStopBtn=el.inspectorBody.innerHTML.match(/<button[^>]*data-action="status-stopped"[^>]*>/)?.[0]||'';
       assert.ok(activeStopBtn && !activeStopBtn.includes('disabled'), activeStopBtn);
       assert.ok(!el.inspectorBody.innerHTML.includes('data-action="mark-ended-stopped"'));
-      assert.ok(el.graphCanvasHost.innerHTML.includes('>开发实现 · 执行中<'));
+      assert.ok(el.graphCanvasHost.innerHTML.includes('aria-label="@live 开发实现 · 执行中"'));
+      assert.ok(el.graphDetailBar.innerHTML.includes('开发实现 · 执行中'));
 
       // SSE run_updated transitions the run to archived without session_updated.
       applyRunUpdate({...baseRun,status:'archived'});
@@ -433,12 +442,14 @@ def test_sse_run_update_to_ended_rerenders_workers_graph_and_inspector():
       assert.ok(el.inspectorBody.innerHTML.includes('data-action="mark-ended-stopped"'));
       const endedStopBtn=el.inspectorBody.innerHTML.match(/<button[^>]*data-action="status-stopped"[^>]*>/)?.[0]||'';
       assert.ok(endedStopBtn.includes('disabled'), endedStopBtn);
-      assert.ok(el.graphCanvasHost.innerHTML.includes('>开发实现 · 残留：执行中<'));
+      assert.ok(el.graphCanvasHost.innerHTML.includes('aria-label="@live 开发实现 · 残留：执行中（待核实）"'));
+      assert.ok(el.graphDetailBar.innerHTML.includes('残留：执行中（待核实）'));
       assert.ok(el.graphCanvasHost.innerHTML.includes('<title>@live | 开发实现 · 残留：执行中（待核实）'));
-    })()''')
+    })()''', path='/'+mode)
 
 
-def test_graph_subtext_stays_compact_for_leftover_and_long_roles():
+@pytest.mark.parametrize("size", [12, 13])
+def test_graph_subtext_stays_compact_for_leftover_and_long_roles(size):
     run_dashboard(r'''(()=>{
       state.loadState='ready';
       state.run={id:'r1',project_id:'p1',mode:'boost',status:'archived'};
@@ -448,17 +459,28 @@ def test_graph_subtext_stays_compact_for_leftover_and_long_roles():
         {id:'w2',name:'dog_1',role:'watchdog',status:'working',updated_at:6},
         {id:'w3',name:'custom_1',role:'super_long_custom_role_name',status:'working',updated_at:7},
       ];
+      const size=Number(window.location.search.slice(1));
+      for(let i=4;i<=size;i++)state.workers.push({id:'w'+i,name:'dev_'+i,role:'coder',status:'working'});
       state.graphSelectedNode='coder_1';
       renderGraph();
 
       const svg=el.graphCanvasHost.innerHTML;
+      assert.equal((svg.match(/class="graph-node"/g)||[]).length,size);
       // Full status remains accessible in <title>, aria-label, and graph detail bar.
       assert.ok(svg.includes('<title>@coder_1 | 开发实现 · 残留：执行中（待核实）'));
       assert.ok(svg.includes('aria-label="@coder_1 开发实现 · 残留：执行中（待核实）"'));
       assert.ok(el.graphDetailBar.innerHTML.includes('残留：执行中（待核实）'));
 
-      // Every SVG line-2 <text font-size="10"> stays within the compact visual budget for boxW=156.
       const subTexts=[...svg.matchAll(/font-size="10"[^>]*>([^<]+)</g)].map((m)=>m[1]);
+      if(size===12){
+        // Compact pills show the name; the full status remains in the accessible label and details.
+        assert.ok(svg.includes('>coder_1</text>'));
+        assert.ok(svg.includes('aria-label="@custom_1 职责未知（super_long_custom_role_name） · 残留：执行中（待核实）"'));
+        assert.equal(subTexts.length,0);
+        return;
+      }
+      // Larger graphs show a second line, within the visual budget for boxW=156.
+      assert.equal(subTexts.length,size);
       assert.ok(subTexts.includes('开发实现 · 残留：执行中'), subTexts);
       assert.ok(subTexts.includes('监控看门狗 · 残留：执行中'), subTexts);
       assert.ok(!subTexts.some((t)=>t.includes('（待核实）')), subTexts);
@@ -467,4 +489,4 @@ def test_graph_subtext_stays_compact_for_leftover_and_long_roles():
         assert.ok(unitWidth(txt)<=25, `subText too wide (${unitWidth(txt)}): ${txt}`);
       }
       assert.ok(subTexts.some((t)=>t.endsWith('…')), 'long custom role should be truncated with ellipsis');
-    })()''')
+    })()''', path='/boost', search=f'?{size}')

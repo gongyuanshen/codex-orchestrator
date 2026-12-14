@@ -38,6 +38,11 @@ CODEX_WORKER_ISOLATION_ARGS: tuple[str, ...] = (
     "hooks",
     "--disable",
     "multi_agent",
+    "--disable",
+    "multi_agent_v2",
+    # Astra can still expose collaboration when only the feature flags are off.
+    "-c",
+    "agents.enabled=false",
     "-c",
     "mcp_servers={}",
     "-c",

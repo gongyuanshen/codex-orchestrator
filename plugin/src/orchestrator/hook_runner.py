@@ -81,7 +81,7 @@ _RPC_STOP_STUCK_STATUSES = frozenset({"host_unknown", "no_progress", "user_decis
 MAX_STARTUP_SESSION_CONTEXT_CHARS = 220
 
 _MODE_PROMPT_RE = re.compile(
-    r"(?:^|[\s(\[{\"'「『【:：]|[^\x00-\x7F])([$/](?:boost|teamwork|swarm))(?=$|[^A-Za-z0-9_-])",
+    r"(?:^|[\s(\[{\"'「『【:：]|[^\x00-\x7F])[$/](?:tri-orchestrator:)?(boost|teamwork|swarm)(?=$|[^A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 
@@ -137,7 +137,7 @@ def detect_explicit_mode_invocation(prompt: str) -> str | None:
     match = _MODE_PROMPT_RE.search(prompt)
     if not match:
         return None
-    return match.group(1)[1:].lower()
+    return match.group(1).lower()
 
 
 def truncate_chars(text: str, max_chars: int = MAX_RESUME_CONTEXT_CHARS) -> str:

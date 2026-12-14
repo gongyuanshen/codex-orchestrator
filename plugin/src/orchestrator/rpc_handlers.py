@@ -487,7 +487,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "board_status",
-        "description": "Get global run status: workers, stall flags, unread counts, channels, and latest task packet.",
+        "description": "Run, workers, stalls, inbox, channels, task packet and workflow.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -496,16 +496,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "compact": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Deduplicate native_actions, strip repeated body_md and raw *_json strings, and omit workspaces by default.",
+                    "description": "Adds native_plan for update_plan; trims actions, bodies and raw JSON.",
                 },
                 "include_workspaces": {
                     "type": "boolean",
-                    "description": "Explicitly include or omit workspaces list (defaults to False under compact=True, True under compact=False).",
+                    "description": "Include workspaces (default: not compact).",
                 },
                 "controls_only": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Fast path returning only run_id, run, workers, and control_requests with zero disk scan.",
+                    "description": "Only run_id, run, workers and control_requests; no disk scan.",
                 },
             },
             "required": ["run_id"],
@@ -1452,52 +1452,16 @@ class RpcDispatcher:
         subagent_rows: list[dict[str, Any]] = []
         seen_subagent_tids: set[str] = set()
 
+        spawn_windows = self.db.confirmed_spawn_windows(run_id) if subagents else {}
         for worker in workers:
-            agent_path = (
-                _clean_opt_str(worker.get("agent_id"))
-                or _clean_opt_str(worker.get("pending_agent_path"))
-                or ""
+            matched, matched_thread_id = codex_bridge.match_worker_thread(
+                worker,
+                session_id=session_id,
+                root_thread=root_thread,
+                by_id=by_id,
+                depth1_by_path=depth1_by_path,
+                spawn_window=spawn_windows.get(worker["name"]),
             )
-            is_root_worker = agent_path == "/root"
-            existing_tid = _clean_opt_str(worker.get("codex_thread_id"))
-
-            matched: dict[str, Any] | None = None
-            matched_thread_id: str | None = None
-
-            if existing_tid and existing_tid in by_id:
-                matched = by_id[existing_tid]
-                matched_thread_id = existing_tid
-            elif is_root_worker:
-                if root_thread is not None:
-                    matched = root_thread
-                    matched_thread_id = session_id
-            elif agent_path and agent_path in depth1_by_path:
-                candidates = depth1_by_path[agent_path]
-                if len(candidates) == 1:
-                    matched = candidates[0]
-                else:
-                    worker_created = worker.get("created_at") or 0.0
-                    matched = min(
-                        candidates,
-                        key=lambda node: (
-                            abs(
-                                (
-                                    node.get("created_at")
-                                    if node.get("created_at") is not None
-                                    else worker_created
-                                )
-                                - worker_created
-                            ),
-                            str(node.get("thread_id") or ""),
-                        ),
-                    )
-                matched_thread_id = _clean_opt_str(matched.get("thread_id"))
-            else:
-                direct_agent_id = _clean_opt_str(worker.get("agent_id"))
-                if direct_agent_id and direct_agent_id in by_id:
-                    matched_thread_id = direct_agent_id
-                    matched = by_id[direct_agent_id]
-
             if matched is None or not matched_thread_id:
                 refreshed[worker["name"]] = worker
                 continue
@@ -1513,7 +1477,7 @@ class RpcDispatcher:
                 updated_worker if updated_worker is not None else worker
             )
 
-            if not is_root_worker and matched_thread_id != session_id:
+            if matched_thread_id != session_id:
                 queue = deque(children_by_parent.get(matched_thread_id, ()))
                 visited = {matched_thread_id}
                 while queue:
@@ -4037,7 +4001,8 @@ class RpcDispatcher:
             )
             matching.append((binding, run, in_subagent_workspace, len(scope.parts) if cwd else 0))
 
-        if event_name == "userpromptsubmit":
+        # Resume the same scope as the prompt. Stop must still inspect every matching run.
+        if event_name != "stop":
             selected = max(
                 matching,
                 key=lambda match: (
@@ -4048,6 +4013,8 @@ class RpcDispatcher:
                 ),
                 default=None,
             )
+
+        if event_name == "userpromptsubmit":
             turn_id = (args.get("turn_id") or "").strip()
             invoked = args.get("has_mode_invocation")
             if turn_id and (invoked is True or bindings or self.db.list_session_turns(session_id)):
@@ -4127,7 +4094,7 @@ class RpcDispatcher:
             return empty
 
         if event_name != "stop":
-            binding, run, _, _ = matching[0]
+            binding, run, _, _ = selected
             return self._session_run_hook_result(args, binding, run, check_stop=False, hook_started=hook_started)
 
         first = None

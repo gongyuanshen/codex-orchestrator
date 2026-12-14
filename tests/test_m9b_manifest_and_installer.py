@@ -199,7 +199,7 @@ def test_single_manifest_convergence_and_sixth_cli_entrypoint() -> None:
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["name"] == "tri-orchestrator"
-    assert manifest["version"] == "1.0.6"
+    assert manifest["version"] == "1.0.7"
     assert manifest["hooks"] == "./hooks/hooks.json"
     assert manifest["skills"] == "./skills/"
     assert manifest["mcpServers"] == "./.mcp.json"
@@ -253,7 +253,7 @@ def test_single_manifest_convergence_and_sixth_cli_entrypoint() -> None:
     spec.loader.exec_module(upgrade_mod)
     assert upgrade_mod.package_identity(PLUGIN_DIR) == {
         "name": "tri-orchestrator",
-        "version": "1.0.6",
+        "version": "1.0.7",
     }
     assert "pipeline_runner_v1" not in UPGRADE_PY.read_text(encoding="utf-8")
 
@@ -383,7 +383,7 @@ def test_real_install_hooks_list_trust_and_uninstall_e2e(tmp_path: Path) -> None
         / "cache"
         / "tri-orchestrator"
         / "tri-orchestrator"
-        / "1.0.6"
+        / "1.0.7"
         / ".venv"
         / "Scripts"
     )
@@ -889,8 +889,9 @@ def test_install_ps1_features_section_idempotent(tmp_path: Path) -> None:
         assert feat_lines.get("multi_agent") == "true"
         assert feat_lines.get("multi_agent_v2") == "true"
 
+        from orchestrator.challenge_runner import CODEX_WORKER_ISOLATION_ARGS, write_builtin_schema
+
         captured_tools: list[dict[str, Any]] = []
-        got_tools = threading.Event()
 
         class _LoopbackResponsesCapture(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -925,9 +926,10 @@ def test_install_ps1_features_section_idempotent(tmp_path: Path) -> None:
                 elif ce == "gzip":
                     raw = gzip.decompress(raw)
                 req_json = json.loads(raw.decode("utf-8"))
-                if isinstance(req_json.get("tools"), list) and req_json["tools"]:
-                    captured_tools.extend(req_json["tools"])
-                    got_tools.set()
+                captured_tools.extend(req_json.get("tools", []))
+                for item in req_json["input"]:
+                    if item["type"] == "additional_tools":
+                        captured_tools.extend(item["tools"])
                 resp_body = b'{"error":{"message":"probe_done","type":"invalid_request_error"}}'
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json")
@@ -943,53 +945,39 @@ def test_install_ps1_features_section_idempotent(tmp_path: Path) -> None:
             th = threading.Thread(target=srv.serve_forever, daemon=True)
             th.start()
             probe_env = dict(env, NO_PROXY="127.0.0.1,localhost")
-            proc = subprocess.Popen(
-                [
-                    str(codex_exe),
-                    "exec",
-                    "--skip-git-repo-check",
-                    "-m",
-                    "gpt-5.4",
-                    "--dangerously-bypass-approvals-and-sandbox",
-                    "-c",
-                    'model_provider="mock"',
-                    "-c",
-                    'model_providers.mock.name="mock"',
-                    "-c",
-                    f'model_providers.mock.base_url="http://127.0.0.1:{srv.server_port}/v1"',
-                    "-c",
-                    'model_providers.mock.wire_api="responses"',
-                    "ping",
-                ],
-                cwd=str(tmp_path),
-                env=probe_env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
+            def capture(model: str, *flags: str) -> list[dict[str, Any]]:
+                captured_tools.clear()
+                proc = subprocess.run(
+                    [str(codex_exe), "exec", "--skip-git-repo-check", "-m", model,
+                     "-s", "read-only", "--ephemeral", *flags,
+                     "-c", 'model_provider="mock"', "-c", 'model_providers.mock.name="mock"',
+                     "-c", f'model_providers.mock.base_url="http://127.0.0.1:{srv.server_port}/v1"',
+                     "-c", 'model_providers.mock.wire_api="responses"', "ping"],
+                    cwd=tmp_path, env=probe_env, stdin=subprocess.DEVNULL, capture_output=True,
+                    encoding="utf-8", timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                # The probe rejects the request with HTTP 400 after reading the actual tool catalog.
+                assert captured_tools, proc.stderr
+                return captured_tools.copy()
+
+            expected = {"spawn_agent", "followup_task", "list_agents", "send_message", "interrupt_agent", "wait_agent"}
             try:
-                assert got_tools.wait(timeout=10.0), "Timed out waiting for codex exec tool definitions"
+                for model in ("gpt-5.4", "gpt-6.3-astra"):
+                    normal = capture(model)
+                    collab = next(t for t in normal if t.get("name") == "collaboration")
+                    subtools = {t["name"]: t for t in collab["tools"]}
+                    assert expected <= subtools.keys()
+                    props = subtools["spawn_agent"]["parameters"]["properties"]
+                    assert {"task_name", "fork_turns", "agent_type"} <= props.keys()
+
+                isolated = capture("gpt-6.3-astra", *CODEX_WORKER_ISOLATION_ARGS,
+                                   "--output-schema", str(write_builtin_schema(tmp_path)))
+                names = {t.get("name") for t in isolated}
+                names.update(sub["name"] for t in isolated for sub in t.get("tools", []))
+                assert not names.intersection(expected | {"collaboration", "list_agent_models", "close_agent"})
             finally:
-                proc.terminate()
-                try:
-                    proc.communicate(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
                 srv.shutdown()
                 th.join(timeout=2.0)
-
-        collab_tool = next((t for t in captured_tools if t.get("name") == "collaboration"), None)
-        assert collab_tool is not None, f"Expected V2 collaboration namespace tool, got {[t.get('name') for t in captured_tools]}"
-        subtool_names = {st.get("name") for st in collab_tool.get("tools", []) if isinstance(st, dict)}
-        for expected_v2 in ("spawn_agent", "followup_task", "list_agents", "send_message", "interrupt_agent", "wait_agent"):
-            assert expected_v2 in subtool_names, f"Missing V2 collaboration subtool {expected_v2}: {subtool_names}"
-        spawn_def = next(st for st in collab_tool["tools"] if st.get("name") == "spawn_agent")
-        spawn_props = spawn_def.get("parameters", {}).get("properties", {})
-        assert "task_name" in spawn_props and "fork_turns" in spawn_props and "agent_type" in spawn_props
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows daemon identity and process handles")

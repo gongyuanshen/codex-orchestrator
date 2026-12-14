@@ -30,7 +30,7 @@ Use Route A step 5. Spot-check the diff and test output; post evidence pointers.
 ### 4. Same-Thread Rework Loop
 
 - **Solo Path**: `start_rework` requires the original owner_agent_id and nonblank evidence in `coordinator_local_boundaries`. The coordinator fixes and tests locally; no coder thread exists. Submit and prepare a new ticket.
-- **Delegation Path**: `workflow_prepare_dispatch(dispatch_action="start_rework")` resumes the exact original `coder` thread. Wake the same original `verifier` via `followup_task` after resubmission.
+- **Delegation Path**: `start_rework` → `followup_task` (exact original `coder` thread) → `native_action_record_call`. On resubmission: `request_verify` (same original `verifier`).
 
 ### 5. Merge, Cleanup & Close
 

@@ -17,7 +17,7 @@ Every `task/rework/review/result` is bound with `step_id=step["id"]` to the step
 
 ### 2. Isolated workers
 
-Register the logical `verifier` (or per-slice `verifier_1`, `verifier_2`, ...), then per slice: `workflow_prepare_dispatch(create_workspace=True, task_name="backend_1", owner="backend-1", verifier="verifier", dispatch_action="dispatch", ...)` → `spawn_agent` (`fork_turns="all"` when context is warm; always omit `model` and `reasoning_effort` to inherit parent, per [reasoning-effort](../reference/reasoning-effort.md)) → `native_action_record_call`.
+Keep the logical verifier name and native task name paired through final review. For a shared verifier, dispatch each slice with `workflow_prepare_dispatch(create_workspace=True, task_name="backend_1", owner="backend-1", verifier="verifier", verifier_task_name="verifier_1", dispatch_action="dispatch", ...)` → `spawn_agent` (`fork_turns="all"` when context is warm; always omit `model` and `reasoning_effort` to inherit parent, per [reasoning-effort](../reference/reasoning-effort.md)) → `native_action_record_call`. For per-slice verifiers, give each a distinct pair and reuse the chosen non-author's pair at final review.
 
 ### 3. Anti-context-explosion (CRITICAL)
 
@@ -33,4 +33,4 @@ Workers never paste diffs, logs or long prose into replies. They submit with `wo
 1. On the first `#verify` handoff, spawn the verifier per Route A step 5 (`task_name="verifier_1"`, `fork_turns="none"`, omitting `model` and `reasoning_effort`; it runs `workflow_verifier_turn` prepare → verify → record) and reuse it via `followup_task` for all later handoffs, rework and integrated gates.
 2. On `VERDICT: FAIL`, route rework to the owning `swarm_worker` thread via `followup_task`.
 3. Run `workspace_status`/`workspace_diff`/`workspace_merge_preview` across verified workspaces as parallel calls, then `workspace_merge(workspace_id, strategy="merge")` sequentially.
-4. Integrated gate: `complete` each merged step (candidate PASS + merge proof), then `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier="verifier_1", verifier_task_name="verifier_1")` → one `scope="integrated"` review of the whole tree covering every criterion (per-step runs: each step's `scope="integrated"`), then `workflow_closeout_run(run_id)`; report leftovers.
+4. Integrated gate: `complete` each merged step (candidate PASS + merge proof), then `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier="verifier", verifier_task_name="verifier_1")` → one `scope="integrated"` review of the whole tree covering every criterion (per-step runs: each step's `scope="integrated"`), then `workflow_closeout_run(run_id)`; report leftovers.

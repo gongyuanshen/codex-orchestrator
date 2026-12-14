@@ -111,6 +111,14 @@ def test_shared_workflow_documents_nuanced_fork_turns_and_reasoning_effort() -> 
     _assert_native_model_selection(shared)
 
 
+def test_swarm_uses_one_verifier_binding_through_final_review() -> None:
+    swarm = skill_text("swarm")
+    for action in ("dispatch", "request_final_verify"):
+        example = next(line for line in swarm.splitlines() if f'dispatch_action="{action}"' in line)
+        assert 'verifier="verifier", verifier_task_name="verifier_1"' in example
+    assert 'task_name="verifier_1"' in next(line for line in swarm.splitlines() if "first `#verify`" in line)
+
+
 def test_swarm_reasoning_effort_records_per_task_plan_and_observation() -> None:
     _, heading, rest = reference_text("reasoning-effort").partition("# Fixed parent model and reasoning effort inheritance")
     assert heading, "All modes must define fixed parent model and reasoning effort inheritance"
@@ -188,6 +196,9 @@ def test_inline_role_contracts_enforce_tiered_max_depth_2_helper_rules(mode: str
 @pytest.mark.parametrize("mode", MODES)
 def test_wait_agent_30s_compact_board_and_parallel_direct_mcp_calls_contract(mode: str) -> None:
     text = mode_corpus(mode)
+    assert "Root coordinator only" in text
+    assert "decode" in text and "check run_id" in text and "`native_plan`" in text
+    assert "host `update_plan` arguments" in text
     assert "wait_agent(timeout_ms=30000)" in text
     assert "compact=True" in text
     assert "<=30s" in text
@@ -205,7 +216,7 @@ def test_workflow5_macro_rpc_primary_path_and_reconciliation_fence(mode: str) ->
     text = mode_corpus(mode)
     for required in (
         "workflow5",
-        "1.0.6/schema11",
+        "1.0.7/schema11",
         "workflow_prepare_dispatch",
         "task_name",
         "/root/<task_name>",
@@ -258,7 +269,7 @@ def test_shared_workflow_and_agent_tomls_streamline_legacy_and_adopt_role_focuse
         data = tomllib.loads(raw)
         instructions = data["developer_instructions"]
         assert "workflow5" in instructions, path
-        assert "1.0.6/schema11" in instructions, path
+        assert "1.0.7/schema11" in instructions, path
         assert "board_status.workflow.workflow_version" in instructions, path
         assert "skills/route-a-workflow.md" not in instructions, f"{path} must not require broken relative path"
         assert "self-contained" in instructions, path

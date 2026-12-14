@@ -980,6 +980,10 @@ class TestMacrosAndCliDiscoveryEndToEnd:
             handoff_required=False,
         )
         assert bool(single_root_ms["handoff_required"]) is False
+        plan = board.board_status(run2_id, compact=True)["native_plan"]["plan"]
+        assert plan[1:3] == [{"step": "里程碑：m-default", "status": "in_progress"},
+                             {"step": "里程碑：m-single-root", "status": "pending"}]
+        assert not any("合入" in item["step"] for item in plan)
 
 
 # ===========================================================================

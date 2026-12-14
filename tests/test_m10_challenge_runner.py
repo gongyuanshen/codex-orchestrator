@@ -251,7 +251,9 @@ import json, os, pathlib, re, sys
 
 argv = sys.argv[1:]
 assert argv[0] == "exec", f"unexpected subcommand: {{argv}}"
-assert "--disable" in argv and "plugins" in argv and "hooks" in argv and "multi_agent" in argv
+disabled = [value for flag, value in zip(argv, argv[1:]) if flag == "--disable"]
+assert all(name in disabled for name in ("plugins", "hooks", "multi_agent", "multi_agent_v2"))
+assert ("-c", "agents.enabled=false") in zip(argv, argv[1:])
 assert "mcp_servers={{}}" in argv
 assert 'web_search="disabled"' in argv
 assert "-s" in argv and argv[argv.index("-s") + 1] == "read-only"

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -541,6 +542,70 @@ def test_resolve_live_model_and_effort_and_mid_session_switch_backfill(
     asyncio.run(exercise())
 
 
+def test_spawn_uses_millisecond_evidence_and_rejects_ambiguous_paths(tmp_path, monkeypatch):
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    path = "/root/coder"
+    state = _create_state5_db(home, threads=[], edges=[])
+    with closing(sqlite3.connect(state)) as conn, conn:
+        conn.execute("ALTER TABLE threads ADD COLUMN created_at_ms INTEGER")
+        for tid, ms in (("old", 100000), ("current", 100800), ("ambiguous", 100900)):
+            conn.execute("INSERT INTO threads (id, agent_path, created_at, created_at_ms) VALUES (?,?,100,?)",
+                         (tid, path, ms))
+            conn.execute("INSERT INTO thread_spawn_edges VALUES ('session',?,'completed')", (tid,))
+    tree = codex_bridge.get_session_subagents("session")
+    by_id = {node["thread_id"]: node for node in tree}
+    for end, expected in ((100.79, None), (100.85, "current"), (100.95, None)):
+        _, tid = codex_bridge.match_worker_thread(
+            {"agent_id": path}, session_id="session", root_thread=None, by_id=by_id,
+            depth1_by_path={path: tree}, spawn_window=(100.75, end),
+        )
+        assert tid == expected
+
+
+def test_reused_path_waits_for_this_spawn_in_rpc_and_dashboard(tmp_path, monkeypatch):
+    from orchestrator.daemon import _enrich_snapshot_agents
+
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    path = "/root/author"
+    old = ("old", str(project), None, None, None, None, "subagent", "subagent",
+           path, "coder", "Old", "gpt-6.2-sol", "low", "openai", 10, 20)
+    state = _create_state5_db(home, threads=[old], edges=[("session", "old", "completed")])
+    settings = Settings(data_dir=tmp_path / "data")
+    with Database(settings=settings) as db:
+        rpc = RpcDispatcher(db, BoardService(db, settings), WorkspaceManager(db, settings), EventBus()).dispatch
+        run = rpc("run_create", dict(mode="swarm", title="Reuse", project_root=str(project), session_id="session"))
+        rid = run["id"]
+        rpc("task_packet_save", dict(run_id=rid, title="Edit", goal="Edit mod.py",
+                                     file_ownership={"author": ["mod.py"]}, acceptance_criteria=["AC1"]))
+        prep = rpc("workflow_prepare_dispatch", dict(run_id=rid, create_workspace=True, owner="author",
+                   task_name="author", verifier="reviewer", step_key="edit", criteria=["AC1"], instruction="Edit"))
+
+        def assert_binding(expected):
+            worker = db.get_worker_by_name(rid, "author")
+            enriched, *_ = _enrich_snapshot_agents(db, run, [worker])
+            for row in (worker, enriched[0]):
+                assert (row["codex_thread_id"], row["model"], row["reasoning_effort"]) == expected
+
+        assert_binding((None, None, None))
+        created = time.time()
+        rpc("native_action_record_call", dict(run_id=rid, action_id=prep["action_id"], claim_token=prep["claim_token"],
+            expected_revision=prep["expected_revision"], outcome="confirmed", raw_response={"task_name": path}))
+        # A confirmed response may arrive before Codex publishes its new thread.
+        assert_binding((None, None, None))
+        with closing(sqlite3.connect(state)) as conn, conn:
+            conn.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("new", *old[1:10], "New", "gpt-6.3-astra", "ultra", "openai", created, created))
+            conn.execute("INSERT INTO thread_spawn_edges VALUES ('session','new','running')")
+        _bump_mtime(state)
+        rpc("worker_heartbeat", dict(run_id=rid, worker_name="author", status="working"))
+        assert_binding(("new", "gpt-6.3-astra", "ultra"))
+
+
 def test_sync_run_agent_models_snapshots_l1_l2_l3_and_emits_refreshed_worker_updated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -759,6 +824,15 @@ def test_sync_run_agent_models_snapshots_l1_l2_l3_and_emits_refreshed_worker_upd
             msg_id = prep["message_id"]
             _drain_events(queue)
 
+            # These paths existed in the catalog before this run. A reservation isn't a spawn.
+            pending = db.get_worker_by_name(run_id, "coder_1")
+            assert pending["pending_agent_path"] == "/root/coder_1"
+            assert pending["codex_thread_id"] is None and pending["model"] is None
+            assert db.list_worker_subagents(run_id) == []
+            with closing(sqlite3.connect(db_state_path)) as conn, conn:
+                conn.execute("UPDATE threads SET created_at=? WHERE id='tid-coder-1'", (time.time(),))
+            _bump_mtime(db_state_path)
+
             dispatcher.dispatch(
                 "native_action_record_call",
                 {
@@ -838,6 +912,9 @@ def test_sync_run_agent_models_snapshots_l1_l2_l3_and_emits_refreshed_worker_upd
             _drain_events(queue)
 
             # Exercise _handle_native_action_update spawn_agent record directly
+            with closing(sqlite3.connect(db_state_path)) as conn, conn:
+                conn.execute("UPDATE threads SET created_at=? WHERE id='tid-verifier-1'", (time.time(),))
+            _bump_mtime(db_state_path)
             dispatcher.dispatch(
                 "native_action_update",
                 {

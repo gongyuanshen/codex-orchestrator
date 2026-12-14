@@ -2261,6 +2261,10 @@
 
   function mergeWorkerPreserveModel(existing, incoming) {
     const merged = { ...existing, ...incoming };
+    if (incoming.codex_thread_id && incoming.codex_thread_id !== existing.codex_thread_id) {
+      for (const field of WORKER_MODEL_PRESERVED_FIELDS) merged[field] = incoming[field];
+      return merged;
+    }
     for (const field of WORKER_MODEL_PRESERVED_FIELDS) {
       if ((incoming[field] === undefined || incoming[field] === null) && existing[field] !== undefined && existing[field] !== null) {
         merged[field] = existing[field];
@@ -4297,7 +4301,7 @@
                   <span class="ag-member-handle">@${escapeHtml(handle)}</span>
                   <span class="ag-member-role-desc">${escapeHtml(labelRole(role))}</span>
                   ${effortChip}
-                  ${status === 'working' || status === 'waiting' ? renderMemberStatusPill(status, false) : ''}
+                  ${renderMemberStatusPill(status, false)}
                   ${stalled ? '<span class="pill-badge tint-warning">心跳过期 · 待观察</span>' : ''}
                   ${isPostCloseSpawnUnconfirmed(w) && !isLeftoverWorker(w) ? '<span class="pill-badge tint-warning">归档后确认派发 · 待收尾</span>' : ''}
                 </div>

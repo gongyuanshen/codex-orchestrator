@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from time import monotonic, sleep
-from typing import TypedDict
+from typing import Any, NotRequired, TypedDict
 
 
 class _Project(TypedDict):
@@ -48,6 +48,7 @@ class _SubagentThread(TypedDict):
     reasoning_effort: str | None
     model_provider: str | None
     created_at: float | None
+    created_at_ms: NotRequired[int]
     updated_at: float | None
 
 
@@ -310,6 +311,7 @@ def _read_session_subagents(
         "model_provider",
         "created_at",
         "updated_at",
+        "created_at_ms",
     )
     select_exprs = [
         f"t.{col}" if col in thread_cols else f"NULL AS {col}"
@@ -372,6 +374,7 @@ def _read_session_subagents(
             model_provider,
             created_at,
             updated_at,
+            created_at_ms,
         ) in conn.execute(query, (sid,)):
             if thread_id in seen_threads:
                 continue
@@ -390,8 +393,55 @@ def _read_session_subagents(
                 "created_at": float(created_at) if created_at is not None else None,
                 "updated_at": float(updated_at) if updated_at is not None else None,
             })
+            if created_at_ms is not None:
+                items[-1]["created_at_ms"] = created_at_ms
         result[sid] = items
     return result
+
+
+def match_worker_thread(
+    worker: dict[str, Any],
+    *,
+    session_id: str | None,
+    root_thread: dict[str, Any] | None,
+    by_id: dict[str, dict[str, Any]],
+    depth1_by_path: dict[str, list[dict[str, Any]]],
+    spawn_window: tuple[float, float] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Use the same evidence for persisted RPC metadata and read-only dashboard snapshots."""
+    agent = worker.get("agent_id")
+    stored = worker.get("codex_thread_id")
+    if not agent:
+        # A pending path is only a reservation, even if an older thread uses that path.
+        return None, None
+    if agent == "/root":
+        return root_thread, session_id if root_thread else stored
+    if agent in by_id:
+        return by_id[agent], agent
+
+    candidates = depth1_by_path.get(agent, [])
+    if spawn_window is not None:
+        start, end = spawn_window
+        # Use the host column's precision, including timestamps exactly on the second.
+        def during_spawn(node: dict[str, Any]) -> bool:
+            if "created_at_ms" in node:
+                return int(start * 1000) <= node["created_at_ms"] <= int(end * 1000)
+            created = node.get("created_at")
+            return created is not None and int(start) <= created <= end
+
+        candidates = [node for node in candidates if during_spawn(node)]
+    elif stored:
+        return by_id.get(stored), stored
+    elif len(candidates) > 1:
+        # Manual registration can happen after the thread starts, including a late session_bind.
+        dated = [node for node in candidates if node.get("created_at") is not None]
+        if dated:
+            nearest = min(abs(node["created_at"] - worker["created_at"]) for node in dated)
+            candidates = [node for node in dated if abs(node["created_at"] - worker["created_at"]) == nearest]
+
+    if len(candidates) == 1:
+        return candidates[0], candidates[0]["thread_id"]
+    return None, stored if stored not in by_id else None
 
 
 def _resolve_codex_home() -> Path | None:

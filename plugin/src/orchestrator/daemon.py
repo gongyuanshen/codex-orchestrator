@@ -490,49 +490,6 @@ def _resolve_live_model_fields(
     return model, reasoning_effort, model_provider, model_source
 
 
-def _pick_closest_subagent(
-    candidates: list[dict[str, Any]], worker_created_at: Any
-) -> dict[str, Any]:
-    if len(candidates) == 1 or worker_created_at is None:
-        return candidates[0]
-    target = float(worker_created_at)
-    return min(
-        candidates,
-        key=lambda node: (
-            0 if node.get("created_at") is not None else 1,
-            abs(float(node["created_at"]) - target) if node.get("created_at") is not None else 0.0,
-            float(node.get("created_at") or 0.0),
-            str(node.get("thread_id") or ""),
-        ),
-    )
-
-
-def _match_worker_live_node(
-    worker: dict[str, Any],
-    *,
-    session_id: str | None,
-    root_thread: dict[str, Any] | None,
-    by_id: dict[str, dict[str, Any]],
-    depth1_by_path: dict[str, list[dict[str, Any]]],
-) -> tuple[dict[str, Any] | None, str | None, bool]:
-    persisted_tid = worker.get("codex_thread_id")
-    agent_id = worker.get("agent_id")
-    agent_path = agent_id or worker.get("pending_agent_path")
-    is_root_worker = agent_path == "/root"
-
-    if persisted_tid and persisted_tid in by_id:
-        return by_id[persisted_tid], persisted_tid, is_root_worker
-    if is_root_worker and session_id and root_thread is not None:
-        return root_thread, session_id, True
-    if agent_path and agent_path in depth1_by_path:
-        matched = _pick_closest_subagent(depth1_by_path[agent_path], worker.get("created_at"))
-        return matched, matched["thread_id"], False
-    if isinstance(agent_id, str) and len(agent_id) == 36 and agent_id in by_id:
-        matched = by_id[agent_id]
-        return matched, matched["thread_id"], False
-    return None, persisted_tid, is_root_worker
-
-
 def _collect_worker_subagents(
     worker_id: str,
     worker_name: str,
@@ -765,20 +722,25 @@ def _enrich_snapshot_agents(
     helper_subagents: list[dict[str, Any]] = []
     matched_worker_thread_ids: set[str] = set()
 
+    spawn_windows = database.confirmed_spawn_windows(dashboard_run["id"]) if live_tree else {}
     for w in workers:
-        matched_live, codex_thread_id, is_root_worker = _match_worker_live_node(
+        matched_live, codex_thread_id = codex_bridge.match_worker_thread(
             w,
             session_id=session_id,
             root_thread=root_thread,
             by_id=by_id,
             depth1_by_path=depth1_by_path,
+            spawn_window=spawn_windows.get(w["name"]),
         )
         if matched_live is not None and codex_thread_id:
             matched_worker_thread_ids.add(codex_thread_id)
-        model, reasoning_effort, model_provider, model_source = _resolve_live_model_fields(matched_live, w)
+        same_thread = codex_thread_id == w.get("codex_thread_id")
+        model, reasoning_effort, model_provider, model_source = _resolve_live_model_fields(
+            matched_live, w if same_thread else {}
+        )
         agent_nickname = matched_live.get("agent_nickname") if matched_live is not None else None
 
-        is_root_or_session = is_root_worker or (session_id is not None and codex_thread_id == session_id)
+        is_root_or_session = w.get("agent_id") == "/root" or (session_id is not None and codex_thread_id == session_id)
         if is_root_or_session:
             worker_subagents: list[dict[str, Any]] = []
         else:
@@ -787,7 +749,7 @@ def _enrich_snapshot_agents(
                 w["name"],
                 codex_thread_id,
                 children_by_parent=children_by_parent,
-                stored_for_worker=stored_by_worker.get(w["id"], {}),
+                stored_for_worker=stored_by_worker.get(w["id"], {}) if same_thread else {},
             )
             helper_subagents.extend(worker_subagents)
 

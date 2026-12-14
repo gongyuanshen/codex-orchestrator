@@ -343,6 +343,9 @@ def test_worker_model_meta_subagents_and_session_queries(tmp_path, monkeypatch):
         assert kept["reasoning_effort"] == "ultra"
         assert kept["model_provider"] == "openai"
 
+        corrected = db.update_worker_model_meta(w1["id"], codex_thread_id="correct-thread", model="gpt-6.3-astra")
+        assert corrected["reasoning_effort"] is None and corrected["model_provider"] is None
+
         # Worker subagents CRUD + ordering + COALESCE preservation + cascade delete.
         with pytest.raises(db_module.NotFoundError):
             db.upsert_worker_subagents("missing-run", [])

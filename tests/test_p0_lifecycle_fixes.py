@@ -299,6 +299,14 @@ def test_p0_1_stop_blocked_key_preserves_updated_at_and_userpromptsubmit_sort(en
     )
     assert root_check["run_id"] == r2["id"]
 
+    for event in ("SessionStart", "PostCompact"):
+        for cwd, expected in ((slice_a, r3), (project, r2)):
+            resumed = rpc("session_hook_check", session_id="sess-sort", event_name=event, cwd=str(cwd))
+            assert resumed["run_id"] == expected["id"]
+            assert expected["id"] in resumed["resume_context"]
+        outside = rpc("session_hook_check", session_id="sess-sort", event_name=event, cwd=str(project.parent))
+        assert not outside["bound"] and not outside["resume_context"]
+
 
 # ---------------------------------------------------------------------------
 # P0-2: run_create same-root active conflict guard

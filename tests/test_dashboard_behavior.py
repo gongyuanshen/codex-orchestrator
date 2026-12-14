@@ -676,6 +676,20 @@ def test_graph_play_button_accessible_name_tracks_replay_state():
     })()''')
 
 
+def test_worker_updates_preserve_model_only_for_the_same_thread():
+    run_dashboard(r'''(()=>{
+      const worker={id:'a',codex_thread_id:'old',model:'gpt-6.2-sol',reasoning_effort:'low',subagents:[{thread_id:'old-helper'}]};
+      const partial=mergeWorkerPreserveModel(worker,{id:'a',status:'waiting'});
+      assert.equal(partial.model,worker.model);
+      assert.equal(partial.reasoning_effort,'low');
+      const fresh=mergeWorkerPreserveModel(worker,{id:'a',codex_thread_id:'new',model:'gpt-6.3-astra'});
+      assert.equal(fresh.model,'gpt-6.3-astra');
+      assert.equal(fresh.codex_thread_id,'new');
+      assert.equal(fresh.reasoning_effort,null);
+      assert.equal(fresh.subagents,null);
+    })()''')
+
+
 def test_graph_nodes_render_as_named_focusable_toggle_buttons():
     run_dashboard(r'''(()=>{
       state.workers=[{id:'w',name:'long-member-name',role:'coder',status:'working'}];renderGraph();

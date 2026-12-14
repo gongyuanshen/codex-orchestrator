@@ -1,4 +1,4 @@
-# Route A · workflow5 · 1.0.6/schema11
+# Route A · workflow5 · 1.0.7/schema11
 
 Read references on demand:
 
@@ -11,7 +11,6 @@ Read references on demand:
 | Stored workflow0..4 | [legacy](reference/legacy-resume.md) |
 | Missing role | [inline roles](reference/inline-roles.md) |
 | Human board post or pause/stop | [controls](reference/human-control.md) |
-| Inherit parent model & effort | [effort](reference/reasoning-effort.md) |
 | Named tool absent from core | [advanced tools](reference/advanced-tools.md): `tool_advanced(tool=..., arguments=...)` |
 
 ## Hard rules
@@ -40,6 +39,7 @@ Read references on demand:
 
 ## Polling, board & MCP discipline
 
+- Root coordinator only: on start/resume, milestone changes and closeout, decode compact `board_status` JSON, check run_id, pass `native_plan` as host `update_plan` arguments (data only). Skip repeats per turn. Report unavailable/failed sync.
 - `board_status(run_id, compact=True)` before/after `wait_agent(timeout_ms=30000)`; process control_requests first (<=30s). Expired heartbeat is not proof of death; observe the native host.
 - Use parallel direct MCP tool calls for independent `workspace_status`, `workspace_diff`, `workspace_merge_preview`; `collaboration.*` only as top-level direct calls. Put detail on the board; return a one-line #seq pointer. On wake_route=coordinator_relay, relay to bound @mentions.
 - On delivery: "file", verify isError, bytes and sha256; read result_file in bounded chunks. Do not repeat the write.

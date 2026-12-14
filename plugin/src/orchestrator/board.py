@@ -239,6 +239,79 @@ def _strip_workflow_manifests(wf_summary: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _native_plan(
+    run: dict, packet: dict | None, workflow: dict, progress: dict, controls: list[dict],
+) -> dict[str, Any]:
+    """Project this poll into Codex update_plan arguments, never into workflow evidence."""
+    from orchestrator.workflow import final_integration_required, is_integration_step
+
+    steps = workflow["steps"]
+    members = [s for s in steps if not is_integration_step(s)]
+    final = next((s for s in steps if is_integration_step(s)), None)
+    readiness = progress["plan_readiness"]
+    stale = {s["step_id"] for s in readiness["stale_steps"]}
+    states = ["planned" if s["id"] in stale else s["state"] for s in members]
+    total, done = len(states), states.count("done")
+    registered = (packet is not None and packet["status"] in {"active", "frozen"}
+                  and bool(packet["acceptance_criteria"]) and bool(packet["file_ownership"]))
+    ready = registered and readiness["ready"] and total > 0
+    has_workspace = any(s["workspace_id"] for s in members)
+    rows = [("登记任务范围和验收项", registered)]
+    if run["mode"] == "teamwork":
+        rows.extend((f"里程碑：{s['step_key']}", state == "done") for s, state in zip(members, states, strict=True))
+        if not ready:
+            rows.append(("补齐里程碑与验收项", False))
+    else:
+        candidate_passed = {"ready_to_merge", "integrating", "integrated_review", "handoff", "done"}
+        submitted = sum(state in candidate_passed or state == "candidate_review" for state in states)
+        implementation = "实现并提交工作"
+        if run["mode"] == "swarm":
+            implementation = f"并行实现（已提交 {submitted}/{total}）" if total else "并行实现"
+        rows.append((implementation, ready and submitted == total))
+        rows.append(("独立验收候选结果", ready and all(state in candidate_passed for state in states)))
+        if has_workspace:
+            rows.append(("依次合入并确认交付", ready and done == total))
+
+    # classify_run can say completed before the final review even exists.
+    closed = run["status"] == "completed"
+    close = "整轮集成验收并关单" if final_integration_required(run, steps) else "复核结果并关单"
+    rows.append((close, closed))
+    plan = []
+    select_current = run["status"] == "active"
+    for label, finished in rows:
+        status = "completed" if finished else "pending"
+        if select_current and not finished:
+            status = "in_progress"
+            select_current = False
+        plan.append({"step": label, "status": status})
+
+    notes = [f"已完成 {done}/{total} 项工作"] if members else ["尚未登记工作项"]
+    if run["status"] != "active":
+        notes.append({"completed": "已关单", "archived": "已归档", "failed": "运行失败"}[run["status"]])
+    else:
+        if any(c["status"] == "pending" for c in controls):
+            notes.append("有待处理的控制请求")
+        if stale or readiness["ownership_conflicts"] or readiness["contract_mismatches"]:
+            notes.append("需核对任务版本和文件归属")
+        if members and readiness["uncovered_criteria"]:
+            notes.append("仍有验收项未分配")
+        if progress["blockers"]:
+            notes.append("阻塞：" + "、".join(sorted({b["kind"] for b in progress["blockers"]})))
+        if "rework" in states:
+            notes.append("等待原作者返工")
+        if "handoff" in states:
+            notes.append("等待交接确认")
+        if final:
+            latest = next((v for v in reversed(workflow["verifications"]) if v["step_id"] == final["id"]), None)
+            if latest and latest["verdict"] == "FAIL":
+                notes.append("上次整轮验收未通过")
+            elif latest:
+                notes.append("已记录整轮验收回执，关单时复核")
+            else:
+                notes.append("整轮验收待回执")
+    return {"plan": plan, "explanation": "；".join(notes)}
+
+
 def _enrich_worker_core(w: dict[str, Any], run: dict[str, Any], ts: float) -> dict[str, Any]:
     """Worker plus heartbeat age and stall flag (shared by board_status and the hook projection)."""
     hb_age = round(max(0.0, ts - float(w["last_heartbeat_at"])), 3)
@@ -651,6 +724,7 @@ class BoardService:
             # Strip giant per-file hash manifests from workflow summary to cut token bloat.
             compact_workflow = _strip_workflow_manifests(workflow_summary)
             payload: dict[str, Any] = {
+                "native_plan": _native_plan(run, latest_task_packet, compact_workflow, progress_status, controls),
                 "native_actions": compact_native,
                 "run": _strip_raw_json_fields(run),
                 "run_id": run_id,

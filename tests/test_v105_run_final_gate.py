@@ -202,6 +202,41 @@ def test_runs_without_a_recorded_gate_keep_per_step_semantics(env):
 # --------------------------------------------------------------------------- the main flow
 
 
+def _native_plan(rpc, rid):
+    status = rpc("board_status", run_id=rid, compact=True)
+    assert status["run_id"] == rid
+    payload = status["native_plan"]
+    assert set(payload) == {"plan", "explanation"}
+    assert all(set(item) == {"step", "status"} and item["status"] in {"pending", "in_progress", "completed"}
+               for item in payload["plan"])
+    assert sum(item["status"] == "in_progress" for item in payload["plan"]) <= 1
+    return payload
+
+
+@pytest.mark.parametrize("mode", ["boost", "teamwork", "swarm"])
+def test_native_plan_is_run_scoped_and_archiving_is_not_completion(env, mode):
+    project, db, rpc = env
+    rid = rpc("run_create", mode=mode, title="Progress", project_root=str(project))["id"]
+    initial = _native_plan(rpc, rid)
+    assert initial["plan"][0]["status"] == "in_progress"
+    assert "native_plan" not in rpc("board_status", run_id=rid, controls_only=True, compact=True)
+    assert "native_plan" not in rpc("board_status", run_id=rid)
+    rpc("task_packet_save", run_id=rid, title="P", goal="G")
+    assert _native_plan(rpc, rid)["plan"][0]["status"] == "in_progress"
+    rpc("task_packet_save", run_id=rid, title="P", goal="G", status="draft",
+        file_ownership={"dev": ["app.py"]}, acceptance_criteria=["AC"])
+    assert _native_plan(rpc, rid)["plan"][0]["status"] == "in_progress"
+    rpc("task_packet_save", run_id=rid, title="P", goal="G", file_ownership={"dev": ["app.py"]},
+        acceptance_criteria=["AC"])
+    frozen = _native_plan(rpc, rid)
+    assert frozen["plan"][0]["status"] == "completed" and frozen["plan"][1]["status"] == "in_progress"
+    assert _native_plan(rpc, rid) == frozen
+    rpc("run_update", run_id=rid, status="archived", reason="stop")
+    archived = _native_plan(rpc, rid)
+    assert archived["plan"][-1]["status"] == "pending" and "归档" in archived["explanation"]
+    assert all(item["status"] != "in_progress" for item in archived["plan"])
+
+
 def test_merges_never_stale_earlier_steps_and_one_final_review_closes_the_run(env, tmp_path):
     project, db, rpc = env
     rid, (s1, s2), (merge1, merge2) = _two_step_run(env, tmp_path, "sess-final")
@@ -211,6 +246,10 @@ def test_merges_never_stale_earlier_steps_and_one_final_review_closes_the_run(en
         assert "request_final_verify" in merge["next"]
         assert "stale_evidence_warning" not in merge
     assert WorkflowService(db).stale_completion_evidence(rid) == []
+    # classify_run can already say "completed" here, but the run still needs its final gate.
+    before_final = _native_plan(rpc, rid)
+    assert before_final["plan"][-1]["status"] == "in_progress"
+    assert "整轮" in before_final["plan"][-1]["step"]
 
     # Closeout and run_update(completed) demand the final whole-tree review.
     for tool, extra in (("workflow_closeout_run", {}), ("run_update", {"status": "completed"})):
@@ -247,6 +286,7 @@ def test_merges_never_stale_earlier_steps_and_one_final_review_closes_the_run(en
     record = _turn(rpc, tmp_path, rid, final["id"], req["message_id"], scope="integrated",
                    commands=_final_commands(project, "final"), tag="final")
     assert record["artifact"]["descriptor"]["paths"] is None  # the whole merged tree
+    assert _native_plan(rpc, rid)["plan"][-1]["status"] == "in_progress"
     hook = rpc("session_hook_check", session_id="sess-final", event_name="Stop", cwd=str(project),
                mark_stop_blocked=False)
     assert "整轮集成验收已通过" in hook["stop_reason"]
@@ -254,6 +294,7 @@ def test_merges_never_stale_earlier_steps_and_one_final_review_closes_the_run(en
     result = rpc("workflow_closeout_run", run_id=rid)
     assert result["run"]["status"] == "completed"
     assert result["advanced_steps"] == [final["id"]]
+    assert all(item["status"] == "completed" for item in _native_plan(rpc, rid)["plan"])
     assert {s["state"] for s in WorkflowService(db)._steps(rid)} == {"done"}
 
 
@@ -269,6 +310,7 @@ def test_terminal_native_control_failure_requires_explicit_disposition(env, tmp_
 
     worker = db.get_worker_by_name(rid, "coder_1")
     control = db.request_worker_control(worker["id"], "stopped")
+    assert "待处理的控制请求" in _native_plan(rpc, rid)["explanation"]
     item = next(a for a in rpc("board_status", run_id=rid)["native_actions"]["next_actions"]
                 if a["source_id"] == control["id"])
     claim = rpc("native_action_update", action="claim", **{key: item[key] for key in
@@ -283,6 +325,8 @@ def test_terminal_native_control_failure_requires_explicit_disposition(env, tmp_
     snapshot = rpc("board_status", run_id=rid, compact=True)
     progress = snapshot["progress_status"]
     assert progress["classification"] == "user_decision"
+    assert "native_failure" in snapshot["native_plan"]["explanation"]
+    assert snapshot["native_plan"]["plan"][-1]["status"] != "completed"
     assert any(b["kind"] == "native_failure" and b["action_id"] == failed["action_id"]
                for b in progress["blockers"])
     assert failed["action_id"] in {a["action_id"] for a in snapshot["resume_context"]["unresolved"]["native_actions"]}
@@ -453,6 +497,7 @@ def test_final_fail_keeps_the_run_open_for_same_author_rework(env, tmp_path):
     out = _turn(rpc, tmp_path, rid, final_id, req["message_id"], scope="integrated",
                 commands=commands, verdict="FAIL", tag="ff")
     assert out["step"]["state"] == "integrated_review" and out["step"]["attempt"] == 0
+    assert "整轮验收未通过" in _native_plan(rpc, rid)["explanation"]
     with pytest.raises(WorkflowConflictError, match="not PASS"):
         rpc("workflow_closeout_run", run_id=rid)
     assert db.get_run(rid)["status"] == "active"
@@ -466,6 +511,10 @@ def test_final_fail_keeps_the_run_open_for_same_author_rework(env, tmp_path):
     failed = _turn(rpc, tmp_path, rid, sid, review["message_id"], scope="integrated",
                    commands=commands[:1], verdict="FAIL", tag="ff-member")
     assert failed["step"]["state"] == "rework"
+    repair_plan = _native_plan(rpc, rid)
+    assert "返工" in repair_plan["explanation"]
+    assert repair_plan["plan"][1]["status"] == "in_progress"
+    assert repair_plan["plan"][-1]["status"] == "pending"
     rework = rpc("workflow_prepare_dispatch", run_id=rid, step_id=sid, dispatch_action="start_rework",
                  instruction="Fix AC-1", observation={"state": "idle", "evidence": "test native idle observation"})
     _record_native(rpc, rid, rework)
