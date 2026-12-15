@@ -3159,11 +3159,23 @@ class Database:
             ).fetchone()
             return _board_message_from_row(row) if row is not None else None
 
+    def board_message_range(self, run_id: str) -> dict[str, int | None]:
+        # One statement pins the export bound and expected count even with interleaved runs.
+        with self.read_connection() as conn:
+            row = conn.execute(
+                "SELECT MIN(seq) AS first_seq, MAX(seq) AS last_seq, COUNT(*) AS count "
+                "FROM board_messages WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            return dict(row)
+
     def query_board_messages(
         self,
         run_id: str,
         *,
         since_seq: int = 0,
+        before_seq: int | None = None,
+        through_seq: int | None = None,
+        newest_first: bool = False,
         channel: str | None = None,
         mention: str | None = None,
         msg_type: str | None = None,
@@ -3171,6 +3183,12 @@ class Database:
     ) -> list[dict[str, Any]]:
         clauses = ["run_id = ?", "seq > ?"]
         params: list[Any] = [run_id, max(0, int(since_seq))]
+        if before_seq is not None:
+            clauses.append("seq < ?")
+            params.append(before_seq)
+        if through_seq is not None:
+            clauses.append("seq <= ?")
+            params.append(through_seq)
 
         if channel is not None and channel.strip() not in ("", "all"):
             clauses.append("channel = ?")
@@ -3190,9 +3208,10 @@ class Database:
         if limit is not None:
             limit_sql = " LIMIT ?"
             params.append(max(1, int(limit)))
+        order = "DESC" if newest_first else "ASC"
         with self.read_connection() as conn:
             rows = conn.execute(
-                f"SELECT * FROM board_messages WHERE {where_sql} ORDER BY seq ASC{limit_sql};",
+                f"SELECT * FROM board_messages WHERE {where_sql} ORDER BY seq {order}{limit_sql};",
                 params,
             ).fetchall()
             return [_board_message_from_row(r) for r in rows]

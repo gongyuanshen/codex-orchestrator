@@ -14,8 +14,10 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -26,6 +28,7 @@ from typing import Any, AsyncIterator
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -310,14 +313,13 @@ def _format_model_effort(model: Any, effort: Any) -> str:
     return f"{m} ({e})" if e else m
 
 
-def build_markdown_report(bundle: dict[str, Any]) -> str:
+def _markdown_header(bundle: dict[str, Any]) -> str:
     """Render a localized Chinese Markdown run report while preserving raw dynamic values."""
     run = bundle["run"]
     project = bundle.get("project") or {}
     packets = bundle.get("task_packets") or []
     workers = bundle.get("workers") or []
     workspaces = bundle.get("workspaces") or []
-    messages = bundle.get("messages") or []
     helper_subagents = bundle.get("helper_subagents") or []
     session_subagents = bundle.get("session_subagents") or []
 
@@ -438,6 +440,15 @@ def build_markdown_report(bundle: dict[str, Any]) -> str:
     lines.append("")
 
     lines.extend(["## 消息板 (`#seq`)", ""])
+    span = bundle.get("message_range")
+    if span:
+        bounds = f"（#{span['first_seq']} – #{span['last_seq']}）" if span["count"] else ""
+        lines.extend([f"共 {span['count']} 条{bounds}", ""])
+    return "\n".join(lines) + "\n"
+
+
+def _markdown_messages(messages: list[dict[str, Any]]) -> str:
+    lines = []
     if messages:
         for msg in messages:
             mentions = ", ".join(f"@{m}" for m in (msg.get("mentions") or []))
@@ -461,6 +472,82 @@ def build_markdown_report(bundle: dict[str, Any]) -> str:
         lines.append("_暂无消息记录。_")
     lines.append("")
     return "\n".join(lines)
+
+
+def build_markdown_report(bundle: dict[str, Any]) -> str:
+    return _markdown_header(bundle) + _markdown_messages(bundle.get("messages") or [])
+
+
+def _message_page(db: Database, run_id: str, *, before_seq: int | None, since_seq: int | None,
+                  through_seq: int | None) -> dict[str, Any]:
+    older = since_seq is None
+    rows = db.query_board_messages(run_id, since_seq=since_seq or 0, before_seq=before_seq,
+                                   through_seq=through_seq, newest_first=older, limit=101)
+    messages = rows[:100]
+    if older:
+        messages.reverse()
+    return {
+        "messages": messages,
+        "message_page": {
+            "direction": "older" if older else "newer",
+            "first_seq": messages[0]["seq"] if messages else None,
+            "last_seq": messages[-1]["seq"] if messages else None,
+            "has_more": len(rows) > 100,
+        },
+    }
+
+
+def _export_pages(db: Database, run_id: str, span: dict[str, Any]) -> Iterator[list[dict[str, Any]]]:
+    first = last = None
+    count = 0
+    while last != span["last_seq"]:
+        page = db.query_board_messages(run_id, since_seq=last or 0, through_seq=span["last_seq"], limit=1000)
+        if not page:
+            break
+        for msg in page:
+            if msg["run_id"] != run_id or not (last or 0) < msg["seq"] <= span["last_seq"]:
+                raise RuntimeError(f"Invalid export ordering or run: {run_id}, #{msg['seq']}")
+            first = first or msg["seq"]
+            last = msg["seq"]
+        count += len(page)
+        yield page
+    if (first, last, count) != (span["first_seq"], span["last_seq"], span["count"]):
+        raise RuntimeError(f"Incomplete export for {run_id}: expected {span}, read {count} through #{last}")
+
+
+def _export_response(db: Database, bundle: dict[str, Any], fmt: str) -> StreamingResponse:
+    # Validate the complete file before sending HTTP 200; spill large reports to an auto-removed file.
+    run_id = bundle["run"]["id"]
+    span = bundle["message_range"]
+    out = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+    try:
+        pages = _export_pages(db, run_id, span)
+        if fmt == "json":
+            out.write(json.dumps(bundle, ensure_ascii=False)[:-1].encode("utf-8") + b',"messages":[')
+            for i, page in enumerate(pages):
+                if i:
+                    out.write(b",")
+                out.write(json.dumps(page, ensure_ascii=False)[1:-1].encode("utf-8"))
+            out.write(b"]}")
+        else:
+            out.write(_markdown_header(bundle).encode("utf-8"))
+            for page in pages:
+                out.write(_markdown_messages(page).encode("utf-8"))
+            if not span["count"]:
+                out.write(_markdown_messages([]).encode("utf-8"))
+        length = out.tell()
+        out.seek(0)
+        short = _safe_filename_segment(run_id[:16])
+        return StreamingResponse(
+            iter(lambda: out.read(128 * 1024), b""),
+            media_type="application/json" if fmt == "json" else "text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="tri-orchestrator-run-{short}.{fmt}"',
+                     "Content-Length": str(length)},
+            background=BackgroundTask(out.close),
+        )
+    except BaseException:
+        out.close()
+        raise
 
 
 def _resolve_live_model_fields(
@@ -1616,7 +1703,7 @@ def create_app(
         except Exception as exc:
             return _map_exception_to_response(exc)
 
-    def _build_run_snapshot_sync(state: Any, run_id: str) -> dict[str, Any]:
+    def _build_run_summary_sync(state: Any, run_id: str) -> dict[str, Any]:
         database: Database = state.db
         board: BoardService = state.board
 
@@ -1628,7 +1715,6 @@ def create_app(
         packets = database.list_task_packets(run_id)
         latest_packet = packets[-1] if packets else None
         status_summary = board.board_status(run_id)
-        messages = database.query_board_messages(run_id, since_seq=0, limit=10000)
 
         # Disk checks are explicitly requested through workspace diff/status.
         # An omitted count means not inspected, never a fabricated clean result.
@@ -1662,7 +1748,7 @@ def create_app(
             "session_subagents": session_subagents,
             "model_summary": model_summary,
             "workspaces": workspaces,
-            "messages": messages,
+            "message_count": sum(ch["message_count"] for ch in status_summary["channels"]),
             "channels": channels,
             "latest_seq": status_summary["latest_seq"],
             "stalled_workers": status_summary["stalled_workers"],
@@ -1675,15 +1761,54 @@ def create_app(
             "progress_status": status_summary["progress_status"],
         }
 
-    async def api_run_snapshot(request: Request) -> JSONResponse:
+    def _dashboard_page_sync(request: Request, *, summary: bool) -> JSONResponse:
         run_id = request.path_params["run_id"]
+        db = request.app.state.db
+        query = request.query_params
+
+        def cursor(name: str) -> int | None:
+            if name not in query:
+                return None
+            raw = query[name]
+            if len(query.getlist(name)) != 1 or not re.fullmatch(r"[0-9]{1,19}", raw) or int(raw) > 2**63 - 1:
+                raise ValueError(f"Invalid {name}: expected one non-negative SQLite sequence")
+            return int(raw)
+
+        before, since, through = (cursor(key) for key in ("before_seq", "since_seq", "through_seq"))
+        if before is not None and since is not None:
+            raise ValueError("before_seq and since_seq are mutually exclusive")
+        if through is not None and (summary or since is None or through < since):
+            raise ValueError("through_seq requires a messages page with since_seq <= through_seq")
+        if summary:
+            result = _build_run_summary_sync(request.app.state, run_id)
+            through = result["latest_seq"]
+        else:
+            if before is None and since is None:
+                raise ValueError("A message page requires before_seq or since_seq")
+            if db.get_run(run_id) is None:
+                raise NotFoundError(f"Run not found: {run_id}")
+            result = {"run_id": run_id}
+        result.update(_message_page(db, run_id, before_seq=before, since_seq=since, through_seq=through))
+        return JSONResponse(result)
+
+    async def api_run_snapshot(request: Request) -> JSONResponse:
         try:
-            snapshot = await asyncio.to_thread(
-                _build_run_snapshot_sync, request.app.state, run_id
-            )
-            return JSONResponse(snapshot)
+            return await asyncio.to_thread(_dashboard_page_sync, request, summary=True)
         except Exception as exc:
             return _map_exception_to_response(exc)
+
+    async def api_run_messages(request: Request) -> JSONResponse:
+        try:
+            return await asyncio.to_thread(_dashboard_page_sync, request, summary=False)
+        except Exception as exc:
+            return _map_exception_to_response(exc)
+
+    def _export_sync(state: Any, run_id: str, fmt: str) -> StreamingResponse:
+        span = state.db.board_message_range(run_id)
+        bundle = _build_run_summary_sync(state, run_id)
+        bundle.update(exported_at_utc=_format_utc_iso(time.time()), message_range=span,
+                      message_count=span["count"], latest_seq=span["last_seq"] or 0)
+        return _export_response(state.db, bundle, fmt)
 
     async def api_run_export(request: Request) -> Response:
         run_id = request.path_params["run_id"]
@@ -1695,34 +1820,9 @@ def create_app(
                 error_type="ValueError",
             )
         try:
-            snapshot = await asyncio.to_thread(
-                _build_run_snapshot_sync, request.app.state, run_id
-            )
+            return await asyncio.to_thread(_export_sync, request.app.state, run_id, fmt)
         except Exception as exc:
             return _map_exception_to_response(exc)
-
-        short = _safe_filename_segment(run_id[:16])
-        if fmt == "json":
-            payload = {
-                "exported_at_utc": _format_utc_iso(time.time()),
-                **snapshot,
-            }
-            return Response(
-                content=json.dumps(payload, ensure_ascii=False, indent=2),
-                media_type="application/json; charset=utf-8",
-                headers={
-                    "Content-Disposition": f'attachment; filename="tri-orchestrator-run-{short}.json"'
-                },
-            )
-
-        md_text = build_markdown_report(snapshot)
-        return Response(
-            content=md_text,
-            media_type="text/markdown; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="tri-orchestrator-run-{short}.md"'
-            },
-        )
 
     # ------------------------------------------------------------------
     # SSE Live Stream
@@ -2247,6 +2347,7 @@ def create_app(
         Route("/api/runs", api_runs, methods=["GET"]),
         Route("/api/runs/{run_id}", api_run, methods=["GET"]),
         Route("/api/runs/{run_id}/snapshot", api_run_snapshot, methods=["GET"]),
+        Route("/api/runs/{run_id}/messages", api_run_messages, methods=["GET"]),
         Route("/api/runs/{run_id}/export", api_run_export, methods=["GET"]),
         Route("/api/runs/{run_id}/status", api_run_status, methods=["POST"]),
         Route("/api/runs/{run_id}/human-message", api_human_message, methods=["POST"]),

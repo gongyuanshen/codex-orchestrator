@@ -282,15 +282,11 @@ class EventBus:
                 continue
 
             def _put(q: asyncio.Queue[dict[str, Any]] = queue, item: dict[str, Any] = message) -> None:
+                # This callback runs without awaits on the subscriber's loop. Only this client lost events.
                 if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(item)
-                except asyncio.QueueFull:
-                    pass
+                    q.get_nowait()
+                    item = {**item, "data": {**item["data"], "resync_required": True}}
+                q.put_nowait(item)
 
             try:
                 if current_loop is sub_loop:
