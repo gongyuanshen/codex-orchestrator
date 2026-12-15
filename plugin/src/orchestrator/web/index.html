@@ -391,7 +391,7 @@
                   <path d="m20 20-3.5-3.5"></path>
                 </svg>
                 <label class="sr-only" for="boardSearchInput">搜索消息</label>
-                <input id="boardSearchInput" class="control-input control-sm search-input" type="search" placeholder="搜索 #seq、成员或正文..." autocomplete="off">
+                <input id="boardSearchInput" class="control-input control-sm search-input" type="search" placeholder="搜索已加载消息，输入 #序号 回车定位" autocomplete="off">
               </div>
 
               <button id="swarmBoardFilterBtn" class="ag-icon-btn hidden" type="button" aria-expanded="false" title="展开或收起频道与 @提及筛选">
@@ -403,6 +403,7 @@
                 <span id="swarmBoardFilterDot" class="ag-filter-dot hidden" aria-hidden="true"></span>
               </button>
 
+              <button id="boardOlderBtn" class="btn btn-xs hidden" type="button" aria-controls="boardFeed">加载更早消息</button>
               <button id="jumpLatestBtn" class="btn btn-xs btn-accent hidden" type="button">
                 跳至最新
               </button>

@@ -4398,6 +4398,7 @@ pre.code-block .code-lang {
   border-radius: 999px;
   background: var(--link);
 }
+.swarm-display .filter-controls #boardOlderBtn,
 .swarm-display .filter-controls #jumpLatestBtn {
   order: 3;
 }
@@ -5353,6 +5354,8 @@ pre.code-block .code-lang {
   .swarm-display .topbar-right { order: 1; }
   .swarm-display .context-trigger { min-width: 92px; }
   .swarm-display .run-header { padding: 16px 14px 0; }
+  .swarm-display .run-header-top { flex-wrap: wrap; gap: 6px; }
+  .swarm-display .run-header-actions { max-width: 100%; }
   .swarm-display .overview-scroll { padding: 16px 14px 52px; }
   .swarm-display :is(.board-feed, .filter-strip, .board-notice, .members-scroll, .swarm-task-panel, .graph-toolbar, .graph-stage-wrap) {
     padding-inline: 14px;

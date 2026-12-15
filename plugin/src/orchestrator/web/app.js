@@ -136,7 +136,7 @@
     globalEventSource: null,
 
     contextVersion: 0,
-    snapshotVersion: 0,
+    snapshotFlight: null,
     runListVersion: 0,
     loadState: 'idle',
     loadError: '',
@@ -163,6 +163,12 @@
     controlRequests: [],
     workspaces: [],
     messages: [],
+    boardConfirmedSeq: null,
+    boardBeforeSeq: null,
+    boardTotal: null,
+    boardFrame: null,
+    boardLoadingOlder: false,
+    boardJumpVersion: 0,
     boardSnapshotHasTail: false,
     boardNewCount: 0,
     snapshotSyncError: '',
@@ -331,6 +337,7 @@
     boardNotice: document.getElementById('boardNotice'),
     mentionFilterSelect: document.getElementById('mentionFilterSelect'),
     boardSearchInput: document.getElementById('boardSearchInput'),
+    boardOlderBtn: document.getElementById('boardOlderBtn'),
     jumpLatestBtn: document.getElementById('jumpLatestBtn'),
     autoScrollToggle: document.getElementById('autoScrollToggle'),
     boardShowWorkflowLabel: document.getElementById('boardShowWorkflowLabel'),
@@ -1704,6 +1711,7 @@
 
   function clearRunState() {
     state.contextVersion += 1;
+    state.snapshotFlight = null;
     state.loadState = 'idle';
     state.loadError = '';
     state.sending = false;
@@ -1734,6 +1742,13 @@
     state.controlRequests = [];
     state.workspaces = [];
     state.messages = [];
+    state.boardConfirmedSeq = null;
+    state.boardBeforeSeq = null;
+    state.boardTotal = null;
+    state.boardFrame = null;
+    state.boardLoadingOlder = false;
+    state.boardJumpVersion += 1;
+    el.boardNotice.textContent = '';
     state.boardSnapshotHasTail = false;
     state.boardNewCount = 0;
     state.snapshotSyncError = '';
@@ -1749,7 +1764,6 @@
       state.mentionFilter = '';
       state.searchQuery = '';
       el.boardSearchInput.value = '';
-      el.boardNotice.textContent = '';
     }
     updateTopRunControls();
     renderAll();
@@ -1778,19 +1792,71 @@
   }
 
 
-  async function refreshSnapshot(runId) {
-    if (!runId) return false;
-    const version = state.contextVersion;
-    const request = ++state.snapshotVersion;
+  function refreshSnapshot(runId) {
+    if (!runId || runId !== state.selectedRunId) return Promise.resolve(false);
+    if (state.snapshotFlight) {
+      state.snapshotFlight.pending = true;
+      return state.snapshotFlight.promise;
+    }
+    const flight = { pending: false };
+    state.snapshotFlight = flight;
+    flight.promise = (async () => {
+      try {
+        let ok;
+        do {
+          flight.pending = false;
+          ok = await loadSnapshot(runId, state.contextVersion);
+        } while (state.snapshotFlight === flight && flight.pending);
+        return ok;
+      } finally {
+        if (state.snapshotFlight === flight) state.snapshotFlight = null;
+      }
+    })();
+    return flight.promise;
+  }
+
+  function checkMessagePage(result, runId, direction, after, through) {
+    const { messages, message_page: page } = result;
+    if ((result.run_id ?? result.run?.id) !== runId || !Array.isArray(messages) || messages.length > 100 ||
+        page?.direction !== direction || typeof page.has_more !== 'boolean' || (page.has_more && !messages.length) ||
+        page.first_seq !== (messages[0]?.seq ?? null) || page.last_seq !== (messages.at(-1)?.seq ?? null)) {
+      throw new Error('消息页范围或运行标识不一致');
+    }
+    for (const msg of messages) {
+      if (msg.run_id !== runId || !Number.isSafeInteger(msg.seq) || msg.seq <= after || msg.seq > through) {
+        throw new Error('消息顺序、范围或所属运行不一致');
+      }
+      after = msg.seq;
+    }
+    return after;
+  }
+
+  async function loadSnapshot(runId, version) {
+    const base = `/api/runs/${encodeURIComponent(runId)}`;
     let snap;
     try {
-      snap = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/snapshot`);
-      if (version !== state.contextVersion || request !== state.snapshotVersion) return false;
+      const since = state.boardConfirmedSeq;
+      snap = await apiRequest(base + '/snapshot' + (since === null ? '' : `?since_seq=${since}`));
+      if (version !== state.contextVersion) return false;
       const mode = state.run?.mode || (state.allModes ? state.runs.find((r) => r.id === runId)?.mode || null : PAGE_MODE);
       validateRunContext(snap.run, runId, state.selectedProjectId, mode);
+      if (snap.message_page || since !== null) {
+        // Only a complete HTTP range advances the cursor. SSE can arrive ahead of a missing page.
+        const upper = snap.latest_seq;
+        if (!Number.isSafeInteger(upper) || upper < (since ?? 0)) throw new Error('消息上界无效或已回退');
+        let last = checkMessagePage(snap, runId, since === null ? 'older' : 'newer', since ?? 0, upper);
+        let page = snap;
+        while (since !== null && page.message_page.has_more) {
+          page = await apiRequest(`${base}/messages?since_seq=${last}&through_seq=${upper}`);
+          if (version !== state.contextVersion) return false;
+          last = checkMessagePage(page, runId, 'newer', last, upper);
+          snap.messages.push(...page.messages);
+        }
+        if (last !== upper) throw new Error(`消息补读不完整：已取得 #${last}，预期至 #${upper}`);
+      }
     } catch (err) {
-      if (version !== state.contextVersion || request !== state.snapshotVersion) return false;
-      if (isSwarmDashboard() && state.loadState === 'ready') {
+      if (version !== state.contextVersion) return false;
+      if (state.loadState === 'ready') {
         state.snapshotSyncError = err.message;
         updateTopRunControls();
         return false;
@@ -1810,6 +1876,17 @@
     return true;
   }
 
+  function mergeBoardMessages(messages, runId, keepExisting = true) {
+    const bySeq = new Map(keepExisting ? state.messages.map((msg) => [Number(msg.seq), msg]) : []);
+    const previous = bySeq.size;
+    for (const msg of messages) {
+      if (!msg || (msg.run_id != null && msg.run_id !== runId)) continue;
+      const seq = Number(msg.seq);
+      if (Number.isSafeInteger(seq) && seq > 0) bySeq.set(seq, msg);
+    }
+    state.messages = Array.from(bySeq.values()).sort((a, b) => Number(a.seq) - Number(b.seq));
+    return bySeq.size - previous;
+  }
 
   function applySnapshot(snap) {
     let run = snap.run;
@@ -1855,21 +1932,21 @@
     const rawMessages = Array.isArray(snap.messages)
       ? snap.messages
       : (Array.isArray(snap.board_messages) ? snap.board_messages : []);
-    const sameBoard = isSwarmDashboard() && state.loadState === 'ready' && String(state.selectedRunId) === String(run.id);
-    const bySeq = new Map(sameBoard ? state.messages.map((msg) => [Number(msg.seq), msg]) : []);
-    let snapshotEnd = 0;
-    let added = 0;
-    for (const msg of rawMessages) {
-      if (!msg || (msg.run_id != null && String(msg.run_id) !== String(run.id))) continue;
-      const seq = Number(msg.seq);
-      if (!Number.isSafeInteger(seq) || seq < 1) continue;
-      snapshotEnd = Math.max(snapshotEnd, seq);
-      if (!bySeq.has(seq)) added += 1;
-      bySeq.set(seq, msg);
+    const sameBoard = state.loadState === 'ready' && state.selectedRunId === run.id;
+    // The global stream can deliver messages before a newly selected run finishes its first fetch.
+    const added = mergeBoardMessages(rawMessages, run.id, state.selectedRunId === run.id);
+    if (sameBoard && isSwarmDashboard()) state.boardNewCount += added;
+    if (snap.message_page) {
+      if (snap.message_page.direction === 'older') {
+        state.boardBeforeSeq = snap.message_page.has_more ? snap.message_page.first_seq : null;
+      }
+      state.boardConfirmedSeq = snap.latest_seq;
+      state.boardTotal = snap.message_count + state.messages.filter(m => m.seq > snap.latest_seq).length;
+      state.boardSnapshotHasTail = state.boardBeforeSeq !== null;
+    } else {
+      // Snapshots predating pagination can identify a truncated response but cannot certify a cursor.
+      state.boardSnapshotHasTail = Number(snap.latest_seq) > Number(rawMessages.at(-1)?.seq ?? 0);
     }
-    state.boardSnapshotHasTail = Number(snap.latest_seq) > snapshotEnd;
-    if (sameBoard) state.boardNewCount += added;
-    state.messages = Array.from(bySeq.values()).sort((a, b) => Number(a.seq) - Number(b.seq));
 
     const chSet = new Set(['main', 'human']);
     if (Array.isArray(snap.channels)) {
@@ -2098,7 +2175,8 @@
       const wasReconnect = state.sseHadError;
       state.sseHadError = false;
       setSseBadge('connected', '实时流');
-      if (wasReconnect) {
+      // Initial subscription also has a gap between the HTTP snapshot and the open socket.
+      if (wasReconnect || state.boardConfirmedSeq !== null) {
         refreshSnapshot(runId, { silent: true });
       }
     };
@@ -2118,14 +2196,17 @@
 
   function attachRunEvents(es, currentRunId, refreshCatalog = null) {
     const handleEvent = (eventType, rawData) => {
-      if (refreshCatalog && ['run_updated', 'session_updated', 'workspace_updated', 'codex_catalog_updated'].includes(eventType)) {
+      const payload = safeJsonParse(rawData, null);
+      if (!payload || typeof payload !== 'object') return;
+      const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
+      const runId = currentRunId();
+      // A global subscription may lose this run's event while receiving an unrelated event.
+      if (data.resync_required && runId) void refreshSnapshot(runId);
+      if (refreshCatalog && (data.resync_required || ['run_updated', 'session_updated', 'workspace_updated', 'codex_catalog_updated'].includes(eventType))) {
         void refreshCatalog();
       }
       if (eventType === 'storage_updated') {
-        const parsedStorage = safeJsonParse(rawData, null);
-        const storageData = parsedStorage && typeof parsedStorage === 'object'
-          ? (parsedStorage.data && typeof parsedStorage.data === 'object' ? parsedStorage.data : parsedStorage)
-          : null;
+        const storageData = data;
         const prunedNote = describePrunedUpgradeBackups(storageData?.pruned_upgrade_backups);
         if (prunedNote) {
           showToast('已删除过期的升级备份', prunedNote, 'warning', 8000);
@@ -2143,13 +2224,13 @@
       if (eventType === 'workspace_updated' && state.storageModalOpen) {
         void loadStorageReport({ silent: true });
       }
-      const runId = currentRunId();
       if (!runId) return;
-      const payload = safeJsonParse(rawData, null);
-      if (!payload || typeof payload !== 'object') return;
-      const data = payload.data && typeof payload.data === 'object' ? payload.data : payload;
       const eventRunId = data.run_id || data.run?.id;
       if ((refreshCatalog || eventRunId) && String(eventRunId) !== String(runId)) return;
+      if (state.snapshotFlight && ['worker_updated', 'worker_control_updated', 'workspace_updated',
+          'run_updated', 'task_packet_updated'].includes(eventType)) {
+        state.snapshotFlight.pending = true;
+      }
 
       switch (eventType) {
         case 'board_message':
@@ -2177,7 +2258,7 @@
         case 'inbox_updated':
         case 'native_action_updated':
         case 'session_updated':
-          refreshSnapshot(runId, { silent: true });
+          if (!data.resync_required) void refreshSnapshot(runId);
           break;
         case 'stall_hint':
           handleStallHint(data, runId);
@@ -2225,28 +2306,40 @@
     const seqNum = Number(msg.seq);
     if (!Number.isSafeInteger(seqNum) || seqNum < 1) return;
     if (msg.run_id != null && String(msg.run_id) !== String(state.selectedRunId ?? state.run?.id)) return;
-    const idx = state.messages.findIndex((m) => Number(m.seq) === seqNum);
+    const tail = seqNum > Number(state.messages.at(-1)?.seq ?? 0);
+    const idx = tail ? -1 : state.messages.findIndex((m) => Number(m.seq) === seqNum);
     if (idx >= 0) {
       state.messages[idx] = msg;
     } else {
       state.messages.push(msg);
-      state.messages.sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (!tail) state.messages.sort((a, b) => Number(a.seq) - Number(b.seq));
+      if (state.boardTotal !== null && seqNum > state.boardConfirmedSeq) state.boardTotal += 1;
       if (isSwarmDashboard()) state.boardNewCount += 1;
     }
 
+    // SSE bursts may fill the subscription queue in one paint interval.
+    const frame = state.boardFrame ?? { append: 0, changedChannels: false, added: false };
     const ch = normalizeChannel(msg.channel);
     if (!state.channels.has(ch)) {
       state.channels.add(ch);
-      renderChannelControls();
-    } else {
-      renderChannelTabsOnly();
+      frame.changedChannels = true;
     }
-    renderMentionFilterOptions();
-    renderBoardFeed({ isLiveAppend: idx < 0 });
-    renderTabCounts();
-    renderOverview();
-    if (isSwarmDashboard() && state.activeTab === 'members') renderWorkers();
-    renderRelationshipTab();
+    if (idx < 0) frame.added = true;
+    frame.append = tail && frame.append !== null ? frame.append + 1 : null;
+    if (state.boardFrame) return;
+    state.boardFrame = frame;
+    requestAnimationFrame(() => {
+      if (state.boardFrame !== frame) return;
+      state.boardFrame = null;
+      if (frame.changedChannels) renderChannelControls();
+      else renderChannelTabsOnly();
+      renderMentionFilterOptions();
+      renderBoardFeed({ isLiveAppend: frame.added, appendCount: frame.append });
+      renderTabCounts();
+      renderOverview();
+      if (isSwarmDashboard() && state.activeTab === 'members') renderWorkers();
+      renderRelationshipTab();
+    });
   }
 
   const WORKER_MODEL_PRESERVED_FIELDS = [
@@ -2497,13 +2590,11 @@
     }
     if (mounted) {
       el.toggleSidebarBtn.setAttribute('aria-label', '项目与会话');
-      if (el.boardSearchInput) el.boardSearchInput.placeholder = '搜索';
       syncSwarmBoardFiltersUI();
       syncSwarmDisplay();
       renderStorageBadge();
     } else {
       el.toggleSidebarBtn.removeAttribute('aria-label');
-      if (el.boardSearchInput) el.boardSearchInput.placeholder = '搜索 #seq、成员或正文...';
       el.contextSidebar.inert = false;
       el.humanComposerDock.inert = false;
       el.dashboardShell.classList.remove(
@@ -3900,7 +3991,7 @@
   }
 
   function renderTabCounts() {
-    el.tabBoardCount.textContent = String(state.messages.length);
+    el.tabBoardCount.textContent = String(state.boardTotal ?? state.messages.length);
     el.tabMembersCount.textContent = String(state.workers.length);
   }
 
@@ -4973,7 +5064,7 @@
         </div>
         <div class="kpi-card">
           <div class="kpi-label"><span>协作消息与验收</span><span class="chip-tag tint-cyan">实时板</span></div>
-          <div class="kpi-value">${state.messages.length} 条动态</div>
+          <div class="kpi-value">${state.boardTotal ?? state.messages.length} 条动态</div>
           <div class="kpi-sub">已记录验收 ${verificationsCount} 次</div>
         </div>
       </div>`;
@@ -5327,7 +5418,7 @@
               <span class="ag-progress-icon ${progressIconClass}">${progressIconSvg}</span>
               ${business.length
                 ? `<span><strong class="ag-progress-count tabular">${done} / ${business.length}</strong> 项任务已完成</span>`
-                : `<span><strong>${escapeHtml(labelRunStatus(run.status))}</strong> · ${state.workers.length} 名成员 · ${state.messages.length} 条消息</span>`}
+                : `<span><strong>${escapeHtml(labelRunStatus(run.status))}</strong> · ${state.workers.length} 名成员 · ${state.boardTotal ?? state.messages.length} 条消息</span>`}
               ${business.length ? `<span>· <strong>${escapeHtml(closed)}</strong></span>` : ''}
               ${gate
                 ? `<button type="button" class="ag-progress-gate-btn${gate.state === 'done' ? ' is-pass' : ''}" data-swarm-step="${escapeHtml(gate.id)}">${escapeHtml(integration)}</button>`
@@ -5501,7 +5592,7 @@
         ${state.sessionSubagents.length ? `<details class="retired-members unregistered-subagents-wrap" data-overview-detail="session-subagents" ${state.overviewExpanded.has('session-subagents') ? 'open' : ''}><summary>主会话未登记原生子代理（${state.sessionSubagents.length}）</summary>${renderSubagentTree(state.sessionSubagents, true)}</details>` : ''}
       </section>
       <section class="overview-section">
-        <div class="overview-section-heading"><h2>最近动态</h2><button type="button" class="btn btn-accent btn-xs" data-view="board">查看全部 ${state.messages.length} 条日志</button></div>
+        <div class="overview-section-heading"><h2>最近动态</h2><button type="button" class="btn btn-accent btn-xs" data-view="board">查看全部 ${state.boardTotal ?? state.messages.length} 条日志</button></div>
         <p class="overview-footnote">最近 ${recent.length} 条公告，按发布时间倒序。点击查看全文。</p>
         <div class="overview-updates">${recent.length ? recent.map((msg) => `<button type="button" class="overview-update" data-open-seq="${escapeHtml(msg.seq)}"><span>${escapeHtml(messageSummary(msg))}</span><small>${escapeHtml(labelRole(inferSenderRole(msg)))} · @${escapeHtml(msg.sender)} · #${escapeHtml(msg.seq)} · ${escapeHtml(formatLocalTime(msg.created_at))}</small></button>`).join('') : '<p class="muted-caption">尚无协作动态。</p>'}</div>
       </section>
@@ -5521,7 +5612,49 @@
   }
 
 
+  async function loadOlderMessages() {
+    const before = state.boardBeforeSeq;
+    if (before === null || state.boardLoadingOlder) return;
+    const version = state.contextVersion;
+    const runId = state.selectedRunId;
+    state.boardLoadingOlder = true;
+    el.boardOlderBtn.disabled = true;
+    try {
+      const page = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/messages?before_seq=${before}`);
+      if (version !== state.contextVersion) return;
+      checkMessagePage(page, runId, 'older', 0, before - 1);
+      // The notice and filter controls can wrap; the feed's height delta is not a stable anchor.
+      const top = el.boardFeed.getBoundingClientRect().top;
+      const anchor = Array.from(el.boardFeed.querySelectorAll('article[data-seq]'))
+        .find(row => row.getBoundingClientRect().bottom > top);
+      const anchorTop = anchor?.getBoundingClientRect().top;
+      const added = mergeBoardMessages(page.messages, runId);
+      state.boardBeforeSeq = page.message_page.has_more ? page.message_page.first_seq : null;
+      state.boardSnapshotHasTail = state.boardBeforeSeq !== null;
+      renderChannelTabsOnly();
+      renderMentionFilterOptions();
+      renderBoardFeed({ preserveScroll: true });
+      renderRelationshipTab();
+      el.boardNotice.textContent = `已加载 ${added} 条更早消息${state.boardSnapshotHasTail ? '' : '，已到最早一条'}。`;
+      if (anchor) {
+        const row = el.boardFeed.querySelector(`article[data-seq="${anchor.dataset.seq}"]`);
+        el.boardFeed.scrollTop += row.getBoundingClientRect().top - anchorTop;
+      } else {
+        el.boardFeed.scrollTop = 0;
+      }
+    } catch (err) {
+      if (version === state.contextVersion) el.boardNotice.textContent = `历史加载失败：${err.message}`;
+    } finally {
+      if (version === state.contextVersion) {
+        state.boardLoadingOlder = false;
+        el.boardOlderBtn.disabled = false;
+      }
+    }
+  }
+
   function renderBoardFeed(opts = {}) {
+    el.boardOlderBtn.classList.toggle('hidden', state.boardBeforeSeq === null);
+    el.boardOlderBtn.disabled = state.boardLoadingOlder;
     const swarm = isSwarmDashboard();
     if (swarm) {
       if (el.boardShowWorkflowToggle) el.boardShowWorkflowToggle.checked = state.boardShowWorkflow;
@@ -5537,10 +5670,11 @@
       ? state.messages.filter(isWorkflowSystemMessage).length
       : 0;
 
-    if (swarm || filtered.length !== state.messages.length) {
-      el.boardStatsSubtitle.textContent = swarm
-        ? `显示 ${filtered.length} / 已加载 ${state.messages.length} 条${hiddenWorkflowCount ? `（已隐藏 ${hiddenWorkflowCount} 条系统日志）` : ''}${state.boardSnapshotHasTail ? ' · 另有未加载历史' : ''}`
-        : `显示 ${filtered.length} / ${state.messages.length} 条`;
+    if (swarm || state.boardSnapshotHasTail || filtered.length !== state.messages.length) {
+      const total = state.boardTotal === null ? '' : ` / 共 ${state.boardTotal} 条`;
+      el.boardStatsSubtitle.textContent = `显示 ${filtered.length} / 已加载 ${state.messages.length} 条${total}` +
+        (hiddenWorkflowCount ? `（已隐藏 ${hiddenWorkflowCount} 条系统日志）` : '') +
+        (state.boardSnapshotHasTail ? ' · 另有未加载历史' : '');
       el.boardStatsSubtitle.classList.remove('hidden');
     } else {
       el.boardStatsSubtitle.classList.add('hidden');
@@ -5568,7 +5702,11 @@
     }
 
     let nextTurn = 0;
-    el.boardFeed.innerHTML = filtered
+    const existing = el.boardFeed.childElementCount;
+    const append = opts.appendCount > 0 && !turns.length && existing > 0 &&
+      existing + opts.appendCount === filtered.length &&
+      el.boardFeed.lastElementChild.dataset.seq === String(filtered[existing - 1].seq);
+    const html = (append ? filtered.slice(existing) : filtered)
       .map((msg) => {
         const messageTime = parseTimestampMs(msg.created_at);
         let dividers = '';
@@ -5667,6 +5805,8 @@
         `;
       })
       .join('') + turns.slice(nextTurn).map((turn, offset) => renderTurn(turn, nextTurn + offset)).join('');
+    if (append) el.boardFeed.insertAdjacentHTML('beforeend', html);
+    else el.boardFeed.innerHTML = html;
 
     if (swarm) {
       const row = sequence ? el.boardFeed.querySelector(`[data-seq="${CSS.escape(sequence)}"]`) : null;
@@ -5686,6 +5826,8 @@
         else el.boardFeed.scrollTop = scrollTop;
       }
       renderBoardNewCount();
+    } else if (opts.preserveScroll) {
+      el.boardFeed.scrollTop = scrollTop;
     } else if (state.autoScroll && (wasNearBottom || !opts.isLiveAppend)) {
       scrollFeedToBottom();
     } else if (opts.isLiveAppend && !wasNearBottom) {
@@ -5693,21 +5835,44 @@
     }
   }
 
-  function jumpToSeqRow(seq) {
-    const targetSeq = String(seq);
+  async function jumpToSeqRow(seq) {
+    const request = ++state.boardJumpVersion;
+    const target = Number(seq);
+    if (!Number.isSafeInteger(target) || target < 1) {
+      el.boardNotice.textContent = '请输入有效的正整数消息序号。';
+      return;
+    }
+    const targetSeq = String(target);
     const swarm = isSwarmDashboard();
-    const message = swarm ? state.messages.find((item) => String(item.seq) === targetSeq) : null;
+    let message = state.messages.find((item) => Number(item.seq) === target);
     switchTab('board');
-    if (swarm) {
-      if (!message) {
-        el.boardNotice.textContent = `当前运行的已加载消息中找不到 #${targetSeq}；未加载或属于其他运行的消息不会打开。`;
+    if (!message && state.boardConfirmedSeq !== null) {
+      const runId = state.selectedRunId;
+      try {
+        const result = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/messages?since_seq=${target - 1}&through_seq=${target}`);
+        if (request !== state.boardJumpVersion) return;
+        checkMessagePage(result, runId, 'newer', target - 1, target);
+        message = result.messages[0];
+        if (message) {
+          // A point lookup cannot move the contiguous history or reconnect boundary.
+          mergeBoardMessages(result.messages, runId);
+          renderChannelTabsOnly();
+          renderMentionFilterOptions();
+          renderRelationshipTab();
+        }
+      } catch (err) {
+        if (request === state.boardJumpVersion) el.boardNotice.textContent = `定位 #${targetSeq} 失败：${err.message}`;
         return;
       }
-      if (isWorkflowSystemMessage(message) && !state.boardShowWorkflow) {
-        state.boardShowWorkflow = true;
-        if (el.boardShowWorkflowToggle) el.boardShowWorkflowToggle.checked = true;
-      }
-      el.boardNotice.textContent = '';
+    }
+    if (!message) {
+      el.boardNotice.textContent = `当前运行中找不到 #${targetSeq}；不会打开其他运行的消息。`;
+      return;
+    }
+    el.boardNotice.textContent = '';
+    if (swarm && isWorkflowSystemMessage(message) && !state.boardShowWorkflow) {
+      state.boardShowWorkflow = true;
+      if (el.boardShowWorkflowToggle) el.boardShowWorkflowToggle.checked = true;
     }
     state.expandedMessages.add(targetSeq);
     renderBoardFeed({ preserveScroll: true });
@@ -5720,7 +5885,7 @@
       el.boardSearchInput.value = '';
       renderChannelTabsOnly();
       renderBoardFeed({ preserveScroll: true });
-      if (swarm) el.boardNotice.textContent = `已清除频道、@提及和关键词筛选，以定位 #${targetSeq}。`;
+      el.boardNotice.textContent = `已清除频道、@提及和关键词筛选，以定位 #${targetSeq}。`;
       row = el.boardFeed.querySelector(`[data-seq="${CSS.escape(targetSeq)}"]`);
     }
     if (row) {
@@ -9326,6 +9491,15 @@ ${situation}
     el.boardSearchInput.addEventListener('input', () => {
       state.searchQuery = el.boardSearchInput.value || '';
       renderBoardFeed();
+    });
+
+    el.boardOlderBtn.addEventListener('click', loadOlderMessages);
+    el.boardSearchInput.addEventListener('keydown', (event) => {
+      const match = /^#(\d+)$/.exec(el.boardSearchInput.value.trim());
+      if (event.key === 'Enter' && !event.isComposing && match) {
+        event.preventDefault();
+        void jumpToSeqRow(match[1]);
+      }
     });
 
     el.autoScrollToggle.addEventListener('change', () => {
