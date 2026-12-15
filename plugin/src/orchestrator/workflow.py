@@ -6,7 +6,8 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from orchestrator.artifacts import (
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.manifest_store import ManifestBlobError, is_ref as is_manifest_ref, same_manifest
 from orchestrator.admission import ownership_scopes, overlap, contains
-from orchestrator.workspace_mgr import WorkspaceManager
+from orchestrator.workspace_mgr import WorkspaceManager, watch_snapshot
 from orchestrator.native_actions import ACKED_NATIVE_FAILURE_SQL, PENDING_HUMAN_SQL, unresolved_native_failures
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
@@ -394,6 +395,45 @@ class WorkflowService:
     def __init__(self, db: Database):
         self.db = db
         self.workspaces = WorkspaceManager(db)
+        self._commit_reads: dict[str, dict] = {}
+
+    @contextmanager
+    def snapshot_transaction(
+        self, run_id: str, roots: Iterable[Path], *, steps: Iterable[dict] = (),
+    ) -> Iterator[tuple[sqlite3.Connection, WorkflowService]]:
+        """Hash local snapshots before taking the shared writer. Never share reads between phases."""
+        gate = WorkflowService(self.db)
+        with ExitStack() as stack:
+            stack.callback(gate._commit_reads.clear)
+            watched = {}
+            # Without a local subtree notification, retain the in-transaction content check.
+            for root in sorted(set(roots)):
+                if self.db.db_path.is_relative_to(root):
+                    continue
+                stack.enter_context(self.workspaces.snapshot_mutation_lock(run_id, root))
+                changed = stack.enter_context(watch_snapshot(root))
+                if changed is not None:
+                    watched[root] = changed
+                    gate._commit_reads[str(root)] = capture_content(root)
+
+            with self.db.transaction() as conn:
+                for step in steps:
+                    if gate.get_step(step['id']) != step:
+                        raise WorkflowConflictError(f"Step {step['id']} changed during snapshot inspection")
+                yield conn, gate
+                for root, changed in watched.items():
+                    # Ignored outputs may change too. Only a fresh SHA-256 comparison can clear the signal.
+                    if changed() and capture_content(root) != gate._commit_reads[str(root)]:
+                        raise WorkflowConflictError(f'Snapshot changed during commit: {root}')
+                # A rehash of the last root can take seconds. Check the earlier roots again too.
+                for root, changed in watched.items():
+                    if changed():
+                        raise WorkflowConflictError(f'Snapshot still changing during commit: {root}')
+
+    def _live_manifest(self, root: Path) -> dict:
+        if str(root) in self._commit_reads:
+            return self._commit_reads[str(root)]['manifest']
+        return capture_content(root)['manifest']
 
     def _decode(self, row: sqlite3.Row, *, expand: bool = True) -> dict[str, Any]:
         """Decode a step/artifact row; gate readers (expand=True) get every manifest reference as its dict."""
@@ -547,7 +587,7 @@ class WorkflowService:
                 'packet_version': step['packet_version'], 'contract_revision': step['contract_revision'],
                 'execution_kind': step['checkpoint'].get('execution_kind', 'native'),
                 'dependencies': dependencies, 'allowed_scopes': scopes,
-                'source_root': str(source_root), 'base_manifest': capture_content(source_root)['manifest'],
+                'source_root': str(source_root), 'base_manifest': self._live_manifest(source_root),
                 'prior_merge_ids': sorted(merge['merge_id'] for current in self._steps(step['run_id'])
                     for merge in current['checkpoint'].get('merge_history', []))}
         else:
@@ -589,7 +629,7 @@ class WorkflowService:
             if merge['proof']['mode'] == 'snapshot' and merge['proof']['target_manifest'] != after:
                 raise WorkflowConflictError('Merge proof does not certify its recorded target')
             current = after
-        if capture_content(self._source_root(step))['manifest'] != current:
+        if self._live_manifest(self._source_root(step)) != current:
             raise WorkflowConflictError('Foreign changes or missing merge chain proof; reconciliation required')
         return current
 
@@ -1734,14 +1774,17 @@ class WorkflowService:
             result['manifest_digest'] = result['descriptor']['verification_manifest_digest']
         return result
 
-    @staticmethod
     def _recapture(
+        self,
         descriptor: dict,
         recaptures: dict | None = None,
         *,
         deadline: float | None = None,
     ) -> dict:
-        """recapture(); one read-only pass (advisory helpers, closeout precheck) shares a scan per root/scope/mode."""
+        """Share only an exact scope, either in a guarded commit or in a single read-only pass."""
+        if (descriptor['mode'] == 'snapshot' and descriptor['paths'] is None
+                and descriptor['root'] in self._commit_reads):
+            return {**self._commit_reads[descriptor['root']], 'baseline_digest': descriptor['baseline_digest']}
         if recaptures is None:
             return recapture(descriptor, deadline=deadline)
         paths = descriptor['paths']
@@ -1805,6 +1848,8 @@ class WorkflowService:
         if not isinstance(receipt_files, list) or not receipt_files or any(not isinstance(p, str) for p in receipt_files):
             raise ValueError('workflow3 requires receipt_files')
         manifest = self._frozen_manifest(artifact)
+        if self._commit_reads and recapture_fn is None:
+            recapture_fn = self._recapture
         paths = [artifact['descriptor']['verification_manifest_path']]
         for receipt in receipt_files:
             paths.extend(str(p) for p in validate_receipt(
@@ -2405,7 +2450,7 @@ class WorkflowService:
         self._bindings(step, dispatch=True)
         if step['state'] != 'ready_to_merge':
             raise WorkflowConflictError('Candidate is not ready to merge')
-        artifact = self._valid_verification(step, 'candidate')
+        artifact = self._valid_verification(step, 'candidate', recaptures={} if manifest is not None else None)
         descriptor = artifact['descriptor']
         if source_commit is not None and descriptor.get('source_commit') != source_commit:
             raise WorkflowConflictError('Fetched source commit is not the approved candidate')
@@ -2416,16 +2461,17 @@ class WorkflowService:
     def begin_merge(self, step_id: str, checkpoint: dict) -> dict:
         with self.db.transaction():
             step = self.get_step(step_id)
-            self.require_candidate(step['workspace_id'])
             if not isinstance(checkpoint, dict) or not checkpoint.get('merge_id'):
                 raise ValueError('Merge checkpoint requires a unique merge_id')
+            self.require_candidate(step['workspace_id'], manifest=checkpoint.get('source_manifest'),
+                                   source_commit=checkpoint.get('source_commit'))
             data = step['checkpoint']
             if self.db.get_run(step['run_id'])['workflow_version'] in {4, 5}:
                 admission = data.get('admission')
                 if admission and admission['dependencies']:
                     self._admitted_manifest(step)
                 source_root = self._source_root(step)
-                checkpoint['observed_before_manifest'] = capture_content(source_root)['manifest']
+                checkpoint['observed_before_manifest'] = self._live_manifest(source_root)
                 if checkpoint['mode'] == 'snapshot':
                     before, after = checkpoint['observed_before_manifest'], checkpoint['desired_manifest']
                     if before != checkpoint['before_manifest']:
@@ -2457,7 +2503,7 @@ class WorkflowService:
             if self.db.get_run(step['run_id'])['workflow_version'] in {4, 5}:
                 before = checkpoint['merge']['observed_before_manifest']
                 root = self._source_root(step)
-                after = capture_content(root)['manifest']
+                after = self._live_manifest(root)
                 if proof['mode'] == 'snapshot' and proof['target_manifest'] != after:
                     raise WorkflowConflictError('Actual target changed after merge proof capture; reconciliation required')
                 if proof['mode'] == 'git_clone':

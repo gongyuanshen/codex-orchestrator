@@ -96,3 +96,72 @@ def test_late_file_survives_post_commit_cleanup_and_restart(env, tmp_path, monke
         assert restarted.get_run(args["run_id"])["status"] == "completed"
         assert not WorkspaceManager(restarted).workspace_gc_safety(wid)["safe_to_clean"]
         assert late.read_text(encoding="utf-8") == "keep this"
+
+
+def test_checkout_and_admission_must_be_the_same_tree(env, monkeypatch):
+    project, db, rpc = env
+    rid = rpc("run_create", mode="boost", title="Concurrent edit", project_root=str(project))["id"]
+    rpc("task_packet_save", run_id=rid, title="P", goal="G", file_ownership={"coder": ["app.py"]},
+        acceptance_criteria=["AC"])
+    original = WorkspaceManager.prepare_workspace_checkout
+
+    def edit(self, *args, **kw):
+        prepared = original(self, *args, **kw)
+        _rewrite(project / "other.txt")
+        return prepared
+
+    monkeypatch.setattr(WorkspaceManager, "prepare_workspace_checkout", edit)
+    with pytest.raises(WorkflowConflictError, match="Source changed"):
+        rpc("workflow_prepare_dispatch", run_id=rid, create_workspace=True, owner="coder", task_name="coder",
+            verifier="verifier", verifier_task_name="verifier", step_key="s", criteria=["AC"], instruction="work")
+    assert db.list_workspaces(run_id=rid) == []
+    assert WorkflowService(db)._steps(rid) == []
+    assert (project / "other.txt").read_bytes().startswith(b"!")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows local subtree notification path")
+def test_full_snapshot_workflow_does_not_hash_under_the_writer(env, tmp_path, monkeypatch):
+    from orchestrator import workspace_mgr
+
+    project, db, rpc = env
+    original = workspace_mgr._scan_snapshot_files
+    roots = []
+
+    def scan(root, **kw):
+        assert getattr(db._local, "tx_depth", 0) == 0, root
+        roots.append(root)
+        return original(root, **kw)
+
+    monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", scan)
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    roots.clear()
+    result = rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert not result["cleanup_warnings"] and len(result["cleaned_workspaces"]) == 2
+    # Final precheck and independent commit read; each checkout checked before and after commit.
+    assert roots.count(project) == 2
+    for wid in result["cleaned_workspaces"]:
+        assert roots.count(Path(db.get_workspace(wid)["path"])) == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows local subtree notification path")
+def test_checkout_change_during_gc_scan_prevents_removal(env, tmp_path, monkeypatch):
+    from orchestrator import workspace_mgr
+
+    _, db, rpc = env
+    steps, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    wid = steps[0]["workspace_id"]
+    checkout = Path(db.get_workspace(wid)["path"])
+    original = workspace_mgr._scan_snapshot_files
+
+    def add_after_walk(root, **kw):
+        files = original(root, **kw)
+        if root == checkout and db.get_run(args["run_id"])["status"] == "completed":
+            (root / "concurrent.txt").write_bytes(b"preserve")
+        return files
+
+    monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", add_after_walk)
+    result = rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert [warning["workspace_id"] for warning in result["cleanup_warnings"]] == [wid]
+    assert (checkout / "concurrent.txt").read_bytes() == b"preserve"

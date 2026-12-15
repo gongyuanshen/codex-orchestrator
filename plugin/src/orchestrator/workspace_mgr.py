@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
@@ -504,6 +505,39 @@ def _filter_snapshot_baseline(
     }
 
 
+@contextmanager
+def watch_snapshot(root: Path) -> Iterator[Callable[[], bool] | None]:
+    """Watch one local read window, not a persistent file cache or a substitute for hashing."""
+    if os.name != "nt":
+        yield None
+        return
+    import win32con
+    import win32event
+    import win32file
+
+    if win32file.GetDriveType(root.anchor) != win32file.DRIVE_FIXED:
+        yield None
+        return
+    flags = (win32con.FILE_NOTIFY_CHANGE_FILE_NAME | win32con.FILE_NOTIFY_CHANGE_DIR_NAME
+             | win32con.FILE_NOTIFY_CHANGE_ATTRIBUTES | win32con.FILE_NOTIFY_CHANGE_SIZE
+             | win32con.FILE_NOTIFY_CHANGE_LAST_WRITE)
+    identity = root.stat()
+    handle = win32file.FindFirstChangeNotification(str(root), True, flags)
+
+    def changed() -> bool:
+        if not os.path.samestat(identity, root.stat()):
+            raise WorkspaceConflictError(f"Snapshot directory replaced during inspection: {root}")
+        if win32event.WaitForSingleObject(handle, 0) == win32con.WAIT_TIMEOUT:
+            return False
+        win32file.FindNextChangeNotification(handle)
+        return True
+
+    try:
+        yield changed
+    finally:
+        win32file.FindCloseChangeNotification(handle)
+
+
 def _entry_is_alias(entry: os.DirEntry[str]) -> bool:
     if entry.is_symlink():
         return True
@@ -692,9 +726,15 @@ class WorkspaceManager:
 
     def _workspace_mutation_lock(self, ws: dict[str, Any], root: Path) -> threading.RLock:
         if ws["mode"] == "snapshot":
-            project = self.registered_project_root(ws["run_id"])
-            if root.is_relative_to(project):
-                root = project  # A parent snapshot and a slice can write the same physical file.
+            return self.snapshot_mutation_lock(ws["run_id"], root)
+        return self._project_lock(root)
+
+    def snapshot_mutation_lock(self, run_id: str, root: Path) -> threading.RLock:
+        # A parent snapshot and a slice can write the same physical file.
+        project = self.registered_project_root(run_id)
+        return self._project_lock(project if root.is_relative_to(project) else root)
+
+    def _project_lock(self, root: Path) -> threading.RLock:
         key = os.path.normcase(str(root.resolve()))
         with self._project_locks_guard:
             return self._project_locks.setdefault(key, threading.RLock())
@@ -1176,7 +1216,7 @@ class WorkspaceManager:
                 if entry.is_dir(follow_symlinks=False):
                     dst_file.mkdir()
                     continue
-                shutil.copy2(entry.path, dst_file)
+                shutil.copy2(Path(entry.path), dst_file)
                 copied_bytes += entry.stat(follow_symlinks=False).st_size
                 file_count += 1
                 if rel_posix not in ENV_FILENAMES:
@@ -1370,7 +1410,14 @@ class WorkspaceManager:
                 "porcelain_lines": raw_lines,
             }
 
-        return self._snapshot_status(ws, self._compare_snapshot(ws), include_root=include_root)
+        if include_root:
+            return self._snapshot_status(ws, self._compare_snapshot(ws))
+        # A file added in an already enumerated directory must not be swept by rmtree.
+        with watch_snapshot(ws_path) as changed:
+            status = self._snapshot_status(ws, self._compare_snapshot(ws), include_root=False)
+            if changed is not None and changed():
+                raise WorkspaceConflictError(f"Checkout changed during cleanup inspection: {ws_path}")
+            return status
 
     def _compare_snapshot(self, ws: dict[str, Any]) -> _SnapshotComparison:
         manifest = ws.get("snapshot_manifest") or {}
@@ -1817,11 +1864,15 @@ class WorkspaceManager:
                           "project_root": str(root), "source_manifest": approved,
                           "before_manifest": before, "desired_manifest": desired,
                           "operations": changes, "staging_dir": str(staging), "strategy": strategy}
-            with self.db.transaction():
+            guarded = self.db.get_run(ws["run_id"])["workflow_version"] == 5
+            # Staging is not authority: re-read both sides before persisting the apply checkpoint.
+            with service.snapshot_transaction(ws["run_id"], [source, root] if guarded else [], steps=[step]) as (_, gate):
+                if self._require_workspace(ws["id"]) != ws:
+                    raise WorkspaceConflictError("Workspace changed during merge preparation")
                 if "triignore" not in manifest:
                     # The merge may overwrite the last copy of the original rules in a legacy snapshot.
-                    self.db.update_workspace(ws["id"], snapshot_manifest={**manifest, "triignore": triignore.text})
-                service.begin_merge(step["id"], checkpoint)
+                    ws = self.db.update_workspace(ws["id"], snapshot_manifest={**manifest, "triignore": triignore.text})
+                pending = gate.begin_merge(step["id"], checkpoint)
             begun_merge = True
             for rel in changes:
                 target = self._merge_file(root, rel)
@@ -1839,10 +1890,13 @@ class WorkspaceManager:
                 raise WorkspaceConflictError("Snapshot target differs from approved merge result")
             proof = {"merge_id": merge_id, "mode": "snapshot", "project_root": str(root),
                      "source_manifest": approved, "target_manifest": desired}
-            with self.db.transaction():
+            # The post-apply proof is a separate phase; no pre-merge hash may certify the result.
+            with service.snapshot_transaction(ws["run_id"], [root] if guarded else [], steps=[pending]) as (_, gate):
+                if self._require_workspace(ws["id"]) != ws:
+                    raise WorkspaceConflictError("Workspace changed during merge apply")
                 self.db.update_workspace(ws["id"], status="merged", snapshot_manifest={
                     **ws["snapshot_manifest"], "files": approved, "triignore": triignore.text})
-                service.finish_merge(step["id"], proof)
+                gate.finish_merge(step["id"], proof)
             merge_finished = True
             return {"workspace_id": ws["id"], "mode": "snapshot", "merged": True,
                     "has_conflicts": False, "status": "merged", "target_branch": None,

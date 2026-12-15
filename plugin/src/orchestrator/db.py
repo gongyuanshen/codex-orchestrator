@@ -15,12 +15,15 @@ import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from orchestrator import codex_bridge
 from orchestrator import manifest_store as _ms
 from orchestrator.config import Settings, get_settings
 from orchestrator.manifest_store import ManifestStore
+
+if TYPE_CHECKING:
+    from orchestrator.workflow import WorkflowService
 
 SCHEMA_VERSION = 11
 
@@ -1504,6 +1507,7 @@ class Database:
         expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
         require_active: bool = False,
+        _completion_service: WorkflowService | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if status is not None and status not in VALID_RUN_STATUSES:
             raise ValueError(
@@ -1557,7 +1561,8 @@ class Database:
             if existing["status"] != "active" and new_status == "active":
                 raise WorkflowConflictError("Create a new continuation run instead of reopening a terminal workflow")
             if new_status == "completed":
-                WorkflowService(self).require_completion(run_id)
+                gate = WorkflowService(self) if _completion_service is None else _completion_service
+                gate.require_completion(run_id)
         elif new_status == "completed":
             from orchestrator.workflow import WorkflowService
             WorkflowService.require_resolved_native_failures(conn, run_id)
@@ -1700,6 +1705,7 @@ class Database:
         expected_pending_control_ids: list[str] | None = None,
         reason: str | None = None,
         require_active: bool = False,
+        _completion_service: WorkflowService | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         with self.transaction() as conn:
             return self._update_run_in_tx(
@@ -1714,6 +1720,7 @@ class Database:
                 expected_pending_control_ids=expected_pending_control_ids,
                 reason=reason,
                 require_active=require_active,
+                _completion_service=_completion_service,
             )
 
     def update_run(

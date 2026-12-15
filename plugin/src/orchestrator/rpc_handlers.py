@@ -2415,6 +2415,7 @@ class RpcDispatcher:
         precreated_ws_parent: Path | None = None
         precreated_parent_existed = True
         base_mode = str(args.get("workspace_base_mode") or "auto").strip()
+        packet_before_checkout = self.db.get_task_packet(run_id) if create_ws else None
         if create_ws:
             if base_mode not in {"auto", "git_clone", "git_worktree", "snapshot"}:
                 raise ValueError(f"Invalid workspace_base_mode: {base_mode!r}")
@@ -2491,12 +2492,22 @@ class RpcDispatcher:
                     raise ValueError(
                         f"Requested workspace_base_mode={base_mode!r}, but repository produced {actual_ws_mode!r}"
                     )
-            with self.db.transaction() as conn:
+            roots = []
+            if (prepared_ws is not None and prepared_ws.mode == "snapshot" and dispatch_action == "dispatch"
+                    and run_pre["workflow_version"] == 5):
+                # Open the newly populated directory before monitoring the parent: on Windows the
+                # first stat also publishes the checkout directory's pending last-write notification.
+                if not prepared_ws.ws_dir.is_dir() or _is_reparse_or_symlink(prepared_ws.ws_dir):
+                    raise WorkflowConflictError(f"Prepared checkout missing or aliased: {prepared_ws.ws_dir}")
+                roots.append(prepared_ws.source_root)
+            with self.workflow.snapshot_transaction(run_id, roots) as (conn, gate):
                 run = self.db.get_run(run_id)
                 if run is None:
                     raise NotFoundError(f"Run not found: {run_id}")
                 if run["status"] != "active":
                     raise WorkflowConflictError(f"Workflow run is not active: {run_id}")
+                if create_ws and self.db.get_task_packet(run_id) != packet_before_checkout:
+                    raise WorkflowConflictError("Task packet changed during workspace checkout")
                 if explicit_key is not None and conn.execute(
                     "SELECT 1 FROM inbox_messages WHERE run_id=? AND sender=? AND key=?",
                     (run_id, sender, explicit_key),
@@ -2808,13 +2819,15 @@ class RpcDispatcher:
                     )
 
                 if dispatch_action in {"dispatch", "start_rework"}:
-                    step = self.workflow.step_advance(
+                    step = gate.step_advance(
                         step["id"],
                         dispatch_action,
                         step["revision"],
                         evidence=args.get("advance_evidence"),
                         agent_id=args.get("advance_agent_id") or (target_agent_id if dispatch_action == "dispatch" else None),
                     )
+                    if roots and step["checkpoint"]["admission"]["base_manifest"] != prepared_ws.snapshot_manifest["files"]:
+                        raise WorkflowConflictError("Source changed during workspace checkout")
                 else:
                     # request_verify
                     if step["state"] == "ready_to_merge" and not step["workspace_id"]:
@@ -3530,10 +3543,19 @@ class RpcDispatcher:
         board_pointer: dict[str, Any] | None = None
         ack_msg_final: dict[str, Any] | None = None
         resolved_message_id = None
-        with self.db.transaction() as conn:
+        step_snap = self.workflow.get_step(step_id)
+        if step_snap["run_id"] != run_id:
+            raise WorkflowConflictError("Step does not belong to run_id")
+        artifact_snap = self.workflow._artifact(artifact_id)
+        if artifact_snap["step_id"] != step_id:
+            raise WorkflowConflictError("Verification artifact belongs to another delivery")
+        descriptor = artifact_snap["descriptor"]
+        roots = []
+        if (descriptor["mode"] == "snapshot" and descriptor["paths"] is None
+                and step_snap["state"] == f"{artifact_snap['scope']}_review"):
+            roots.append(Path(descriptor["root"]))
+        with self.workflow.snapshot_transaction(run_id, roots, steps=[step_snap]) as (conn, gate):
             step = self.workflow.get_step(step_id)
-            if step["run_id"] != run_id:
-                raise WorkflowConflictError("Step does not belong to run_id")
             run = self.db.get_run(run_id)
             if run is None or run["status"] != "active":
                 raise WorkflowConflictError("Run is not active")
@@ -3542,6 +3564,8 @@ class RpcDispatcher:
                 raise WorkflowConflictError("Only the bound independent verifier may execute workflow_verifier_turn")
 
             artifact = self.workflow._artifact(artifact_id)
+            if artifact != artifact_snap:
+                raise WorkflowConflictError("Verification artifact changed during snapshot inspection")
             if args.get("scope") is not None and str(args["scope"]).strip() != artifact["scope"]:
                 raise WorkflowConflictError(
                     f"Artifact {artifact_id} has scope {artifact['scope']!r}, expected {args['scope']!r}"
@@ -3577,7 +3601,7 @@ class RpcDispatcher:
                 challenge_evidence = str(
                     args.get("challenge_evidence") or args.get("summary") or f"Independent challenge for {step['step_key']}"
                 ).strip()
-                step = self.workflow.step_advance(
+                step = gate.step_advance(
                     step_id, "challenge", step["revision"],
                     agent_id=step["verifier_agent_id"],
                     evidence=challenge_evidence,
@@ -3595,7 +3619,7 @@ class RpcDispatcher:
             if not key or not str(key).strip():
                 key = f"{step_id}:{artifact_id}:{step['attempt']}:{verdict}:{step['contract_revision']}"
 
-            record = self.workflow.record(
+            record = gate.record(
                 step_id=step_id,
                 artifact_id=artifact_id,
                 verifier=verifier_name,
@@ -3714,7 +3738,7 @@ class RpcDispatcher:
                     )
                 if step["state"] == "ready_to_merge":
                     try:
-                        candidate = self.workflow._valid_verification(step, "candidate")
+                        candidate = self.workflow._valid_verification(step, "candidate", recaptures=recaptures)
                     except StaleVerificationEvidence as exc:
                         raise WorkflowConflictError(
                             f"Step {step['step_key']} ({step['id']}): {exc}; request_verify for a fresh integrated review"
@@ -3774,19 +3798,26 @@ class RpcDispatcher:
         advanced: list[str] = []
         board_pointer: dict[str, Any] | None = None
         raw_summary = args.get("summary")
-        with self.db.transaction():
-            self.workflow.require_settled_work(run_id)
+        # Never use precheck bytes as authority. Rehash after all checkout inspections, before BEGIN.
+        roots = [Path(root) for root, paths, mode in recaptures if paths is None and mode == "snapshot"]
+        with self.workflow.snapshot_transaction(run_id, roots, steps=steps_by_id.values()) as (_, gate):
+            gate.require_settled_work(run_id)
+            if (self.db.get_task_packet(run_id) != packet
+                    or {s["id"] for s in gate._steps_light(run_id)} != steps_by_id.keys()
+                    or self.db.list_workspaces(run_id=run_id, include_files=False) != workspaces):
+                raise WorkflowConflictError("Run changed during closeout inspection")
             for sid in ordered_ids:
-                step = self.workflow.get_step(sid)
+                step = gate.get_step(sid)
                 if step["state"] == "ready_to_merge":
-                    step = self.workflow.step_advance(sid, "begin_integrated_review", step["revision"])
+                    step = gate.step_advance(sid, "begin_integrated_review", step["revision"])
                 if step["state"] == "integrated_review":
-                    step = self.workflow.step_advance(sid, "complete", step["revision"])
+                    step = gate.step_advance(sid, "complete", step["revision"])
                     advanced.append(sid)
                 steps_by_id[sid] = step
             completed_run, update_effects = self.db.update_run_with_effects(
                 run_id,
                 status="completed",
+                _completion_service=gate,
             )
             if isinstance(raw_summary, str) and raw_summary.strip():
                 board_pointer = self.board.board_post(
