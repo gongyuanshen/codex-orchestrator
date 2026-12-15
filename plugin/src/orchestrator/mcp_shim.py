@@ -763,6 +763,42 @@ def _dispatch_recovery(arguments: dict[str, Any], outcome: str) -> dict[str, Any
     return result
 
 
+def _valid_closeout_result(arguments: dict[str, Any], result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    run = result.get("run")
+    run_id = arguments.get("run_id")
+    return (isinstance(run_id, str) and bool(run_id.strip()) and isinstance(run, dict)
+            and run.get("id") == run_id.strip() and run.get("status") == "completed"
+            and isinstance(result.get("cleaned_workspaces"), list)
+            and isinstance(result.get("cleanup_warnings"), list))
+
+
+def _closeout_recovery(arguments: dict[str, Any], outcome: str) -> dict[str, Any]:
+    # Run completion commits before checkout cleanup; neither state alone proves the other.
+    result: dict[str, Any] = {
+        "closeout_outcome": outcome,
+        "recovery_instructions": (
+            "Do not repeat workflow_closeout_run. Inspect the original run.status, resume_context, "
+            "workers and workspaces with board_status. Active does not prove rollback; "
+            "completed does not prove cleanup finished."
+        ),
+    }
+    run_id = arguments.get("run_id")
+    if isinstance(run_id, str) and run_id.strip():
+        result["recovery"] = {
+            "tool": "board_status",
+            "arguments": {"run_id": run_id.strip(), "compact": True, "include_workspaces": True},
+        }
+    return result
+
+
+_WRITE_RECEIPTS = {
+    "workflow_prepare_dispatch": (_valid_dispatch_result, _dispatch_recovery),
+    "workflow_closeout_run": (_valid_closeout_result, _closeout_recovery),
+}
+
+
 async def _forward_rpc(
     settings: Settings,
     tool_name: str,
@@ -776,21 +812,21 @@ async def _forward_rpc(
 
     url = f"{settings.base_url}/api/rpc"
     payload = {"tool": tool_name, "arguments": arguments}
-    is_dispatch = tool_name == "workflow_prepare_dispatch"
+    validate, recover = _WRITE_RECEIPTS.get(tool_name, (None, None))
     try:
         # Never replay an RPC: a missing response does not imply the write failed.
         resp = await client.post(url, json=payload)
     except BaseException as exc:
         invalidate_health_cache(settings)
         await _reset_pooled_client(settings, failed_client=client)
-        if is_dispatch and isinstance(
+        if recover is not None and isinstance(
             exc, (httpx.ReadTimeout, httpx.ReadError, httpx.WriteTimeout, httpx.WriteError, httpx.RemoteProtocolError),
         ):
-            logger.exception("RPC dispatch response unknown at %s", url)
+            logger.exception("RPC %s response unknown at %s", tool_name, url)
             return {
                 "ok": False,
                 "error": f"{tool_name} at {settings.base_url}: {type(exc).__name__}: {exc}",
-                **_dispatch_recovery(arguments, "unknown"),
+                **recover(arguments, "unknown"),
             }
         raise
 
@@ -808,17 +844,17 @@ async def _forward_rpc(
         await _reset_pooled_client(settings, failed_client=client)
 
     result = body.get("result")
-    malformed_dispatch_success = is_dispatch and resp.is_success and (
-        body.get("ok") is not True or not _valid_dispatch_result(arguments, result)
+    malformed_success = validate is not None and resp.is_success and (
+        body.get("ok") is not True or not validate(arguments, result)
     )
-    if resp.status_code >= 400 or not body.get("ok", False) or malformed_dispatch_success:
+    if resp.status_code >= 400 or not body.get("ok", False) or malformed_success:
         err_msg = body.get("detail") or body.get("error") or (
-            "Malformed workflow_prepare_dispatch success response" if malformed_dispatch_success
+            f"Malformed {tool_name} success response" if malformed_success
             else f"HTTP {resp.status_code}"
         )
         failure = {"ok": False, "error": str(err_msg), "status_code": resp.status_code}
-        if is_dispatch and (resp.status_code >= 500 or malformed_dispatch_success):
-            failure.update(_dispatch_recovery(arguments, "unknown"))
+        if recover is not None and (resp.status_code >= 500 or malformed_success):
+            failure.update(recover(arguments, "unknown"))
         return failure
     return {"ok": True, "result": result}
 
@@ -956,6 +992,11 @@ def create_mcp_server(settings: Settings | None = None) -> Server[Any]:
                     error_payload.update(_dispatch_recovery(recovery_args, "prepared"))
                 elif outcome.get("dispatch_outcome") == "unknown":
                     error_payload.update(_dispatch_recovery(arguments, "unknown"))
+            elif params.name == "workflow_closeout_run":
+                if not is_error:
+                    error_payload.update(_closeout_recovery(arguments, "completed"))
+                elif outcome.get("closeout_outcome") == "unknown":
+                    error_payload.update(_closeout_recovery(arguments, "unknown"))
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=json.dumps(error_payload))],
                 is_error=True,
