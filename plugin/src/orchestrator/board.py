@@ -613,39 +613,45 @@ class BoardService:
         cursors = self.db.list_read_cursors(run_id)
         latest_task_packet = self.db.get_task_packet(run_id)
 
+        latest_seq = max(ch["latest_seq"] for ch in channels_info)
+        # Count a mention once per message. Do not deserialize the whole board for every status poll.
         with self.db.read_connection() as conn:
-            msg_rows = conn.execute(
-                "SELECT seq, channel, mentions_json FROM board_messages WHERE run_id = ? ORDER BY seq ASC;",
-                (run_id,),
-            ).fetchall()
+            mentions = dict(conn.execute("""
+                SELECT j.value, COUNT(DISTINCT m.seq)
+                FROM board_messages m CROSS JOIN json_each(m.mentions_json) j
+                LEFT JOIN read_cursors a ON a.run_id=m.run_id AND a.reader_name=j.value AND a.channel=?
+                LEFT JOIN read_cursors c ON c.run_id=m.run_id AND c.reader_name=j.value AND c.channel=m.channel
+                WHERE m.run_id=? AND m.seq<=? AND m.mentions_json!='[]'
+                  AND m.seq>COALESCE(a.last_seq,0) AND m.seq>COALESCE(c.last_seq,0)
+                GROUP BY j.value
+            """, (ALL_CHANNELS_CURSOR, run_id, latest_seq)))
 
-        parsed_msgs: list[tuple[int, str, list[str]]] = [
-            (int(r["seq"]), str(r["channel"]), json.loads(r["mentions_json"] or "[]"))
-            for r in msg_rows
-        ]
-        latest_seq = parsed_msgs[-1][0] if parsed_msgs else 0
-        channel_names = [ch["channel"] for ch in channels_info]
+        # Most channels are either untouched or fully read. Only partial cursors need an index count.
+        partial: dict[tuple[str, int], int] = {}
 
         def _compute_reader_unread(target_reader: str) -> dict[str, Any]:
             all_cur = cursors.get((target_reader, ALL_CHANNELS_CURSOR), 0)
-            by_channel: dict[str, int] = {name: 0 for name in channel_names}
-            eff_by_channel: dict[str, int] = {
-                name: max(all_cur, cursors.get((target_reader, name), 0))
-                for name in channel_names
-            }
-            mentions_unread = 0
-            for seq, ch_name, mentions in parsed_msgs:
-                eff_cur = eff_by_channel.get(
-                    ch_name, max(all_cur, cursors.get((target_reader, ch_name), 0))
-                )
-                if seq > eff_cur:
-                    by_channel[ch_name] = by_channel.get(ch_name, 0) + 1
-                    if target_reader in mentions:
-                        mentions_unread += 1
+            by_channel: dict[str, int] = {}
+            for ch in channels_info:
+                name = ch["channel"]
+                cursor = max(all_cur, cursors.get((target_reader, name), 0))
+                if cursor == 0:
+                    by_channel[name] = ch["message_count"]
+                elif cursor >= ch["latest_seq"]:
+                    by_channel[name] = 0
+                else:
+                    key = name, cursor
+                    if key not in partial:
+                        with self.db.read_connection() as conn:
+                            partial[key] = conn.execute(
+                                "SELECT COUNT(*) FROM board_messages WHERE run_id=? AND channel=? AND seq>? AND seq<=?",
+                                (run_id, name, cursor, ch["latest_seq"]),
+                            ).fetchone()[0]
+                    by_channel[name] = partial[key]
             return {
                 "total": sum(by_channel.values()),
                 "by_channel": by_channel,
-                "mentions": mentions_unread,
+                "mentions": mentions.get(target_reader, 0),
             }
 
         ws_by_id = {ws["id"]: ws for ws in workspaces}

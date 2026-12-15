@@ -94,6 +94,37 @@ def test_exclusive_history_and_catchup_preserve_gaps_and_upper_bound(history):
     assert client.get("/api/runs/missing/messages?since_seq=0").status_code == 404
 
 
+def test_unread_across_all_and_per_channel_cursors_uses_real_sequences(history):
+    client, db, rid, other = history
+    seqs = _seed(db, rid, other, 347)
+    board = client.app.state.board
+    board.worker_register(rid, "second", role="coder", status="working")
+    db.set_read_cursor(rid, "reader", "__all__", seqs[117])
+    db.set_read_cursor(rid, "reader", "team", seqs[220])
+    db.set_read_cursor(rid, "second", "main", seqs[-1])
+    db.set_read_cursor(rid, "coordinator", "__all__", seqs[222])
+    with db.transaction() as conn:
+        conn.execute("""UPDATE board_messages SET mentions_json='["second","second","coordinator"]'
+                        WHERE run_id=? AND seq%7=0""", (rid,))
+    raw = db.query_board_messages(rid, limit=None)
+    cursors = db.list_read_cursors(rid)
+    for compact in (False, True):
+        summary = board.board_status(rid, compact=compact)
+        assert summary["latest_seq"] == seqs[-1]
+        for name in ("reader", "second", "coordinator"):
+            unread = [m for m in raw if m["seq"] > max(cursors.get((name, "__all__"), 0),
+                                                       cursors.get((name, m["channel"]), 0))]
+            by_channel = {ch: sum(m["channel"] == ch for m in unread) for ch in ("main", "team")}
+            if name == "coordinator":
+                assert summary["unread_by_channel"] == by_channel
+            else:
+                assert summary["unread_by_worker"][name] == {
+                    "mentions": sum(name in m["mentions"] for m in unread),
+                    "total": len(unread), "by_channel": by_channel,
+                }
+    assert db.list_read_cursors(rid) == cursors
+
+
 @pytest.mark.parametrize("fmt", ["md", "json"])
 @pytest.mark.parametrize("truncate", [False, True])
 def test_export_freezes_bound_and_never_serves_partial_success(history, monkeypatch, fmt, truncate):

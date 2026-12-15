@@ -566,7 +566,7 @@ def test_swarm_snapshot_message_cap_preserves_global_sequence_gaps_and_reader_cu
         first = app.state.board.board_post(rid, "alpha", "First @beta")["seq"]
         foreign = app.state.board.board_post(other, "other", "Other run only")["seq"]
         db.set_read_cursor(rid, "coordinator", last_seq=first)
-        # Bulk fixture rows exercise the real cap without paying for 10,000 separate write commits.
+        # Cross the former 10,000-row cap without paying for 10,000 separate write commits.
         with db.transaction() as conn:
             conn.executemany("INSERT INTO board_messages(run_id,sender,summary,created_at) VALUES (?,?,?,?)",
                              ((rid, "alpha", f"Message {n}", time.time()) for n in range(10000)))
@@ -574,11 +574,12 @@ def test_swarm_snapshot_message_cap_preserves_global_sequence_gaps_and_reader_cu
         assert response.status_code == 200, response.text
         data = response.json()
         loaded = data["messages"]
-        assert len(loaded) == 10000 and loaded[0]["seq"] == first
-        assert loaded[1]["seq"] == foreign + 1
+        assert len(loaded) == 100 and loaded[0]["summary"] == "Message 9900"
+        start = client.get(f"/api/runs/{rid}/messages?since_seq=0").json()["messages"]
+        assert start[0]["seq"] == first and start[1]["seq"] == foreign + 1
         assert all(message["run_id"] == rid for message in loaded)
-        assert loaded[-1]["summary"] == "Message 9998"
-        assert data["latest_seq"] > loaded[-1]["seq"]
+        assert loaded[-1]["summary"] == "Message 9999"
+        assert data["latest_seq"] == loaded[-1]["seq"]
         assert db.get_board_message(data["latest_seq"])["summary"] == "Message 9999"
         assert db.get_read_cursor(rid, "coordinator") == first
 
