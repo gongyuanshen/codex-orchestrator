@@ -534,9 +534,9 @@ def _filter_snapshot_baseline(
     }
 
 
-# Below this size a serial read costs less than Windows process startup on the benchmark tree.
+# Limit concurrent copy and hash work to large local Windows trees.
 _BATCH_MIN_FILES = 20_000
-_BATCH_READERS = 4
+_BATCH_WORKERS = 4
 _readers: ContextVar[Callable[[], Executor] | None] = ContextVar("snapshot_readers", default=None)
 
 
@@ -550,7 +550,7 @@ def snapshot_readers() -> Iterator[None]:
         @cache
         def pool() -> Executor:
             from concurrent.futures import ProcessPoolExecutor
-            return stack.enter_context(ProcessPoolExecutor(_BATCH_READERS))
+            return stack.enter_context(ProcessPoolExecutor(_BATCH_WORKERS))
 
         token = _readers.set(pool)
         try:
@@ -576,7 +576,7 @@ def _win32_hashes(root: Path, names: list[str]) -> Iterator[str]:
         for name in names:
             yield _win32_sha256(prefix + name.replace("/", os.sep))
         return
-    size = (len(names) + _BATCH_READERS - 1) // _BATCH_READERS
+    size = (len(names) + _BATCH_WORKERS - 1) // _BATCH_WORKERS
     pool = readers()
     jobs = [pool.submit(_win32_hash_batch, prefix, names[i:i + size]) for i in range(0, len(names), size)]
     for job in jobs:
@@ -697,6 +697,41 @@ def _estimate_snapshot_size(
             total_bytes += entry.stat(follow_symlinks=False).st_size
             file_count += 1
     return total_bytes, file_count
+
+
+def _copy_snapshot_files(
+    root: Path, checkout: Path, *, copy_env: bool, triignore: _TriIgnoreMatcher, estimated_files: int,
+) -> Iterator[tuple[str, int, str | None]]:
+    def files() -> Iterator[tuple[str, Path, Path]]:
+        for name, entry in _snapshot_entries(root, () if copy_env else ENV_FILENAMES, triignore):
+            dest = checkout / name
+            if entry.is_dir(follow_symlinks=False):
+                dest.mkdir()
+            else:
+                yield name, Path(entry.path), dest
+
+    def copy(item: tuple[str, Path, Path]) -> tuple[str, int, str | None]:
+        name, source, dest = item
+        # An enumerated file can turn into a link while its copy is still queued.
+        shutil.copy2(source, dest, follow_symlinks=False)
+        copied = dest.lstat()
+        if stat.S_ISLNK(copied.st_mode) or (
+            os.name == "nt" and copied.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise WorkspaceConflictError(f"File changed to an alias during checkout: {source}")
+        return name, copied.st_size, None if name in ENV_FILENAMES else _sha256_file(dest)
+
+    if os.name != "nt" or estimated_files < _BATCH_MIN_FILES or not (_fixed_drive(root) and _fixed_drive(checkout)):
+        yield from map(copy, files())
+        return
+
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import batched
+
+    # Bound queued paths and join every writer before the caller can roll back the checkout.
+    with ThreadPoolExecutor(_BATCH_WORKERS) as pool:
+        for batch in batched(files(), 256):
+            yield from pool.map(copy, batch)
 
 
 @dataclass(frozen=True)
@@ -1302,16 +1337,13 @@ class WorkspaceManager:
             copied_bytes = 0
             file_count = 0
 
-            for rel_posix, entry in _snapshot_entries(base_root, () if copy_env else ENV_FILENAMES, triignore):
-                dst_file = ws_dir / rel_posix
-                if entry.is_dir(follow_symlinks=False):
-                    dst_file.mkdir()
-                    continue
-                shutil.copy2(Path(entry.path), dst_file)
-                copied_bytes += entry.stat(follow_symlinks=False).st_size
+            for rel_posix, size, digest in _copy_snapshot_files(
+                base_root, ws_dir, copy_env=copy_env, triignore=triignore, estimated_files=estimated_files,
+            ):
+                copied_bytes += size
                 file_count += 1
-                if rel_posix not in ENV_FILENAMES:
-                    baseline_files[rel_posix] = _sha256_file(dst_file)
+                if digest is not None:
+                    baseline_files[rel_posix] = digest
 
             self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=False)
 

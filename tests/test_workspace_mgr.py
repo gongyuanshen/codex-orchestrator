@@ -186,6 +186,83 @@ def test_snapshot_sizing_copy_and_captures_agree_on_nested_scope(tmp_path):
             sum((root / name).stat().st_size for name in contents), len(contents))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows local snapshot copying")
+def test_batched_checkout_drains_failed_copies_before_rollback_and_retry(tmp_path, monkeypatch):
+    import threading
+    from orchestrator import workspace_mgr
+    from orchestrator.artifacts import capture_content
+
+    root = tmp_path / "project"
+    nested = root / "目录"
+    (nested / "empty").mkdir(parents=True)
+    (root / ".env").write_bytes(b"local")
+    for i in range(273):
+        (nested / str(i)).write_bytes(bytes([i % 256]) * i)
+    original = capture_content(root)["manifest"]
+    db, mgr, rid = _setup_mgr(tmp_path, root)
+    monkeypatch.setattr(workspace_mgr, "_BATCH_MIN_FILES", 5)
+    threads = set()
+    copy = workspace_mgr.shutil.copy2
+
+    def interrupted(src, dst, **kw):
+        threads.add(threading.current_thread())
+        if src == nested / "120":
+            raise PermissionError("copy interrupted")
+        return copy(src, dst, **kw)
+
+    with db:
+        with monkeypatch.context() as mp:
+            mp.setattr(workspace_mgr.shutil, "copy2", interrupted)
+            with pytest.raises(PermissionError, match="copy interrupted"):
+                mgr.workspace_create(rid, "author")
+        assert threads and not any(worker.is_alive() for worker in threads)
+        assert not (root / workspace_mgr.WORKSPACES_DIRNAME).exists()
+        assert db.list_workspaces(run_id=rid) == []
+        ws = mgr.workspace_create(rid, "author")
+        checkout = Path(ws["path"])
+        assert (checkout / ".env").read_bytes() == b"local"
+        assert (checkout / "目录/empty").is_dir()
+        assert ws["snapshot_manifest"]["file_count"] == 274
+        assert ws["copied_bytes"] == sum(range(273)) + 5
+        assert original == ws["snapshot_manifest"]["files"] == capture_content(checkout)["manifest"]
+        (checkout / "目录/1").write_bytes(b"changed")
+        assert capture_content(root)["manifest"] == original
+
+
+def test_checkout_rejects_source_replaced_by_link_after_enumeration(tmp_path, monkeypatch):
+    from orchestrator import workspace_mgr
+
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / ".env"
+    source.write_bytes(b"local")
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        if os.name == "nt" and exc.winerror == 1314:
+            pytest.skip("Windows symlink creation privilege required")
+        raise
+    db, mgr, rid = _setup_mgr(tmp_path, root)
+    monkeypatch.setattr(workspace_mgr, "_BATCH_MIN_FILES", 1)
+    copy = workspace_mgr.shutil.copy2
+
+    def swap(src, dst, **kw):
+        assert src == source
+        link.replace(src)
+        return copy(src, dst, **kw)
+
+    with db:
+        monkeypatch.setattr(workspace_mgr.shutil, "copy2", swap)
+        with pytest.raises(WorkspaceConflictError, match="alias"):
+            mgr.workspace_create(rid, "author")
+        assert not (root / workspace_mgr.WORKSPACES_DIRNAME).exists()
+        assert db.list_workspaces(run_id=rid) == []
+        assert outside.read_bytes() == b"outside"
+
+
 def test_unreadable_subtree_cannot_silently_look_clean(tmp_path, monkeypatch):
     from orchestrator.artifacts import capture_content
 
