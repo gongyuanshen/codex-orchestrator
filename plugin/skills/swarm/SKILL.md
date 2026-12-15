@@ -26,11 +26,11 @@ Workers never paste diffs, logs or long prose into replies. They submit with `wo
 ### 4. Incremental `#seq` loop & stall recovery
 
 1. Between `wait_agent(timeout_ms=30000)` stretches: `board_status(run_id, reader_name="coordinator", compact=True)` and `board_read(run_id, since_seq=last_seq, reader_name="coordinator", advance_cursor=True)`, handling human posts and watchdog alerts ([human-control](../reference/human-control.md)).
-2. **Stall & Silent-Exit Recovery**: inspect `workspace_status`, `workspace_diff` and `board_read`; get an actual native observation via `list_agents`/`wait_agent` (a heartbeat timeout is not evidence of death); wake an observed idle original worker on the SAME thread via `followup_task` (`send_message` if running), never replacing its identity or resetting its rework budget.
+2. **Stall & Silent-Exit Recovery**: inspect `workspace_diff(include_review=True)` and `board_read`; get an actual native observation via `list_agents`/`wait_agent` (a heartbeat timeout is not evidence of death); wake an observed idle original worker on the SAME thread via `followup_task` (`send_message` if running), never replacing its identity or resetting its rework budget.
 
 ### 5. Cross-verification, sequential merge & close
 
 1. On the first `#verify` handoff, spawn the verifier per Route A step 5 (`task_name="verifier_1"`, `fork_turns="none"`, omitting `model` and `reasoning_effort`; it runs `workflow_verifier_turn` prepare → verify → record) and reuse it via `followup_task` for all later handoffs, rework and integrated gates.
 2. On `VERDICT: FAIL`, route rework to the owning `swarm_worker` thread via `followup_task`.
-3. Run `workspace_status`/`workspace_diff`/`workspace_merge_preview` across verified workspaces as parallel calls, then `workspace_merge(workspace_id, strategy="merge")` sequentially.
+3. Run one `workspace_diff(workspace_id, include_review=True)` per verified workspace in parallel. Check status, diff, ownership and merge_preview, then `workspace_merge(workspace_id, strategy="merge")` sequentially.
 4. Integrated gate: `complete` each merged step (candidate PASS + merge proof), then `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier="verifier", verifier_task_name="verifier_1")` → one `scope="integrated"` review of the whole tree covering every criterion (per-step runs: each step's `scope="integrated"`), then `workflow_closeout_run(run_id)`; report leftovers.

@@ -246,16 +246,20 @@ def _append_git_exclude_entries(git_dir: Path, entries: list[str]) -> Path:
     return exclude_path
 
 
-def _read_text_lines_or_binary(path: Path) -> tuple[list[str] | None, bool]:
+def _read_text_lines_or_binary(path: Path, expected: str | None = None) -> tuple[list[str] | None, bool]:
     """Return (lines, is_binary) for unified diff generation."""
     # Scan with bounded memory before decoding; APK/build artifacts can be huge.
     with path.open("rb") as stream:
-        while chunk := stream.read(64 * 1024):
-            if b"\x00" in chunk:
-                # None denotes an absent file, not an existing binary file.
-                return [], True
+        binary = any(b"\x00" in chunk for chunk in iter(lambda: stream.read(64 * 1024), b""))
         stream.seek(0)
+        if binary:
+            # None denotes an absent file, not an existing binary file.
+            if expected is not None and hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                raise WorkspaceConflictError(f"File changed during snapshot diff: {path}")
+            return [], True
         raw = stream.read()
+    if expected is not None and hashlib.sha256(raw).hexdigest() != expected:
+        raise WorkspaceConflictError(f"File changed during snapshot diff: {path}")
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -580,6 +584,14 @@ def _estimate_snapshot_size(
                 continue
 
     return total_bytes, file_count
+
+
+@dataclass(frozen=True, slots=True)
+class _SnapshotComparison:
+    root: Path
+    baseline: dict[str, str]
+    files: dict[str, str]
+    root_files: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1381,18 +1393,21 @@ class WorkspaceManager:
                 "porcelain_lines": raw_lines,
             }
 
-        # Snapshot mode
+        return self._snapshot_status(ws, self._compare_snapshot(ws))
+
+    def _compare_snapshot(self, ws: dict[str, Any]) -> _SnapshotComparison:
         manifest = ws.get("snapshot_manifest") or {}
         project_root = self.workspace_source_root(ws)
         triignore = _snapshot_triignore(ws, project_root)
-        baseline: dict[str, str] = _filter_snapshot_baseline(
-            dict(manifest.get("files") or {}),
-            triignore=triignore,
-        )
-        exclude_env = frozenset(ENV_FILENAMES)
-        ws_files = _scan_snapshot_files(ws_path, exclude_root_files=exclude_env, triignore=triignore)
-        root_files = _scan_snapshot_files(project_root, exclude_root_files=exclude_env, triignore=triignore)
+        baseline = _filter_snapshot_baseline(manifest.get("files") or {}, triignore=triignore)
+        files = _scan_snapshot_files(Path(ws["path"]), exclude_root_files=ENV_FILENAMES, triignore=triignore)
+        root_files = _scan_snapshot_files(project_root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
+        return _SnapshotComparison(project_root, baseline, files, root_files)
 
+    @staticmethod
+    def _snapshot_status(ws: dict[str, Any], snapshot: _SnapshotComparison) -> dict[str, Any]:
+        workspace_id = ws["id"]
+        baseline, ws_files, root_files = snapshot.baseline, snapshot.files, snapshot.root_files
         added = sorted(p for p in ws_files if p not in baseline)
         deleted = sorted(p for p in baseline if p not in ws_files)
         modified = sorted(p for p in ws_files if p in baseline and ws_files[p] != baseline[p])
@@ -1434,16 +1449,17 @@ class WorkspaceManager:
             "porcelain_lines": porcelain_lines,
         }
 
-    def workspace_diff(self, workspace_id: str) -> dict[str, Any]:
-        """Return unified diff text and changed file list for a workspace."""
+    def workspace_diff(self, workspace_id: str, *, include_review: bool = False) -> dict[str, Any]:
+        """Optionally include status and merge preview from this same read, never a previous RPC."""
+        if type(include_review) is not bool:
+            raise ValueError("include_review must be a boolean")
         ws = self._require_workspace(workspace_id)
         ws_path = Path(ws["path"])
         if not ws_path.exists():
             raise FileNotFoundError(f"Workspace directory missing: {ws_path}")
 
-        status_info = self.workspace_status(workspace_id)
-
         if ws["mode"] == "git_clone":
+            status_info = self.workspace_status(workspace_id)
             base_ref = ws["base_commit"] or "HEAD"
             diff_proc = _run_git(
                 ws_path, "-c", "core.quotepath=false", "diff", "--no-color", base_ref, check=True
@@ -1487,7 +1503,7 @@ class WorkspaceManager:
                         chunks.append(chunk)
 
             diff_text = "".join(chunks)
-            return {
+            result = {
                 "workspace_id": workspace_id,
                 "mode": ws["mode"],
                 "branch_name": ws["branch_name"],
@@ -1499,61 +1515,43 @@ class WorkspaceManager:
                 "dirty": status_info["dirty"],
                 "summary": f"{len(files)} file(s) changed, {status_info['commits_ahead']} commit(s) ahead",
             }
+            if include_review:
+                result.update(status=status_info, merge_preview=self.workspace_merge_preview(workspace_id))
+            return result
 
-        # Snapshot mode diff
-        manifest = ws.get("snapshot_manifest") or {}
-        project_root = self.workspace_source_root(ws)
-        triignore = _snapshot_triignore(ws, project_root)
-        baseline: dict[str, str] = _filter_snapshot_baseline(
-            dict(manifest.get("files") or {}),
-            triignore=triignore,
-        )
-        exclude_env = frozenset(ENV_FILENAMES)
-        ws_files = _scan_snapshot_files(ws_path, exclude_root_files=exclude_env, triignore=triignore)
-        root_files = _scan_snapshot_files(project_root, exclude_root_files=exclude_env, triignore=triignore)
-
-        all_paths = sorted(set(baseline) | set(ws_files))
-        files = []
+        snapshot = self._compare_snapshot(ws)
+        status_info = self._snapshot_status(ws, snapshot)
+        files = status_info["changed_files"]
         file_statuses = []
         diff_chunks: list[str] = []
 
-        for rel_path in all_paths:
-            b_hash = baseline.get(rel_path)
-            w_hash = ws_files.get(rel_path)
-            if b_hash == w_hash:
-                continue
-
-            if b_hash is None:
-                code = "A"
-                w_lines, is_bin = _read_text_lines_or_binary(ws_path / rel_path)
-                chunk = _synthesize_unified_diff(rel_path, None, w_lines, is_binary=is_bin)
-            elif w_hash is None:
-                code = "D"
-                root_file = project_root / rel_path
-                if root_file.is_file():
-                    r_lines, is_bin = _read_text_lines_or_binary(root_file)
+        for rel_path in files:
+            b_hash = snapshot.baseline.get(rel_path)
+            w_hash = snapshot.files.get(rel_path)
+            r_hash = snapshot.root_files.get(rel_path)
+            w_lines = r_lines = None
+            w_bin = r_bin = False
+            if w_hash is not None:
+                w_lines, w_bin = _read_text_lines_or_binary(ws_path / rel_path, w_hash)
+            elif (ws_path / rel_path).is_file():
+                raise WorkspaceConflictError(f"File changed during snapshot diff: {rel_path}")
+            if b_hash is not None:
+                root_file = snapshot.root / rel_path
+                if r_hash is not None:
+                    r_lines, r_bin = _read_text_lines_or_binary(root_file, r_hash)
+                elif root_file.is_file():
+                    raise WorkspaceConflictError(f"File changed during snapshot diff: {root_file}")
                 else:
-                    r_lines, is_bin = [], False
-                chunk = _synthesize_unified_diff(rel_path, r_lines, None, is_binary=is_bin)
-            else:
-                code = "M"
-                w_lines, w_bin = _read_text_lines_or_binary(ws_path / rel_path)
-                root_file = project_root / rel_path
-                if root_file.is_file():
-                    r_lines, r_bin = _read_text_lines_or_binary(root_file)
-                else:
-                    r_lines, r_bin = [], False
-                is_bin = w_bin or r_bin
-                chunk = _synthesize_unified_diff(rel_path, r_lines, w_lines, is_binary=is_bin)
-                if root_files.get(rel_path) != b_hash:
-                    chunk = f"# Note: {rel_path} also modified in project root since snapshot\n" + chunk
-
-            files.append(rel_path)
+                    r_lines = []
+            code = "A" if b_hash is None else "D" if w_hash is None else "M"
+            chunk = _synthesize_unified_diff(rel_path, r_lines, w_lines, is_binary=w_bin or r_bin)
+            if code == "M" and r_hash != b_hash:
+                chunk = f"# Note: {rel_path} also modified in project root since snapshot\n" + chunk
             file_statuses.append({"path": rel_path, "status": code})
             if chunk:
                 diff_chunks.append(chunk)
 
-        return {
+        result = {
             "workspace_id": workspace_id,
             "mode": ws["mode"],
             "branch_name": None,
@@ -1565,6 +1563,9 @@ class WorkspaceManager:
             "dirty": status_info["dirty"],
             "summary": f"{len(files)} file(s) changed in snapshot",
         }
+        if include_review:
+            result.update(status=status_info, merge_preview=self._snapshot_preview(ws, snapshot, files))
+        return result
 
     def workspace_merge_preview(
         self,
@@ -1701,32 +1702,16 @@ class WorkspaceManager:
                     "summary": "; ".join(summary_parts),
                 }
 
-        # Snapshot mode 3-way preview
-        manifest = ws.get("snapshot_manifest") or {}
-        project_root = self.workspace_source_root(ws)
-        triignore = _snapshot_triignore(ws, project_root)
-        baseline: dict[str, str] = _filter_snapshot_baseline(
-            dict(manifest.get("files") or {}),
-            triignore=triignore,
-        )
-        exclude_env = frozenset(ENV_FILENAMES)
-        ws_files = _scan_snapshot_files(ws_path, exclude_root_files=exclude_env, triignore=triignore)
-        root_files = _scan_snapshot_files(project_root, exclude_root_files=exclude_env, triignore=triignore)
+        snapshot = self._compare_snapshot(ws)
+        changed = self._snapshot_status(ws, snapshot)["changed_files"]
+        return self._snapshot_preview(ws, snapshot, changed)
 
-        all_paths = sorted(set(baseline) | set(ws_files) | set(root_files))
-        files_changed: list[str] = []
-        conflict_files: list[str] = []
-
-        for rel_path in all_paths:
-            b = baseline.get(rel_path)
-            w = ws_files.get(rel_path)
-            r = root_files.get(rel_path)
-            if w == b:
-                continue
-            files_changed.append(rel_path)
-            if r != b and w != r:
-                conflict_files.append(rel_path)
-
+    @staticmethod
+    def _snapshot_preview(ws: dict[str, Any], snapshot: _SnapshotComparison,
+                          files_changed: list[str]) -> dict[str, Any]:
+        workspace_id = ws["id"]
+        conflict_files = [p for p in files_changed if snapshot.root_files.get(p) != snapshot.baseline.get(p)
+                          and snapshot.files.get(p) != snapshot.root_files.get(p)]
         has_conflicts = len(conflict_files) > 0
         summary = (
             f"CONFLICT: {len(conflict_files)} overlapping file(s): {', '.join(conflict_files)}"

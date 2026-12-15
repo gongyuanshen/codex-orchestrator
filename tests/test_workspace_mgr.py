@@ -58,6 +58,98 @@ def _setup_mgr(tmp_path: Path, project_root: Path, port_range: tuple[int, int] =
     return db, WorkspaceManager(db, settings), run["id"]
 
 
+def test_combined_review_scans_once_per_tree_and_matches_single_tools(tmp_path, monkeypatch):
+    from orchestrator import workspace_mgr
+    from orchestrator.board import BoardService
+    from orchestrator.rpc_handlers import EventBus, RpcDispatcher
+
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".triignore").write_text("generated/\n", encoding="utf-8")
+    for name in ("conflict.txt", "delete.txt", "same.txt", "unowned.txt"):
+        (root / name).write_text("original\n", encoding="utf-8")
+    db, mgr, rid = _setup_mgr(tmp_path, root)
+    with db:
+        wid = mgr.workspace_create(rid, "author", copy_env=False)["id"]
+        ws = Path(db.get_workspace(wid)["path"])
+        (ws / "conflict.txt").write_text("author\n", encoding="utf-8")
+        (root / "conflict.txt").write_text("peer\n", encoding="utf-8")
+        (root / "unowned.txt").unlink()
+        for tree in (ws, root):
+            (tree / "same.txt").write_bytes(b"identical")
+        (ws / "delete.txt").unlink()
+        (ws / "二进制.dat").write_bytes(b"data\0")
+        (ws / "generated").mkdir()
+        (ws / "generated" / "ignored.txt").write_bytes(b"ignored")
+        (ws / ".env").write_bytes(b"private")
+        rpc = RpcDispatcher(db, BoardService(db, db.settings), mgr, EventBus())
+        status = mgr.workspace_status(wid)
+        preview = mgr.workspace_merge_preview(wid)
+        assert status["root_changed_files"] == ["conflict.txt", "same.txt", "unowned.txt"]
+        assert preview["conflict_files"] == ["conflict.txt"]
+        scan = workspace_mgr._scan_snapshot_files
+        calls = []
+
+        def trace(path, **kw):
+            calls.append(path)
+            return scan(path, **kw)
+
+        monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", trace)
+        diff = rpc.dispatch("workspace_diff", {"workspace_id": wid})
+        assert calls == [ws, root]
+        assert diff["files"] == ["conflict.txt", "delete.txt", "same.txt", "二进制.dat"]
+        assert "Binary files /dev/null and b/二进制.dat differ" in diff["diff"]
+        assert "also modified in project root" in diff["diff"]
+        assert "private" not in diff["diff"]
+        calls.clear()
+        review = rpc.dispatch("workspace_diff", {"workspace_id": wid, "include_review": True})
+        assert calls == [ws, root]
+        assert review == {**diff, "status": status, "merge_preview": preview}
+        (ws / "later.txt").write_bytes(b"new")
+        assert "later.txt" in mgr.workspace_diff(wid)["files"]
+        with pytest.raises(ValueError, match="include_review"):
+            rpc.dispatch("workspace_diff", {"workspace_id": wid, "include_review": "false"})
+
+
+@pytest.mark.parametrize("body", [b"text!", b"\x00data"])
+def test_review_does_not_render_bytes_from_a_different_scan(tmp_path, monkeypatch, body):
+    from orchestrator import workspace_mgr
+
+    root = tmp_path / "project"
+    root.mkdir()
+    db, mgr, rid = _setup_mgr(tmp_path, root)
+    with db:
+        ws = mgr.workspace_create(rid, "author")
+        file = Path(ws["path"]) / "add"
+        file.write_bytes(body)
+        before = file.stat()
+        scan = workspace_mgr._scan_snapshot_files
+
+        def change(path, **kw):
+            result = scan(path, **kw)
+            if path == root:
+                file.write_bytes(body[:-1] + b"?")
+                os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return result
+
+        monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", change)
+        with pytest.raises(WorkspaceConflictError, match="changed.*add"):
+            mgr.workspace_diff(ws["id"], include_review=True)
+
+
+def test_combined_git_review_preserves_existing_results(tmp_path):
+    repo = _init_git_repo(tmp_path / "repo")
+    db, mgr, rid = _setup_mgr(tmp_path, repo)
+    with db:
+        ws = mgr.workspace_create(rid, "author")
+        (Path(ws["path"]) / "new.txt").write_bytes(b"diff")
+        wid = ws["id"]
+        assert mgr.workspace_diff(wid, include_review=True) == {
+            **mgr.workspace_diff(wid), "status": mgr.workspace_status(wid),
+            "merge_preview": mgr.workspace_merge_preview(wid),
+        }
+
+
 def test_git_clone_isolation_exclude_and_copy_env(tmp_path: Path) -> None:
     repo = _init_git_repo(tmp_path / "repo")
     (repo / ".env").write_text("API_KEY=secret123\n", encoding="utf-8")

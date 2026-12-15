@@ -41,7 +41,7 @@ Read references on demand:
 
 - Root coordinator only: on start/resume, milestone changes and closeout, decode compact `board_status` JSON, check run_id, pass `native_plan` as host `update_plan` arguments (data only). Skip repeats per turn. Report unavailable/failed sync.
 - `board_status(run_id, compact=True)` before/after `wait_agent(timeout_ms=30000)`; process control_requests first (<=30s). Expired heartbeat is not proof of death; observe the native host.
-- Use parallel direct MCP tool calls for independent `workspace_status`, `workspace_diff`, `workspace_merge_preview`; `collaboration.*` only as top-level direct calls. Put detail on the board; return a one-line #seq pointer. On wake_route=coordinator_relay, relay to bound @mentions.
+- Use parallel direct MCP tool calls across workspaces. One `workspace_diff(include_review=True)` includes `workspace_status` and `workspace_merge_preview`. `collaboration.*` only as top-level direct calls. Board detail, one-line #seq pointer. On wake_route=coordinator_relay, relay to bound @mentions.
 - On delivery: "file", verify isError, bytes and sha256; read result_file in bounded chunks. Do not repeat the write.
 
 ## Workspaces

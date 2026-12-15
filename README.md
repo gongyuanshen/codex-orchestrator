@@ -219,6 +219,8 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 | 工作区 | `workspace_status`、`workspace_diff`、`workspace_merge_preview`、`workspace_merge` | `workspace_create`、`workspace_cleanup`、`workspace_discard` |
 | 工具查询 | `tool_advanced` | — |
 
+同时查看同一工作区的状态、差异和冲突时，调用一次 `workspace_diff(workspace_id, include_review=True)`。返回原差异字段和 `status`、`merge_preview` 两个对象。非 Git 模式只扫描一次副本和一次主树；结果仅供查看，合入时重新校验。只需要一项或要指定 Git 目标分支时，仍用原单项工具。
+
 例如 `tool_advanced(tool="workspace_discard")` 只返回参数说明，并不会删除工作区；传入 `arguments` 才调用工具。命令行有五个入口：`tri-orchestrator-mcp` 连接 Codex 和后台，`tri-orchestrator-daemon` 提供本机服务与清理命令，`tri-orchestrator-verify` 在验收者终端跑冻结的命令，`tri-orchestrator-challenge` 做只读盲审，`tri-orchestrator-hook` 处理四个生命周期事件。
 
 | 环境变量 | 默认值及用途 |

@@ -617,11 +617,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_diff",
-        "description": "Return changed files, status codes, and unified diff text for a workspace.",
+        "description": "Unified diff and files; include_review adds status and merge_preview.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace_id": {"type": "string"},
+                "include_review": {"type": "boolean"},
             },
             "required": ["workspace_id"],
             "additionalProperties": False,
@@ -629,7 +630,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_status",
-        "description": "Return git/snapshot dirty status, commits ahead, and changed file lists for a workspace.",
+        "description": "Dirty status, commits ahead and changed files.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -641,7 +642,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_merge_preview",
-        "description": "Run non-destructive merge conflict preview (git merge-tree or 3-way snapshot) without mutating main repo.",
+        "description": "Preview conflicts (git merge-tree or 3-way snapshot).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2150,7 +2151,7 @@ class RpcDispatcher:
 
     def _handle_workspace_diff(self, args: dict[str, Any]) -> dict[str, Any]:
         workspace_id = self._require_str(args, "workspace_id")
-        return self.workspace_mgr.workspace_diff(workspace_id)
+        return self.workspace_mgr.workspace_diff(workspace_id, include_review=args.get("include_review", False))
 
     def _handle_workspace_status(self, args: dict[str, Any]) -> dict[str, Any]:
         workspace_id = self._require_str(args, "workspace_id")
