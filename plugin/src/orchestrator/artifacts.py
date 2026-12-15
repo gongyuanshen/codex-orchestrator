@@ -7,10 +7,7 @@ import os
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from orchestrator.workspace_mgr import _SnapshotWindow
+from typing import Any
 
 
 class CaptureDeadlineExceeded(RuntimeError):
@@ -67,7 +64,7 @@ def _is_dir_excluded(rel_posix: str, triignore: Any) -> bool:
 
 def capture_content(root: Path, *, paths: list[str] | None = None,
                     mode: str = 'snapshot', baseline: dict | None = None,
-                    deadline: float | None = None, _window: _SnapshotWindow | None = None) -> dict[str, Any]:
+                    deadline: float | None = None) -> dict[str, Any]:
     from orchestrator.workspace_mgr import (
         _scan_snapshot_files,
         _snapshot_entries,
@@ -124,7 +121,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
         manifest = selected
         normalized = sorted(set(normalized))
     elif deadline is None:
-        manifest = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore, window=_window)
+        manifest = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
     else:
         manifest = scan_directory(root, '')
     result = {'root': str(root), 'mode': mode, 'paths': normalized,

@@ -64,6 +64,7 @@ from orchestrator.workspace_mgr import (
     WorkspaceCleanupGuardError,
     WorkspaceManager,
     _is_reparse_or_symlink,
+    snapshot_readers,
 )
 
 logger = logging.getLogger(__name__)
@@ -3687,6 +3688,7 @@ class RpcDispatcher:
             "board_pointer": board_pointer,
         }
 
+    @snapshot_readers()
     def _handle_workflow_closeout_run(self, args: dict[str, Any]) -> dict[str, Any]:
         """Single guarded RPC to complete a run after all integrated verifications pass."""
         run_id = self._require_str(args, "run_id").strip()

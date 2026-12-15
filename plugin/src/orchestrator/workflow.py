@@ -10,7 +10,6 @@ import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +25,7 @@ from orchestrator.artifacts import (
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 from orchestrator.manifest_store import ManifestBlobError, is_ref as is_manifest_ref, same_manifest
 from orchestrator.admission import ownership_scopes, overlap, contains
-from orchestrator.workspace_mgr import _BATCH_READERS, WorkspaceManager, watch_snapshot
+from orchestrator.workspace_mgr import WorkspaceManager, snapshot_readers, watch_snapshot
 from orchestrator.native_actions import ACKED_NATIVE_FAILURE_SQL, PENDING_HUMAN_SQL, unresolved_native_failures
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
@@ -408,12 +407,6 @@ class WorkflowService:
         """Walk local trees off-lock, then verify the live bytes immediately before commit."""
         gate = WorkflowService(self.db)
         with ExitStack() as stack:
-            # Only the workers, never their file results, survive from preparation to commit.
-            @cache
-            def readers():
-                from concurrent.futures import ProcessPoolExecutor
-                return stack.enter_context(ProcessPoolExecutor(_BATCH_READERS))
-
             gate._commit_checks = {}
             stack.callback(setattr, gate, '_commit_checks', None)
             stack.callback(gate._commit_reads.clear)
@@ -423,10 +416,12 @@ class WorkflowService:
                 if self.db.db_path.is_relative_to(root):
                     continue
                 stack.enter_context(self.workspaces.snapshot_mutation_lock(run_id, root))
-                window = stack.enter_context(watch_snapshot(root, readers=readers))
+                window = stack.enter_context(watch_snapshot(root))
                 if window is not None:
+                    if not watched:
+                        stack.enter_context(snapshot_readers())
                     watched[root] = window
-                    gate._commit_reads[str(root)] = capture_content(root, _window=window)
+                    gate._commit_reads[str(root)] = capture_content(root)
 
             # Parse receipts against this read window, not the earlier status/preflight scan.
             if watched:
@@ -441,7 +436,7 @@ class WorkflowService:
                 yield conn, gate
                 for root, window in watched.items():
                     # Ignored outputs may change too. Only a fresh SHA-256 comparison can clear the signal.
-                    if window.changed() and capture_content(root, _window=window) != gate._commit_reads[str(root)]:
+                    if window.changed() and capture_content(root) != gate._commit_reads[str(root)]:
                         raise WorkflowConflictError(f'Snapshot changed during commit: {root}')
                 for root, window in watched.items():
                     if changed_file := window.first_changed_file(gate._commit_reads[str(root)]['manifest']):

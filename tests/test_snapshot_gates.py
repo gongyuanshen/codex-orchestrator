@@ -36,8 +36,6 @@ def _rewrite(path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows local snapshot readers")
 def test_batched_reader_checks_every_byte_and_propagates_missing_file(tmp_path, monkeypatch):
-    from concurrent.futures import ProcessPoolExecutor
-
     from orchestrator import workspace_mgr
     from orchestrator.artifacts import capture_content
 
@@ -46,8 +44,8 @@ def test_batched_reader_checks_every_byte_and_propagates_missing_file(tmp_path, 
     files = {f"树/{i}.bin": bytes([i]) * (65536 + i) for i in range(9)}
     for rel, data in files.items():
         (tmp_path / rel).write_bytes(data)
-    with ProcessPoolExecutor(4) as pool, workspace_mgr.watch_snapshot(tmp_path, readers=lambda: pool) as window:
-        manifest = capture_content(tmp_path, _window=window)["manifest"]
+    with workspace_mgr.snapshot_readers(), workspace_mgr.watch_snapshot(tmp_path) as window:
+        manifest = capture_content(tmp_path)["manifest"]
         assert manifest == {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
         assert window.first_changed_file(manifest) is None
         path = tmp_path / "树" / "8.bin"
@@ -132,6 +130,38 @@ def test_evidence_modified_after_insert_rolls_back_the_verification(env, tmp_pat
     service = WorkflowService(db)
     assert not service._latest_verification(service.get_step(args["step_id"]), "integrated")
     assert db.board_message_range(args["run_id"]) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows local snapshot readers")
+def test_large_merge_and_closeout_each_start_one_pool_outside_writer(env, tmp_path, monkeypatch):
+    import concurrent.futures
+    from multiprocessing import active_children
+
+    project, db, rpc = env
+    starts = []
+    children = set(active_children())
+
+    class MeasuredPool(concurrent.futures.ProcessPoolExecutor):
+        def __init__(self, *args, **kwargs):
+            starts.append(getattr(db._local, "tx_depth", 0))
+            super().__init__(*args, **kwargs)
+
+    def invoke(tool, **kw):
+        if tool not in {"workspace_merge", "workflow_closeout_run"}:
+            return rpc(tool, **kw)
+        with monkeypatch.context() as mp:
+            mp.setattr("orchestrator.workspace_mgr._BATCH_MIN_FILES", 1)
+            mp.setattr(concurrent.futures, "ProcessPoolExecutor", MeasuredPool)
+            offset = len(starts)
+            result = rpc(tool, **kw)
+            assert starts[offset:] == [0], tool
+            assert set(active_children()) <= children
+            return result
+
+    _, args = _review((project, db, invoke), tmp_path)
+    invoke("workflow_verifier_turn", **args)
+    invoke("workflow_closeout_run", run_id=args["run_id"])
+    assert len(starts) == 3  # Two independent merges, then closeout.
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows guarded commit sharing")
