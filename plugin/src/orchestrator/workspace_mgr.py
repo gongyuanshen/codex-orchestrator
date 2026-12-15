@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import Executor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, cached_property
@@ -532,23 +533,43 @@ def _filter_snapshot_baseline(
     }
 
 
+# Below this size a serial read costs less than Windows process startup on the benchmark tree.
+_BATCH_MIN_FILES = 20_000
+_BATCH_READERS = 4
+
+
+def _win32_hash_batch(prefix: str, names: list[str]) -> list[str]:
+    return [_win32_sha256(prefix + name.replace("/", os.sep)) for name in names]
+
+
 @dataclass(frozen=True)
 class _SnapshotWindow:
     root: Path
     changed: Callable[[], bool]
+    readers: Callable[[], Executor] | None
+
+    def hashes(self, names: list[str]) -> Iterator[str]:
+        prefix = os.path.join(str(self.root), "")
+        if not self.readers or len(names) < _BATCH_MIN_FILES:
+            for name in names:
+                yield _win32_sha256(prefix + name.replace("/", os.sep))
+            return
+        size = (len(names) + _BATCH_READERS - 1) // _BATCH_READERS
+        pool = self.readers()
+        jobs = [pool.submit(_win32_hash_batch, prefix, names[i:i + size]) for i in range(0, len(names), size)]
+        for job in jobs:
+            yield from job.result()
 
     def first_changed_file(self, files: dict[str, str]) -> str | None:
         # Existing writers, hard links and mapped writes can be invisible to directory notifications.
-        prefix = os.path.join(str(self.root), "")
-        for rel, expected in files.items():
-            path = prefix + rel.replace("/", os.sep)
-            if _win32_sha256(path) != expected:
-                return path
+        for (rel, expected), actual in zip(files.items(), self.hashes(list(files)), strict=True):
+            if actual != expected:
+                return str(self.root / rel)
         return None
 
 
 @contextmanager
-def watch_snapshot(root: Path) -> Iterator[_SnapshotWindow | None]:
+def watch_snapshot(root: Path, *, readers: Callable[[], Executor] | None = None) -> Iterator[_SnapshotWindow | None]:
     """Watch for new paths while independently rechecking all included bytes."""
     if os.name != "nt":
         yield None
@@ -575,7 +596,7 @@ def watch_snapshot(root: Path) -> Iterator[_SnapshotWindow | None]:
         return True
 
     try:
-        yield _SnapshotWindow(root, changed)
+        yield _SnapshotWindow(root, changed, readers)
     finally:
         win32file.FindCloseChangeNotification(handle)
 
@@ -628,12 +649,16 @@ def _scan_snapshot_files(
     *,
     exclude_root_files: Iterable[str] = frozenset(),
     triignore: _TriIgnoreMatcher | None = None,
+    window: _SnapshotWindow | None = None,
 ) -> dict[str, str]:
     """Walk root and hash every included file. Incomplete enumerations must fail the gate."""
     matcher = triignore if triignore is not None else _parse_triignore(_read_triignore(root))
-    return {rel: _sha256_file(Path(entry.path))
-            for rel, entry in _snapshot_entries(root, exclude_root_files, matcher)
-            if not entry.is_dir(follow_symlinks=False)}
+    files = ((rel, entry) for rel, entry in _snapshot_entries(root, exclude_root_files, matcher)
+             if not entry.is_dir(follow_symlinks=False))
+    if window is not None:
+        names = [rel for rel, _ in files]
+        return dict(zip(names, window.hashes(names), strict=True))
+    return {rel: _sha256_file(Path(entry.path)) for rel, entry in files}
 
 
 def _estimate_snapshot_size(

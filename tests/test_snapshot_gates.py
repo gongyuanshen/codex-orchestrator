@@ -34,6 +34,31 @@ def _rewrite(path):
     assert path.stat().st_size == before.st_size and path.stat().st_mtime_ns == before.st_mtime_ns
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows local snapshot readers")
+def test_batched_reader_checks_every_byte_and_propagates_missing_file(tmp_path, monkeypatch):
+    from concurrent.futures import ProcessPoolExecutor
+
+    from orchestrator import workspace_mgr
+    from orchestrator.artifacts import capture_content
+
+    monkeypatch.setattr(workspace_mgr, "_BATCH_MIN_FILES", 5)
+    (tmp_path / "树").mkdir()
+    files = {f"树/{i}.bin": bytes([i]) * (65536 + i) for i in range(9)}
+    for rel, data in files.items():
+        (tmp_path / rel).write_bytes(data)
+    with ProcessPoolExecutor(4) as pool, workspace_mgr.watch_snapshot(tmp_path, readers=lambda: pool) as window:
+        manifest = capture_content(tmp_path, _window=window)["manifest"]
+        assert manifest == {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+        assert window.first_changed_file(manifest) is None
+        path = tmp_path / "树" / "8.bin"
+        _rewrite(path)
+        assert window.first_changed_file(manifest) == str(path)
+        path.unlink()
+        with pytest.raises(FileNotFoundError) as missing:
+            window.first_changed_file(manifest)
+        assert Path(missing.value.filename) == path
+
+
 def _review(env, tmp_path):
     project, db, rpc = env
     rid, steps, _ = gate._two_step_run(env, tmp_path, "snapshot-gates")
@@ -205,10 +230,16 @@ def test_evidence_modified_after_run_update_still_rolls_back(env, tmp_path, monk
 
 @pytest.mark.skipif(os.name != "nt", reason="Local Windows read window")
 @pytest.mark.parametrize("via", ["held-writer", "hardlink", "mapping"])
-def test_final_commit_reads_live_bytes_even_without_a_directory_signal(env, tmp_path, monkeypatch, via):
+@pytest.mark.parametrize("batched", [False, True])
+def test_final_commit_reads_live_bytes_even_without_a_directory_signal(env, tmp_path, monkeypatch, via, batched):
+    from multiprocessing import active_children
+
     project, db, rpc = env
     _, args = _review(env, tmp_path)
     rpc("workflow_verifier_turn", **args)
+    if batched:
+        monkeypatch.setattr("orchestrator.workspace_mgr._BATCH_MIN_FILES", 1)
+    children = set(active_children())
     original = db.update_run_with_effects
     path = project / "other.txt"
     alias = tmp_path / "outside-link"
@@ -230,6 +261,7 @@ def test_final_commit_reads_live_bytes_even_without_a_directory_signal(env, tmp_
         monkeypatch.setattr(db, "update_run_with_effects", edit)
         with pytest.raises(WorkflowConflictError):
             rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert set(active_children()) <= children
     assert db.get_run(args["run_id"])["status"] == "active"
     assert WorkflowService(db).get_step(args["step_id"])["state"] == "integrated_review"
     assert all(ws["status"] == "merged" for ws in db.list_workspaces(run_id=args["run_id"]))

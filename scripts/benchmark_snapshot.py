@@ -22,6 +22,22 @@ from test_hook_latency import _populate
 from orchestrator import workspace_mgr as wm
 
 
+def reader_usage() -> list[tuple[str, float, int]]:
+    """This fixture creates multiprocessing children only for snapshot reads."""
+    if sys.platform != "win32":
+        return []
+    from multiprocessing import active_children
+    import win32process
+
+    usage = []
+    for worker in active_children():
+        times = win32process.GetProcessTimes(worker.sentinel)
+        cpu = (times["UserTime"] + times["KernelTime"]) / 10_000_000
+        peak = win32process.GetProcessMemoryInfo(worker.sentinel)["PeakWorkingSetSize"]
+        usage.append((worker.name, cpu, peak))
+    return usage
+
+
 def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
     os.environ["CODEX_HOME"] = str(tmp / "codex-home")
     project, peer = tmp / "project", tmp / "peer"
@@ -51,6 +67,7 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
         active = "collector"
         phases, reads, scans, locks, samples, collisions = [], [], [], [], [], []
         rechecks = []
+        readers = []
 
         def call(name, **args):
             return dispatcher.dispatch(name, dispatcher.validate_arguments(name, args))
@@ -108,6 +125,8 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
                 result = verify(window, manifest)
                 rechecks.append((active, len(manifest), bool(getattr(db._local, "tx_depth", 0)),
                                  round(time.perf_counter() - start, 4)))
+                if rechecks[-1][2]:
+                    readers.append(reader_usage())
                 return result
 
             mp.setattr(wm._SnapshotWindow, "first_changed_file", checked)
@@ -172,7 +191,7 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
                     {"collector", "workspace_diff", "workspace_status", "workspace_merge_preview"} for s in scans),
                     locked_scans=sum(s[3] for s in scans), byte_rechecks=rechecks,
                     locked_rechecked_files=sum(row[1] for row in rechecks if row[2]),
-                    process_cpu_s=cpu, peak_working_set_bytes=peak,
+                    process_cpu_s=cpu, peak_working_set_bytes=peak, reader_samples=readers,
                     phases=phases, scans=scans, transactions_ms=locks, peer_samples_ms=samples)
 
 
@@ -190,4 +209,4 @@ if __name__ == "__main__":
     with args.output.open("x", encoding="utf-8") as out:
         json.dump(report, out, indent=2)
     print({k: v for k, v in report.items()
-           if k not in {"phases", "scans", "byte_rechecks", "transactions_ms", "peer_samples_ms"}})
+           if k not in {"phases", "scans", "byte_rechecks", "transactions_ms", "peer_samples_ms", "reader_samples"}})
