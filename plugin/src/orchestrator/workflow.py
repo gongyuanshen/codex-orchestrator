@@ -401,7 +401,7 @@ class WorkflowService:
     def snapshot_transaction(
         self, run_id: str, roots: Iterable[Path], *, steps: Iterable[dict] = (),
     ) -> Iterator[tuple[sqlite3.Connection, WorkflowService]]:
-        """Hash local snapshots before taking the shared writer. Never share reads between phases."""
+        """Walk local trees off-lock, then verify the live bytes immediately before commit."""
         gate = WorkflowService(self.db)
         with ExitStack() as stack:
             stack.callback(gate._commit_reads.clear)
@@ -411,9 +411,9 @@ class WorkflowService:
                 if self.db.db_path.is_relative_to(root):
                     continue
                 stack.enter_context(self.workspaces.snapshot_mutation_lock(run_id, root))
-                changed = stack.enter_context(watch_snapshot(root))
-                if changed is not None:
-                    watched[root] = changed
+                window = stack.enter_context(watch_snapshot(root))
+                if window is not None:
+                    watched[root] = window
                     gate._commit_reads[str(root)] = capture_content(root)
 
             with self.db.transaction() as conn:
@@ -421,13 +421,15 @@ class WorkflowService:
                     if gate.get_step(step['id']) != step:
                         raise WorkflowConflictError(f"Step {step['id']} changed during snapshot inspection")
                 yield conn, gate
-                for root, changed in watched.items():
+                for root, window in watched.items():
                     # Ignored outputs may change too. Only a fresh SHA-256 comparison can clear the signal.
-                    if changed() and capture_content(root) != gate._commit_reads[str(root)]:
+                    if window.changed() and capture_content(root) != gate._commit_reads[str(root)]:
                         raise WorkflowConflictError(f'Snapshot changed during commit: {root}')
-                # A rehash of the last root can take seconds. Check the earlier roots again too.
-                for root, changed in watched.items():
-                    if changed():
+                for root, window in watched.items():
+                    if changed_file := window.first_changed_file(gate._commit_reads[str(root)]['manifest']):
+                        raise WorkflowConflictError(f'Snapshot changed during commit: {changed_file}')
+                for root, window in watched.items():
+                    if window.changed():
                         raise WorkflowConflictError(f'Snapshot still changing during commit: {root}')
 
     def _live_manifest(self, root: Path) -> dict:

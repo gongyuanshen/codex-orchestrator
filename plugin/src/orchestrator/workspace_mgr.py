@@ -26,6 +26,11 @@ from typing import Any
 from orchestrator.config import Settings
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 
+if os.name == "nt":
+    import win32con
+    import win32event
+    import win32file
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -144,7 +149,32 @@ def _short_run_id(run_id: str) -> str:
     return s[:12]
 
 
+def _win32_sha256(path: str) -> str:
+    # Open only for the duration of the read: even a delete-shared handle can block an editor's replace.
+    try:
+        handle = win32file.CreateFile(
+            path, win32con.GENERIC_READ,
+            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
+            None, win32con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        try:
+            h = hashlib.sha256()
+            while True:
+                code, chunk = win32file.ReadFile(handle, 65536)
+                if code:
+                    raise OSError(None, "Incomplete synchronous snapshot read", path, code)
+                h.update(chunk)
+                if len(chunk) < 65536:
+                    return h.hexdigest()
+        finally:
+            handle.Close()
+    except win32file.error as exc:
+        raise OSError(None, exc.strerror, path, exc.winerror) from exc
+
+
 def _sha256_file(path: Path) -> str:
+    if os.name == "nt":
+        return _win32_sha256(str(path))
     h = hashlib.sha256()
     with path.open("rb") as fh:
         while True:
@@ -505,15 +535,27 @@ def _filter_snapshot_baseline(
     }
 
 
+@dataclass(frozen=True)
+class _SnapshotWindow:
+    root: Path
+    changed: Callable[[], bool]
+
+    def first_changed_file(self, files: dict[str, str]) -> str | None:
+        # Existing writers, hard links and mapped writes can be invisible to directory notifications.
+        prefix = os.path.join(str(self.root), "")
+        for rel, expected in files.items():
+            path = prefix + rel.replace("/", os.sep)
+            if _win32_sha256(path) != expected:
+                return path
+        return None
+
+
 @contextmanager
-def watch_snapshot(root: Path) -> Iterator[Callable[[], bool] | None]:
-    """Watch one local read window, not a persistent file cache or a substitute for hashing."""
+def watch_snapshot(root: Path) -> Iterator[_SnapshotWindow | None]:
+    """Watch for new paths while independently rechecking all included bytes."""
     if os.name != "nt":
         yield None
         return
-    import win32con
-    import win32event
-    import win32file
 
     if win32file.GetDriveType(root.anchor) != win32file.DRIVE_FIXED:
         yield None
@@ -533,7 +575,7 @@ def watch_snapshot(root: Path) -> Iterator[Callable[[], bool] | None]:
         return True
 
     try:
-        yield changed
+        yield _SnapshotWindow(root, changed)
     finally:
         win32file.FindCloseChangeNotification(handle)
 
@@ -1413,9 +1455,10 @@ class WorkspaceManager:
         if include_root:
             return self._snapshot_status(ws, self._compare_snapshot(ws))
         # A file added in an already enumerated directory must not be swept by rmtree.
-        with watch_snapshot(ws_path) as changed:
-            status = self._snapshot_status(ws, self._compare_snapshot(ws), include_root=False)
-            if changed is not None and changed():
+        with watch_snapshot(ws_path) as window:
+            comparison = self._compare_snapshot(ws)
+            status = self._snapshot_status(ws, comparison, include_root=False)
+            if window is not None and (window.first_changed_file(comparison.files) or window.changed()):
                 raise WorkspaceConflictError(f"Checkout changed during cleanup inspection: {ws_path}")
             return status
 

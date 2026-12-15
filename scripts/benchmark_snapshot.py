@@ -50,6 +50,7 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
         scan, tx = wm._scan_snapshot_files, db.transaction
         active = "collector"
         phases, reads, scans, locks, samples, collisions = [], [], [], [], [], []
+        rechecks = []
 
         def call(name, **args):
             return dispatcher.dispatch(name, dispatcher.validate_arguments(name, args))
@@ -99,6 +100,17 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
 
         mp.setattr(db, "transaction", transaction)
         mp.setattr(wm, "_scan_snapshot_files", traced)
+        if hasattr(wm, "_SnapshotWindow"):  # v1.0.7 did not have a separate byte recheck.
+            verify = wm._SnapshotWindow.first_changed_file
+
+            def checked(window, manifest):
+                start = time.perf_counter()
+                result = verify(window, manifest)
+                rechecks.append((active, len(manifest), bool(getattr(db._local, "tx_depth", 0)),
+                                 round(time.perf_counter() - start, 4)))
+                return result
+
+            mp.setattr(wm._SnapshotWindow, "first_changed_file", checked)
 
         def rpc(name, /, **kw):
             nonlocal active
@@ -143,6 +155,7 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
         for *_, filename, expected in gate.PLAN:
             assert (project / filename).read_text(encoding="utf-8").strip() == expected
         assert scans and all(row[2] == len(sizes) for row in scans)
+        assert all(row[1] == len(sizes) for row in rechecks)
         peak = None
         if sys.platform == "win32":
             import win32api
@@ -157,7 +170,9 @@ def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
                     inspection=reads, closeout_s=phases[-1][1], peer=stats,
                     slowest_writer_ms=max(locks, key=lambda row: row[2]), rpc_scans=sum(s[0] not in
                     {"collector", "workspace_diff", "workspace_status", "workspace_merge_preview"} for s in scans),
-                    locked_scans=sum(s[3] for s in scans), process_cpu_s=cpu, peak_working_set_bytes=peak,
+                    locked_scans=sum(s[3] for s in scans), byte_rechecks=rechecks,
+                    locked_rechecked_files=sum(row[1] for row in rechecks if row[2]),
+                    process_cpu_s=cpu, peak_working_set_bytes=peak,
                     phases=phases, scans=scans, transactions_ms=locks, peer_samples_ms=samples)
 
 
@@ -174,4 +189,5 @@ if __name__ == "__main__":
         report = measure(Path(d), args.files, args.legacy_reads, args.mixed)
     with args.output.open("x", encoding="utf-8") as out:
         json.dump(report, out, indent=2)
-    print({k: v for k, v in report.items() if k not in {"phases", "scans", "transactions_ms", "peer_samples_ms"}})
+    print({k: v for k, v in report.items()
+           if k not in {"phases", "scans", "byte_rechecks", "transactions_ms", "peer_samples_ms"}})

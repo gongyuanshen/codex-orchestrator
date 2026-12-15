@@ -1,4 +1,6 @@
 """Real workflow5 receipts and filesystem races at the snapshot commit boundaries."""
+import hashlib
+import mmap
 import os
 from pathlib import Path
 
@@ -8,6 +10,20 @@ import test_v105_run_final_gate as gate
 from test_v105_run_final_gate import env
 from orchestrator.workflow import WorkflowConflictError, WorkflowService
 from orchestrator.workspace_mgr import WorkspaceManager
+
+
+def test_hash_preserves_binary_chunks_and_file_errors(tmp_path):
+    from orchestrator.workspace_mgr import _sha256_file
+
+    path = tmp_path / "字节.bin"
+    for size in (0, 65535, 65536, 65537, 131072):
+        data = bytes(range(256)) * (size // 256) + bytes(range(size % 256))
+        path.write_bytes(data)
+        assert _sha256_file(path) == hashlib.sha256(data).hexdigest()
+    path.unlink()
+    with pytest.raises(FileNotFoundError) as missing:
+        _sha256_file(path)
+    assert Path(missing.value.filename) == path
 
 
 def _rewrite(path):
@@ -74,6 +90,38 @@ def test_same_stamp_edit_at_final_commit_rolls_back_step_and_run(env, tmp_path, 
     assert all(ws["status"] == "merged" for ws in db.list_workspaces(run_id=args["run_id"]))
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Local Windows read window")
+@pytest.mark.parametrize("via", ["held-writer", "hardlink", "mapping"])
+def test_final_commit_reads_live_bytes_even_without_a_directory_signal(env, tmp_path, monkeypatch, via):
+    project, db, rpc = env
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    original = db.update_run_with_effects
+    path = project / "other.txt"
+    alias = tmp_path / "outside-link"
+    alias.hardlink_to(path)
+    with path.open("r+b") as writer, mmap.mmap(writer.fileno(), 0) as view:
+        def edit(*a, **kw):
+            if via == "mapping":
+                view[0] = ord("!")
+                view.flush()
+            elif via == "held-writer":
+                writer.write(b"!")
+                writer.flush()
+            else:
+                with alias.open("r+b") as other:
+                    other.write(b"!")
+            assert path.read_bytes().startswith(b"!")
+            return original(*a, **kw)
+
+        monkeypatch.setattr(db, "update_run_with_effects", edit)
+        with pytest.raises(WorkflowConflictError):
+            rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert db.get_run(args["run_id"])["status"] == "active"
+    assert WorkflowService(db).get_step(args["step_id"])["state"] == "integrated_review"
+    assert all(ws["status"] == "merged" for ws in db.list_workspaces(run_id=args["run_id"]))
+
+
 def test_late_file_survives_post_commit_cleanup_and_restart(env, tmp_path, monkeypatch):
     _, db, rpc = env
     steps, args = _review(env, tmp_path)
@@ -120,32 +168,43 @@ def test_checkout_and_admission_must_be_the_same_tree(env, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows local subtree notification path")
-def test_full_snapshot_workflow_does_not_hash_under_the_writer(env, tmp_path, monkeypatch):
+def test_full_snapshot_workflow_walks_off_lock_but_rechecks_bytes_in_transaction(env, tmp_path, monkeypatch):
     from orchestrator import workspace_mgr
 
     project, db, rpc = env
     original = workspace_mgr._scan_snapshot_files
+    recheck = workspace_mgr._SnapshotWindow.first_changed_file
     roots = []
+    commits = []
 
     def scan(root, **kw):
         assert getattr(db._local, "tx_depth", 0) == 0, root
         roots.append(root)
         return original(root, **kw)
 
+    def check(window, files):
+        if getattr(db._local, "tx_depth", 0):
+            commits.append({window.root / p for p in files})
+        return recheck(window, files)
+
     monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", scan)
+    monkeypatch.setattr(workspace_mgr._SnapshotWindow, "first_changed_file", check)
     _, args = _review(env, tmp_path)
     rpc("workflow_verifier_turn", **args)
     roots.clear()
+    commits.clear()
     result = rpc("workflow_closeout_run", run_id=args["run_id"])
     assert not result["cleanup_warnings"] and len(result["cleaned_workspaces"]) == 2
     # Final precheck and independent commit read; each checkout checked before and after commit.
     assert roots.count(project) == 2
+    assert commits == [{project / p for p in ("app.py", "lib.py", "other.txt")}]
     for wid in result["cleaned_workspaces"]:
         assert roots.count(Path(db.get_workspace(wid)["path"])) == 2
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows local subtree notification path")
-def test_checkout_change_during_gc_scan_prevents_removal(env, tmp_path, monkeypatch):
+@pytest.mark.parametrize("via", ["add", "mapping"])
+def test_checkout_change_during_gc_scan_prevents_removal(env, tmp_path, monkeypatch, via):
     from orchestrator import workspace_mgr
 
     _, db, rpc = env
@@ -158,10 +217,38 @@ def test_checkout_change_during_gc_scan_prevents_removal(env, tmp_path, monkeypa
     def add_after_walk(root, **kw):
         files = original(root, **kw)
         if root == checkout and db.get_run(args["run_id"])["status"] == "completed":
-            (root / "concurrent.txt").write_bytes(b"preserve")
+            if via == "add":
+                (root / "concurrent.txt").write_bytes(b"preserve")
+            else:
+                with (root / "other.txt").open("r+b") as f, mmap.mmap(f.fileno(), 0) as view:
+                    view[0] = ord("!")
+                    view.flush()
         return files
 
     monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", add_after_walk)
     result = rpc("workflow_closeout_run", run_id=args["run_id"])
     assert [warning["workspace_id"] for warning in result["cleanup_warnings"]] == [wid]
-    assert (checkout / "concurrent.txt").read_bytes() == b"preserve"
+    if via == "add":
+        assert (checkout / "concurrent.txt").read_bytes() == b"preserve"
+    else:
+        assert (checkout / "other.txt").read_bytes().startswith(b"!")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows local subtree notification path")
+def test_editor_replace_remains_possible_and_blocks_closeout(env, tmp_path, monkeypatch):
+    project, db, rpc = env
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    original = db.update_run_with_effects
+    swap = tmp_path / "swap"
+    swap.write_bytes(b"changed\n")
+
+    def replace(*a, **kw):
+        swap.replace(project / "other.txt")
+        return original(*a, **kw)
+
+    monkeypatch.setattr(db, "update_run_with_effects", replace)
+    with pytest.raises(WorkflowConflictError):
+        rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert (project / "other.txt").read_bytes() == b"changed\n"
+    assert db.get_run(args["run_id"])["status"] == "active"
