@@ -22,7 +22,7 @@ from test_hook_latency import _populate
 from orchestrator import workspace_mgr as wm
 
 
-def measure(tmp: Path, files: int, legacy_reads: bool) -> dict:
+def measure(tmp: Path, files: int, legacy_reads: bool, mixed: bool) -> dict:
     os.environ["CODEX_HOME"] = str(tmp / "codex-home")
     project, peer = tmp / "project", tmp / "peer"
     project.mkdir()
@@ -30,6 +30,14 @@ def measure(tmp: Path, files: int, legacy_reads: bool) -> dict:
     for name, content in (("app.py", "VALUE = 1\n"), ("lib.py", "LIB = 1\n"), ("other.txt", "unowned\n")):
         (project / name).write_text(content, encoding="utf-8")
     _populate(project, files)
+    if mixed:
+        deep = project.joinpath("bulk", *("deep" for _ in range(12)))
+        deep.mkdir(parents=True)
+        for i, size in enumerate((0, 4097, 1024 * 1024, 16 * 1024 * 1024)):
+            (deep / f"data-{i}.bin").write_bytes(bytes(size))
+    # The two approved edits only replace a single digit. Logical bytes, not physical disk IO.
+    sizes = [entry.stat().st_size for entry in project.rglob("*") if entry.is_file()]
+    assert len(sizes) == files + 3 + (4 if mixed else 0)
     settings = gate.Settings(data_dir=tmp / "data", port_range=(29350, 29390))
     with gate.Database(settings=settings) as db, ThreadPoolExecutor(3) as pool, pytest.MonkeyPatch.context() as mp:
         board = gate.BoardService(db, settings)
@@ -134,6 +142,7 @@ def measure(tmp: Path, files: int, legacy_reads: bool) -> dict:
         assert set(result["cleaned_workspaces"]) == {s["workspace_id"] for s in steps}
         for *_, filename, expected in gate.PLAN:
             assert (project / filename).read_text(encoding="utf-8").strip() == expected
+        assert scans and all(row[2] == len(sizes) for row in scans)
         peak = None
         if sys.platform == "win32":
             import win32api
@@ -144,7 +153,8 @@ def measure(tmp: Path, files: int, legacy_reads: bool) -> dict:
             latencies = sorted(ms for k, _, ms in samples if k == kind)
             stats[kind] = dict(n=len(latencies), p95_ms=latencies[math.ceil(.95 * len(latencies)) - 1],
                                max_ms=latencies[-1])
-        return dict(files=files, workflow_s=elapsed, inspection=reads, closeout_s=phases[-1][1], peer=stats,
+        return dict(files=files, mixed=mixed, tree_bytes=sum(sizes), workflow_s=elapsed,
+                    inspection=reads, closeout_s=phases[-1][1], peer=stats,
                     slowest_writer_ms=max(locks, key=lambda row: row[2]), rpc_scans=sum(s[0] not in
                     {"collector", "workspace_diff", "workspace_status", "workspace_merge_preview"} for s in scans),
                     locked_scans=sum(s[3] for s in scans), process_cpu_s=cpu, peak_working_set_bytes=peak,
@@ -156,11 +166,12 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--files", type=int, default=40000)
     parser.add_argument("--legacy-reads", action="store_true")
+    parser.add_argument("--mixed", action="store_true", help="add deep directories and binary files through 16 MiB")
     args = parser.parse_args()
     if args.files < 0 or (Path.cwd().parent / ".git").exists() or args.output.exists():
         parser.error("Use a non-negative file count, a non-Git parent and a fresh output path")
     with tempfile.TemporaryDirectory(prefix="tri-snapshot-", dir=Path.cwd().parent) as d:
-        report = measure(Path(d), args.files, args.legacy_reads)
+        report = measure(Path(d), args.files, args.legacy_reads, args.mixed)
     with args.output.open("x", encoding="utf-8") as out:
         json.dump(report, out, indent=2)
     print({k: v for k, v in report.items() if k not in {"phases", "scans", "transactions_ms", "peer_samples_ms"}})
