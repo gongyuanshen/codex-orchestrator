@@ -23,10 +23,11 @@ def test_pre_cancel_creates_no_process(tmp_path):
     assert not (tmp_path / 'created').exists()
 
 
-def test_root_exit_with_child_is_incomplete(tmp_path):
+@pytest.mark.parametrize('python', sorted({sys.executable, sys._base_executable}) if sys.platform == 'win32' else [sys.executable])
+def test_root_exit_with_child_is_incomplete(tmp_path, python):
     with (tmp_path / 'out').open('wb') as out, (tmp_path / 'err').open('wb') as err:
         with pytest.raises(ProcessFailure, match='descendants') as failure:
-            run_owned([sys.executable, '-c', 'import subprocess,sys;subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"])'], str(tmp_path), dict(__import__('os').environ), 5, out, err)
+            run_owned([python, '-c', 'import subprocess,sys;subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"])'], str(tmp_path), dict(__import__('os').environ), 5, out, err)
         assert failure.value.exit_code == 0
 
 
@@ -144,6 +145,47 @@ def test_posix_timeout_and_cancel_real_group(tmp_path):
         assert run_owned([sys.executable, '-c', 'raise SystemExit(7)'], str(tmp_path), {}, 5, out, err) == 7
         with pytest.raises(ProcessFailure, match='timeout'):
             run_owned([sys.executable, '-c', 'import time;time.sleep(30)'], str(tmp_path), {}, .1, out, err)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows Job accounting')
+@pytest.mark.parametrize('list_error', [False, True])
+def test_signaled_root_with_late_job_accounting_needs_empty_membership(tmp_path, monkeypatch, list_error):
+    import ctypes
+    import os
+    real_dll = ctypes.WinDLL
+    queries = []
+
+    class LateAccounting:
+        def __init__(self):
+            self.real = real_dll('kernel32', use_last_error=True)
+
+            def query(job, kind, data, size, length):
+                queries.append(kind)
+                if kind == 3 and list_error:
+                    ctypes.set_last_error(5)
+                    return 0
+                native = self.real.QueryInformationJobObject
+                native.argtypes, native.restype = query.argtypes, query.restype
+                result = native(job, kind, data, size, length)
+                if result and queries == [1]:
+                    data._obj.active = 1  # Replay the single stale count, never a successful exit.
+                return result
+
+            self.QueryInformationJobObject = query
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *a, **k: LateAccounting())
+    with (tmp_path / 'out').open('wb') as out, (tmp_path / 'err').open('wb') as err:
+        args = ([sys._base_executable, '-c', 'raise SystemExit(7)'], str(tmp_path), dict(os.environ), 5, out, err)
+        if list_error:
+            with pytest.raises(ProcessFailure, match='JobObjectBasicProcessIdList') as failure:
+                run_owned(*args)
+            assert failure.value.status == 'collection_failed'
+        else:
+            assert run_owned(*args) == 7
+        assert queries[:3] == [1, 3, 1]
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows Job fault injection')

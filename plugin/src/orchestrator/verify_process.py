@@ -83,6 +83,9 @@ def run_owned(argv, cwd, env, timeout, stdout, stderr, *, cancel=None):
     class ACCOUNT(C.Structure):
         _fields_ = [('user', C.c_longlong), ('kernel', C.c_longlong), ('period_user', C.c_longlong), ('period_kernel', C.c_longlong), ('faults', W.DWORD), ('total', W.DWORD), ('active', W.DWORD), ('terminated', W.DWORD)]
 
+    class PROCESS_IDS(C.Structure):
+        _fields_ = [('assigned', W.DWORD), ('listed', W.DWORD), ('pid', S)]
+
     class STARTUP(C.Structure):
         _fields_ = [('cb', W.DWORD), ('reserved', W.LPWSTR), ('desktop', W.LPWSTR), ('title', W.LPWSTR), ('x', W.DWORD), ('y', W.DWORD), ('width', W.DWORD), ('height', W.DWORD), ('chars_x', W.DWORD), ('chars_y', W.DWORD), ('fill', W.DWORD), ('flags', W.DWORD), ('show', W.WORD), ('reserved_bytes', W.WORD), ('reserved_ptr', P), ('stdin', H), ('stdout', H), ('stderr', H)]
 
@@ -193,7 +196,14 @@ def run_owned(argv, cwd, env, timeout, stdout, stderr, *, cancel=None):
                 raise ProcessFailure('cancelled', 'cancellation requested')
             if time.monotonic() >= deadline:
                 raise ProcessFailure('timeout', 'command deadline exceeded')
-        if active():
+        remaining = active()
+        if remaining == 1:
+            # A signaled root can still count against the Job. Require both an empty PID list and zero accounting.
+            members = PROCESS_IDS()
+            checked(k.QueryInformationJobObject(job, 3, C.byref(members), C.sizeof(members), None),
+                    'JobObjectBasicProcessIdList')
+            remaining = members.assigned or members.listed or active()
+        if remaining:
             raise ProcessFailure('descendants_alive', 'root exited with active descendants', exit_code)
     except BaseException as exc:
         primary = exc

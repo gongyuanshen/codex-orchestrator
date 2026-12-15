@@ -245,6 +245,7 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 - **大型工作区。** 一次 `workspace_diff(include_review=True)` 即可取得状态、差异和合入预览。Windows 本地大项目分批复制、复用同一请求内的读进程，写入前仍逐文件复核 SHA-256。
 - **消息板。** 首屏显示最新 100 条消息，可向前翻页，断线重连后补读。JSON 和 Markdown 导出不再截断到前 10,000 条。
 - **关单。** 核对返回的任务与清理结果。回包丢失时给出只读核对方法，不自动重放写操作。
+- **Windows 验证。** 修复命令退出后可能误报仍有子进程的问题。遇到单个残留计数时，只有进程列表为空且计数归零才接受原退出码；仍有子进程或查询失败时继续阻止验收。
 - **实测。** 在同一台 Windows 电脑上，4 万文件非 Git 项目的 MCP/HTTP 两步流程中位数从 181.45 秒降至 81.48 秒，关单从 40.67 秒降至 12.67 秒。基线取 5 轮完整回包，新版取 3 轮；不含模型执行时间。详见[复测报告](docs/verification/v1.0.7-performance-candidate/report.md)。
 - 沿用 schema 11 和 workflow5，从 v1.0.7 升级无需迁移数据库。升级后请新开 Codex 会话。
 
