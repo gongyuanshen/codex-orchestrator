@@ -887,6 +887,20 @@ class Database:
         yield self.connect()
 
     @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Read several WAL queries at one point in time, without ending a caller's transaction."""
+        with self.read_connection() as conn:
+            if conn.in_transaction:
+                yield conn
+                return
+            conn.execute("BEGIN DEFERRED;")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+
+    @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Serialize write transactions using an RLock + BEGIN IMMEDIATE (savepoints when nested)."""
         with self._write_lock:

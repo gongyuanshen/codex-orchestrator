@@ -1,6 +1,7 @@
 """HTTP history and export must follow one run's ordered, non-contiguous sequence."""
 import asyncio
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from starlette.testclient import TestClient
@@ -92,6 +93,25 @@ def test_exclusive_history_and_catchup_preserve_gaps_and_upper_bound(history):
                   "before_seq=2&through_seq=1", "since_seq=0&through_seq=99999999999999999999"):
         assert client.get(base + "/messages?" + query).status_code == 400, query
     assert client.get("/api/runs/missing/messages?since_seq=0").status_code == 404
+
+
+def test_mention_and_total_use_the_same_cursor_during_a_concurrent_read(history, monkeypatch):
+    client, db, rid, other = history
+    seqs = _seed(db, rid, other, 4)
+    read = db.list_read_cursors
+
+    def advance_after_read(run):
+        cursors = read(run)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(db.set_read_cursor, run, "reader", "__all__", seqs[-1]).result(timeout=3)
+        return cursors
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "list_read_cursors", advance_after_read)
+        unread = client.app.state.board.board_status(rid)["unread_by_worker"]["reader"]
+    assert unread["mentions"] == unread["total"] == 4
+    after = client.app.state.board.board_status(rid)["unread_by_worker"]["reader"]
+    assert after["mentions"] == after["total"] == 0
 
 
 def test_unread_across_all_and_per_channel_cursors_uses_real_sequences(history):

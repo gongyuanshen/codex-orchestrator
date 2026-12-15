@@ -609,13 +609,13 @@ class BoardService:
              if key not in {"snapshot_manifest", "snapshot_manifest_json"}}
             for ws in self.db.list_workspaces(run_id=run_id, include_files=False)
         ]
-        channels_info = self.board_channel_list(run_id)["channels"]
-        cursors = self.db.list_read_cursors(run_id)
         latest_task_packet = self.db.get_task_packet(run_id)
 
-        latest_seq = max(ch["latest_seq"] for ch in channels_info)
-        # Count a mention once per message. Do not deserialize the whole board for every status poll.
-        with self.db.read_connection() as conn:
+        # A reader may advance while we count; the totals and mentions must use the same cursors.
+        with self.db.read_snapshot() as conn:
+            channels_info = self.board_channel_list(run_id)["channels"]
+            cursors = self.db.list_read_cursors(run_id)
+            latest_seq = max(ch["latest_seq"] for ch in channels_info)
             mentions = dict(conn.execute("""
                 SELECT j.value, COUNT(DISTINCT m.seq)
                 FROM board_messages m CROSS JOIN json_each(m.mentions_json) j
@@ -803,42 +803,34 @@ class BoardService:
 
         t0 = time.perf_counter()
         ts = float(now) if now is not None else time.time()
-        with self.db.read_connection() as conn:
-            started_snapshot = False
-            if not conn.in_transaction:
-                conn.execute("BEGIN DEFERRED;")
-                started_snapshot = True
-            try:
-                run_row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
-                if run_row is None:
-                    raise NotFoundError(f"Run not found: {run_id}")
-                run = _run_from_row(run_row)
-                packet_row = conn.execute(
-                    "SELECT version, acceptance_criteria_json FROM task_packets "
-                    "WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+        with self.db.read_snapshot() as conn:
+            run_row = conn.execute("SELECT * FROM runs WHERE id = ?;", (run_id,)).fetchone()
+            if run_row is None:
+                raise NotFoundError(f"Run not found: {run_id}")
+            run = _run_from_row(run_row)
+            packet_row = conn.execute(
+                "SELECT version, acceptance_criteria_json FROM task_packets "
+                "WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+                (run_id,),
+            ).fetchone()
+            # Same WHERE / ORDER BY as WorkflowService.summary() so ties keep the same order.
+            step_rows = conn.execute(
+                f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
+                (run_id,),
+            ).fetchall()
+            subsets = [_checkpoint_subset(conn, row["id"]) for row in step_rows]
+            verifications = [
+                {"id": r["id"], "verdict": r["verdict"]}
+                for r in conn.execute(
+                    "SELECT v.id, v.verdict FROM verification_records v JOIN workflow_steps s "
+                    "ON s.id=v.step_id WHERE s.run_id=? ORDER BY v.created_at",
                     (run_id,),
-                ).fetchone()
-                # Same WHERE / ORDER BY as WorkflowService.summary() so ties keep the same order.
-                step_rows = conn.execute(
-                    f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
-                    (run_id,),
-                ).fetchall()
-                subsets = [_checkpoint_subset(conn, row["id"]) for row in step_rows]
-                verifications = [
-                    {"id": r["id"], "verdict": r["verdict"]}
-                    for r in conn.execute(
-                        "SELECT v.id, v.verdict FROM verification_records v JOIN workflow_steps s "
-                        "ON s.id=v.step_id WHERE s.run_id=? ORDER BY v.created_at",
-                        (run_id,),
-                    )
-                ]
-                latest_seq = int(conn.execute(
-                    "SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE run_id = ?;", (run_id,)
-                ).fetchone()[0])
-                counters = _fp_counters(conn, run_id)
-            finally:
-                if started_snapshot and conn.in_transaction:
-                    conn.execute("ROLLBACK;")
+                )
+            ]
+            latest_seq = int(conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE run_id = ?;", (run_id,)
+            ).fetchone()[0])
+            counters = _fp_counters(conn, run_id)
 
         workers_raw = self.db.list_workers(run_id=run_id)
         controls = self.db.list_worker_controls(run_id)
@@ -895,31 +887,23 @@ class BoardService:
 
     def stale_fingerprint(self, run_id: str) -> str | None:
         """hook_projection()'s stale_fingerprint alone (no native/worker projection); None if no run."""
-        with self.db.read_connection() as conn:
-            started_snapshot = False
-            if not conn.in_transaction:
-                conn.execute("BEGIN DEFERRED;")
-                started_snapshot = True
-            try:
-                run_row = conn.execute("SELECT status FROM runs WHERE id = ?;", (run_id,)).fetchone()
-                if run_row is None:
-                    return None
-                packet_row = conn.execute(
-                    "SELECT version FROM task_packets WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
-                    (run_id,),
-                ).fetchone()
-                step_rows = conn.execute(
-                    f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
-                    (run_id,),
-                ).fetchall()
-                fp_steps = []
-                for row in step_rows:
-                    subset, _ok, raw, _decoded = _checkpoint_subset(conn, row["id"])
-                    fp_steps.append(_fp_step_tuple(row, subset, raw))
-                counters = _fp_counters(conn, run_id)
-            finally:
-                if started_snapshot and conn.in_transaction:
-                    conn.execute("ROLLBACK;")
+        with self.db.read_snapshot() as conn:
+            run_row = conn.execute("SELECT status FROM runs WHERE id = ?;", (run_id,)).fetchone()
+            if run_row is None:
+                return None
+            packet_row = conn.execute(
+                "SELECT version FROM task_packets WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+                (run_id,),
+            ).fetchone()
+            step_rows = conn.execute(
+                f"SELECT {_HOOK_STEP_COLS} FROM workflow_steps WHERE run_id=? ORDER BY created_at",
+                (run_id,),
+            ).fetchall()
+            fp_steps = []
+            for row in step_rows:
+                subset, _ok, raw, _decoded = _checkpoint_subset(conn, row["id"])
+                fp_steps.append(_fp_step_tuple(row, subset, raw))
+            counters = _fp_counters(conn, run_id)
         packet_version = int(packet_row["version"]) if packet_row is not None else None
         return _stale_fingerprint(run_row["status"], packet_version, fp_steps, counters)
 
