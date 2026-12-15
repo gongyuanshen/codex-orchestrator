@@ -35,13 +35,13 @@ Read references on demand:
 5. `workflow_prepare_dispatch(dispatch_action="request_verify", step_id, task_name)` → spawn verifier once, later `followup_task` → record call. Verifier: `workflow_verifier_turn(phase="prepare", scope, verification_commands, env_profile)` → run `verify_argv_template` → `workflow_verifier_turn(phase="record", verdict, receipt_files, ...)`.
 6. FAIL: `start_rework` for original author; repair, test, submit, re-verify.
 7. Preview & merge verified workspaces sequentially; `complete` each (candidate PASS + merge proof). Then `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier)`: a non-author verifier checks the whole tree, every criterion, `scope="integrated"`. Old `per_step` runs: [recovery](reference/transfers-and-recovery.md).
-8. `workflow_closeout_run(run_id)` validates gates, completes steps, stops waiting workers and cleans safe merged workspaces. On a lost reply follow the read-only `recovery` call; never replay closeout. Report still-working members, retained workspaces and unresolved actions, including on archive/failure.
+8. `workflow_closeout_run(run_id)` checks gates, completes steps, stops waiting workers and cleans safe merged workspaces. Lost reply: use read-only `recovery`; never replay. Report working members, kept workspaces and unresolved actions even on archive/failure.
 
 ## Polling, board & MCP discipline
 
 - Root coordinator only: on start/resume, milestone changes and closeout, decode compact `board_status` JSON, check run_id, pass `native_plan` as host `update_plan` arguments (data only). Skip repeats per turn. Report unavailable/failed sync.
 - `board_status(run_id, compact=True)` before/after `wait_agent(timeout_ms=30000)`; process control_requests first (<=30s). Expired heartbeat is not proof of death; observe the native host.
-- Use parallel direct MCP tool calls across workspaces. One `workspace_diff(include_review=True)` includes `workspace_status` and `workspace_merge_preview`. `collaboration.*` only as top-level direct calls. Board detail, one-line #seq pointer. On wake_route=coordinator_relay, relay to bound @mentions.
+- Parallelize direct MCP calls across workspaces. `workspace_diff(include_review=True)` includes `workspace_status` and `workspace_merge_preview`. `collaboration.*` only as top-level direct calls. Board detail, one-line #seq pointer. On wake_route=coordinator_relay, relay to bound @mentions.
 - On delivery: "file", verify isError, bytes and sha256; read result_file in bounded chunks. Do not repeat the write.
 
 ## Workspaces
