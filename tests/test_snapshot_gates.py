@@ -110,6 +110,33 @@ def test_evidence_modified_after_insert_rolls_back_the_verification(env, tmp_pat
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows guarded commit sharing")
+def test_merge_and_closeout_parse_receipts_outside_writer(env, tmp_path, monkeypatch):
+    from orchestrator import verify_runner
+
+    project, db, rpc = env
+    validate = verify_runner.validate_receipt
+    calls = []
+    phase = None
+
+    def traced(*a, **kw):
+        if phase in {"workspace_merge", "workflow_closeout_run"}:
+            calls.append((phase, getattr(db._local, "tx_depth", 0)))
+        return validate(*a, **kw)
+
+    def invoke(tool, **kw):
+        nonlocal phase
+        phase = tool
+        return rpc(tool, **kw)
+
+    monkeypatch.setattr(verify_runner, "validate_receipt", traced)
+    _, args = _review((project, db, invoke), tmp_path)
+    invoke("workflow_verifier_turn", **args)
+    invoke("workflow_closeout_run", run_id=args["run_id"])
+    assert {name for name, _ in calls} == {"workspace_merge", "workflow_closeout_run"}
+    assert all(depth == 0 for _, depth in calls), calls
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows guarded commit sharing")
 def test_changed_record_cannot_reuse_an_earlier_step_check(env, tmp_path, monkeypatch):
     _, db, rpc = env
     _, args = _review(env, tmp_path)
@@ -124,6 +151,32 @@ def test_changed_record_cannot_reuse_an_earlier_step_check(env, tmp_path, monkey
 
     monkeypatch.setattr(db, "update_run_with_effects", corrupt)
     with pytest.raises(WorkflowConflictError, match="verification changed"):
+        rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert db.get_run(args["run_id"])["status"] == "active"
+
+
+def test_equal_bytes_at_a_redirected_receipt_path_are_not_the_recorded_output(env, tmp_path, monkeypatch):
+    _, db, rpc = env
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    original = db.update_run_with_effects
+    path = tmp_path / "final" / "0000.stdout"
+    replacement = tmp_path / "unrelated.log"
+    replacement.write_bytes(path.read_bytes())
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(replacement)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows symlink privilege not available")
+
+    def redirect(*a, **kw):
+        link.replace(path)
+        return original(*a, **kw)
+
+    monkeypatch.setattr(db, "update_run_with_effects", redirect)
+    with pytest.raises(WorkflowConflictError):
         rpc("workflow_closeout_run", run_id=args["run_id"])
     assert db.get_run(args["run_id"])["status"] == "active"
 

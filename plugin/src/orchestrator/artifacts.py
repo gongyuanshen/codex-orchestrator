@@ -172,6 +172,7 @@ def capture_evidence(paths: list[str]) -> list[dict[str, str]]:
 def evidence_current(manifest: list[dict[str, str]]) -> bool:
     for item in manifest:
         path = Path(item['path'])
-        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != item['sha256']:
+        # capture_evidence stores the resolved path. A redirected log is not the recorded output.
+        if not path.is_file() or path.resolve(strict=True) != path or hashlib.sha256(path.read_bytes()).hexdigest() != item['sha256']:
             return False
     return True

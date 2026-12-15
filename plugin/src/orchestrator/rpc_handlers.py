@@ -3709,6 +3709,7 @@ class RpcDispatcher:
         if problem:
             raise WorkflowConflictError(problem)
         stale_steps: list[dict[str, Any]] = []
+        approvals = []
         # One live scan per capture scope for this precheck; the commit transaction below re-validates afresh.
         recaptures: dict[Any, Any] = {}
 
@@ -3716,6 +3717,7 @@ class RpcDispatcher:
             # Stale integrated evidence still blocks; collect every stale step so the 409 names them all.
             try:
                 self.workflow._valid_verification(step, "integrated", recaptures=recaptures)
+                approvals.append((step, "integrated"))
             except WorkflowConflictError as exc:
                 if not is_stale_evidence(exc):
                     raise
@@ -3735,6 +3737,7 @@ class RpcDispatcher:
                 if step["state"] == "ready_to_merge":
                     try:
                         candidate = self.workflow._valid_verification(step, "candidate", recaptures=recaptures)
+                        approvals.append((step, "candidate"))
                     except StaleVerificationEvidence as exc:
                         raise WorkflowConflictError(
                             f"Step {step['step_key']} ({step['id']}): {exc}; request_verify for a fresh integrated review"
@@ -3796,7 +3799,9 @@ class RpcDispatcher:
         raw_summary = args.get("summary")
         # Never use precheck bytes as authority. Rehash after all checkout inspections, before BEGIN.
         roots = [Path(root) for root, paths, mode in recaptures if paths is None and mode == "snapshot"]
-        with self.workflow.snapshot_transaction(run_id, roots, steps=steps_by_id.values()) as (_, gate):
+        with self.workflow.snapshot_transaction(
+            run_id, roots, steps=steps_by_id.values(), approvals=approvals,
+        ) as (_, gate):
             gate.require_settled_work(run_id)
             if (self.db.get_task_packet(run_id) != packet
                     or {s["id"] for s in gate._steps_light(run_id)} != steps_by_id.keys()

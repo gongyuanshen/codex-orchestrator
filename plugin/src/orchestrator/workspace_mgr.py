@@ -1909,7 +1909,9 @@ class WorkspaceManager:
                           "operations": changes, "staging_dir": str(staging), "strategy": strategy}
             guarded = self.db.get_run(ws["run_id"])["workflow_version"] == 5
             # Staging is not authority: re-read both sides before persisting the apply checkpoint.
-            with service.snapshot_transaction(ws["run_id"], [source, root] if guarded else [], steps=[step]) as (_, gate):
+            with service.snapshot_transaction(
+                ws["run_id"], [source, root] if guarded else [], steps=[step], approvals=[(step, "candidate")],
+            ) as (_, gate):
                 if self._require_workspace(ws["id"]) != ws:
                     raise WorkspaceConflictError("Workspace changed during merge preparation")
                 if "triignore" not in manifest:

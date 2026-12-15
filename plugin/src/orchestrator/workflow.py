@@ -397,11 +397,12 @@ class WorkflowService:
         self.db = db
         self.workspaces = WorkspaceManager(db)
         self._commit_reads: dict[str, dict] = {}
-        self._commit_checks: dict[str, tuple[dict, dict]] | None = None
+        self._commit_checks: dict[tuple[str, str], tuple[dict, dict]] | None = None
 
     @contextmanager
     def snapshot_transaction(
         self, run_id: str, roots: Iterable[Path], *, steps: Iterable[dict] = (),
+        approvals: Iterable[tuple[dict, str]] = (),
     ) -> Iterator[tuple[sqlite3.Connection, WorkflowService]]:
         """Walk local trees off-lock, then verify the live bytes immediately before commit."""
         gate = WorkflowService(self.db)
@@ -420,6 +421,12 @@ class WorkflowService:
                     watched[root] = window
                     gate._commit_reads[str(root)] = capture_content(root)
 
+            # Parse receipts against this read window, not the earlier status/preflight scan.
+            if watched:
+                with self.db.read_snapshot():
+                    for step, scope in approvals:
+                        gate._valid_verification(step, scope)
+
             with self.db.transaction() as conn:
                 for step in steps:
                     if gate.get_step(step['id']) != step:
@@ -432,9 +439,15 @@ class WorkflowService:
                 for root, window in watched.items():
                     if changed_file := window.first_changed_file(gate._commit_reads[str(root)]['manifest']):
                         raise WorkflowConflictError(f'Snapshot changed during commit: {changed_file}')
-                for verification, _ in gate._commit_checks.values():
+                for verification, artifact in gate._commit_checks.values():
                     if not evidence_current(verification['evidence_manifest']):
                         raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
+                    if 'verification_manifest' in artifact['descriptor']:
+                        from orchestrator.verify_runner import validate_manifest
+                        try:
+                            validate_manifest(artifact['descriptor']['verification_manifest'])
+                        except (OSError, ValueError) as exc:
+                            raise WorkflowConflictError(f'Verification inputs changed before commit: {exc}') from exc
                 for root, window in watched.items():
                     if window.changed():
                         raise WorkflowConflictError(f'Snapshot still changing during commit: {root}')
@@ -2018,7 +2031,7 @@ class WorkflowService:
                 self._set(step, 'integrated_review')
             record = self._verification(identity)
             if self._commit_checks is not None:
-                self._commit_checks[identity] = (record, artifact)
+                self._commit_checks[step_id, artifact['scope']] = (record, artifact)
             return record
 
     def _verification(self, identity: str) -> dict:
@@ -2080,13 +2093,14 @@ class WorkflowService:
                 raise WorkflowConflictError('Approved artifact scope does not cover the current delivery')
             if {x['criterion'] for x in v['criteria_results']} != set(step['criteria']):
                 raise WorkflowConflictError('The verified criteria do not match the current contract')
-            # Step completion and run completion inspect the same receipt in one transaction.
-            # Both reload its bindings; the tree and evidence files are rehashed at commit.
+            # Only identical rows in this inspection can share parsing. The transaction still
+            # reloads the approval and bindings; the tree and raw evidence are rehashed at commit.
             descriptor = artifact['descriptor']
             guarded = (descriptor['mode'] == 'snapshot' and descriptor['paths'] is None
                        and descriptor['root'] in self._commit_reads)
-            if guarded and self._commit_checks is not None and v['id'] in self._commit_checks:
-                if self._commit_checks[v['id']] != (v, artifact):
+            key = step['id'], scope
+            if guarded and self._commit_checks is not None and key in self._commit_checks:
+                if self._commit_checks[key] != (v, artifact):
                     raise WorkflowConflictError('Approved verification changed during commit')
                 return artifact
             if not evidence_current(v['evidence_manifest']) or not self._artifact_current(artifact, recaptures, deadline=deadline):
@@ -2107,7 +2121,7 @@ class WorkflowService:
                 if not set(paths) <= {item['path'] for item in v['evidence_manifest']}:
                     raise WorkflowConflictError('Receipt outputs are missing from original evidence chain')
             if self._commit_checks is not None:
-                self._commit_checks[v['id']] = (v, artifact)
+                self._commit_checks[key] = (v, artifact)
             return artifact
         if scope == 'integrated' and step['checkpoint'].get('integrated_reuse'):
             return self._reused_integrated(step, recaptures=recaptures, deadline=deadline)
