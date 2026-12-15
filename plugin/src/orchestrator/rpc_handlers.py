@@ -3764,7 +3764,7 @@ class RpcDispatcher:
         workspaces = self.db.list_workspaces(run_id=run_id, include_files=False)
         merged_ws = [ws for ws in workspaces if ws["status"] == "merged"]
         for ws in merged_ws:
-            ws_status = self.workspace_mgr.workspace_status(ws["id"])
+            ws_status = self.workspace_mgr.checkout_status(ws["id"])
             if ws_status.get("dirty") or ws_status.get("has_uncommitted_changes"):
                 raise WorkspaceCleanupGuardError(
                     f"Refusing closeout cleanup for workspace {ws['id']}: uncommitted changes ({ws_status.get('uncommitted_files')})"

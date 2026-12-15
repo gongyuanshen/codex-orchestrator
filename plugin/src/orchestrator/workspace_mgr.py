@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -586,12 +586,17 @@ def _estimate_snapshot_size(
     return total_bytes, file_count
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class _SnapshotComparison:
     root: Path
     baseline: dict[str, str]
     files: dict[str, str]
-    root_files: dict[str, str]
+    triignore: _TriIgnoreMatcher
+
+    @cached_property
+    def root_files(self) -> dict[str, str]:
+        # One comparison lives for one read only. Cleanup needs no main-tree comparison.
+        return _scan_snapshot_files(self.root, exclude_root_files=ENV_FILENAMES, triignore=self.triignore)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1311,7 +1316,11 @@ class WorkspaceManager:
         )
         return self.commit_workspace_record(prepared)
 
-    def workspace_status(self, workspace_id: str) -> dict[str, Any]:
+    def checkout_status(self, workspace_id: str) -> dict[str, Any]:
+        """Check just the live checkout against its recorded baseline, never a previous inspection."""
+        return self.workspace_status(workspace_id, include_root=False)
+
+    def workspace_status(self, workspace_id: str, *, include_root: bool = True) -> dict[str, Any]:
         """Inspect current git or snapshot status of a workspace."""
         ws = self._require_workspace(workspace_id)
         ws_path = Path(ws["path"])
@@ -1393,7 +1402,7 @@ class WorkspaceManager:
                 "porcelain_lines": raw_lines,
             }
 
-        return self._snapshot_status(ws, self._compare_snapshot(ws))
+        return self._snapshot_status(ws, self._compare_snapshot(ws), include_root=include_root)
 
     def _compare_snapshot(self, ws: dict[str, Any]) -> _SnapshotComparison:
         manifest = ws.get("snapshot_manifest") or {}
@@ -1401,21 +1410,15 @@ class WorkspaceManager:
         triignore = _snapshot_triignore(ws, project_root)
         baseline = _filter_snapshot_baseline(manifest.get("files") or {}, triignore=triignore)
         files = _scan_snapshot_files(Path(ws["path"]), exclude_root_files=ENV_FILENAMES, triignore=triignore)
-        root_files = _scan_snapshot_files(project_root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
-        return _SnapshotComparison(project_root, baseline, files, root_files)
+        return _SnapshotComparison(project_root, baseline, files, triignore)
 
     @staticmethod
-    def _snapshot_status(ws: dict[str, Any], snapshot: _SnapshotComparison) -> dict[str, Any]:
+    def _snapshot_status(ws: dict[str, Any], snapshot: _SnapshotComparison, *, include_root: bool = True) -> dict[str, Any]:
         workspace_id = ws["id"]
-        baseline, ws_files, root_files = snapshot.baseline, snapshot.files, snapshot.root_files
+        baseline, ws_files = snapshot.baseline, snapshot.files
         added = sorted(p for p in ws_files if p not in baseline)
         deleted = sorted(p for p in baseline if p not in ws_files)
         modified = sorted(p for p in ws_files if p in baseline and ws_files[p] != baseline[p])
-        root_changed = sorted(
-            p
-            for p in (set(baseline) | set(root_files))
-            if root_files.get(p) != baseline.get(p)
-        )
         changed_files = sorted(set(added) | set(modified) | set(deleted))
         dirty = len(changed_files) > 0
         porcelain_lines = (
@@ -1424,7 +1427,7 @@ class WorkspaceManager:
             + [f"D  {p}" for p in deleted]
         )
 
-        return {
+        result = {
             "workspace_id": workspace_id,
             "run_id": ws["run_id"],
             "worker_name": ws["worker_name"],
@@ -1444,10 +1447,15 @@ class WorkspaceManager:
             "added_files": added,
             "modified_files": modified,
             "deleted_files": deleted,
-            "root_changed_files": root_changed,
             "porcelain": "\n".join(porcelain_lines),
             "porcelain_lines": porcelain_lines,
         }
+        if include_root:
+            root_files = snapshot.root_files
+            result["root_changed_files"] = sorted(
+                p for p in baseline.keys() | root_files.keys() if root_files.get(p) != baseline.get(p)
+            )
+        return result
 
     def workspace_diff(self, workspace_id: str, *, include_review: bool = False) -> dict[str, Any]:
         """Optionally include status and merge preview from this same read, never a previous RPC."""
@@ -1703,7 +1711,7 @@ class WorkspaceManager:
                 }
 
         snapshot = self._compare_snapshot(ws)
-        changed = self._snapshot_status(ws, snapshot)["changed_files"]
+        changed = self._snapshot_status(ws, snapshot, include_root=False)["changed_files"]
         return self._snapshot_preview(ws, snapshot, changed)
 
     @staticmethod
@@ -2348,7 +2356,7 @@ class WorkspaceManager:
                     and not any(ws_path.iterdir())
                 )
                 if not is_empty_git_shell:
-                    status_info = self.workspace_status(workspace_id)
+                    status_info = self.checkout_status(workspace_id)
                     if status_info["dirty"] or status_info["has_uncommitted_changes"]:
                         raise WorkspaceCleanupGuardError(
                             f"Refusing cleanup for workspace {workspace_id}: workspace has uncommitted changes ({status_info['uncommitted_files']})"
@@ -2414,16 +2422,16 @@ class WorkspaceManager:
         +A:0 / ~M:0 / -D:0, and Git merged-commit proof + branch/HEAD invariants)
         without bypassing ``WorkspaceCleanupGuardError`` boundaries.
         """
-        return self._workspace_gc_safety(self._require_workspace(workspace_id), self.workspace_status)
+        return self._workspace_gc_safety(self._require_workspace(workspace_id), self.checkout_status)
 
     def workspace_storage_checks(
         self, ws: dict[str, Any], *, gc_details: bool = False,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Read-only verdicts for one storage inventory row, never used as removal authority."""
         if ws["status"] == "merged":
-            return self._workspace_gc_safety(ws, self.workspace_status), None
+            return self._workspace_gc_safety(ws, self.checkout_status), None
         # GC and explicit discard have different guard reasons but inspect the same checkout.
-        read_status = cache(self.workspace_status)
+        read_status = cache(self.checkout_status)
         discard = self._workspace_discard_check(ws, read_status)
         if ws["mode"] == "snapshot" and "added_count" in discard and not gc_details:
             return None, discard
@@ -2870,7 +2878,7 @@ class WorkspaceManager:
 
     def workspace_discard_check(self, workspace_id: str) -> dict[str, Any]:
         """Read-only: may this workspace be discarded?  Never mutates disk or state.db."""
-        return self._workspace_discard_check(self._require_workspace(workspace_id), self.workspace_status)
+        return self._workspace_discard_check(self._require_workspace(workspace_id), self.checkout_status)
 
     def _workspace_discard_check(
         self, ws: dict[str, Any], read_status: Callable[[str], dict[str, Any]],

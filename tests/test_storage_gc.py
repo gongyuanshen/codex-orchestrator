@@ -640,7 +640,9 @@ def test_report_and_gc_preview_share_one_snapshot_comparison(tmp_path: Path, mon
             "Run status is 'failed' (must be 'completed' or 'archived'); "
             "Workspace status is 'active', not 'merged' (+A:0, ~M:0)"
         )
-        assert (report_hashes, digest.call_count) == (2, 2)
+        # Each pass checks the checkout once; neither verdict depends on the project tree.
+        assert (report_hashes, digest.call_count) == (1, 1)
+        assert digest.call_args.args[0] == Path(ws["path"]) / "blob.bin"
     finally:
         db.close()
 
