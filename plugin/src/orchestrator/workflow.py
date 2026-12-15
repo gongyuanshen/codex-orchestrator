@@ -1,6 +1,7 @@
 """Persisted Route A contracts; host dispatch remains the native coordinator's job."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
@@ -396,6 +397,7 @@ class WorkflowService:
         self.db = db
         self.workspaces = WorkspaceManager(db)
         self._commit_reads: dict[str, dict] = {}
+        self._commit_checks: dict[str, tuple[dict, dict]] | None = None
 
     @contextmanager
     def snapshot_transaction(
@@ -404,6 +406,8 @@ class WorkflowService:
         """Walk local trees off-lock, then verify the live bytes immediately before commit."""
         gate = WorkflowService(self.db)
         with ExitStack() as stack:
+            gate._commit_checks = {}
+            stack.callback(setattr, gate, '_commit_checks', None)
             stack.callback(gate._commit_reads.clear)
             watched = {}
             # Without a local subtree notification, retain the in-transaction content check.
@@ -428,6 +432,9 @@ class WorkflowService:
                 for root, window in watched.items():
                     if changed_file := window.first_changed_file(gate._commit_reads[str(root)]['manifest']):
                         raise WorkflowConflictError(f'Snapshot changed during commit: {changed_file}')
+                for verification, _ in gate._commit_checks.values():
+                    if not evidence_current(verification['evidence_manifest']):
+                        raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
                 for root, window in watched.items():
                     if window.changed():
                         raise WorkflowConflictError(f'Snapshot still changing during commit: {root}')
@@ -1827,10 +1834,11 @@ class WorkflowService:
     def _frozen_manifest(artifact: dict) -> dict:
         descriptor = artifact['descriptor']
         manifest = descriptor['verification_manifest']
-        if digest(manifest) != descriptor['verification_manifest_digest']:
+        encoded = _json(manifest).encode('utf-8')
+        if hashlib.sha256(encoded).hexdigest() != descriptor['verification_manifest_digest']:
             raise ValueError('Frozen verification manifest digest mismatch')
         path = Path(descriptor['verification_manifest_path'])
-        if path.read_bytes() != _json(manifest).encode('utf-8'):
+        if path.read_bytes() != encoded:
             raise ValueError('Frozen verification manifest file changed')
         for key in ('artifact_id', 'step_id', 'scope', 'packet_version', 'attempt', 'contract_revision'):
             expected = artifact['id'] if key == 'artifact_id' else artifact[key]
@@ -2008,7 +2016,10 @@ class WorkflowService:
                 self._set(step, 'ready_to_merge')
             else:
                 self._set(step, 'integrated_review')
-            return self._verification(identity)
+            record = self._verification(identity)
+            if self._commit_checks is not None:
+                self._commit_checks[identity] = (record, artifact)
+            return record
 
     def _verification(self, identity: str) -> dict:
         with self.db.read_connection() as conn:
@@ -2069,6 +2080,15 @@ class WorkflowService:
                 raise WorkflowConflictError('Approved artifact scope does not cover the current delivery')
             if {x['criterion'] for x in v['criteria_results']} != set(step['criteria']):
                 raise WorkflowConflictError('The verified criteria do not match the current contract')
+            # Step completion and run completion inspect the same receipt in one transaction.
+            # Both reload its bindings; the tree and evidence files are rehashed at commit.
+            descriptor = artifact['descriptor']
+            guarded = (descriptor['mode'] == 'snapshot' and descriptor['paths'] is None
+                       and descriptor['root'] in self._commit_reads)
+            if guarded and self._commit_checks is not None and v['id'] in self._commit_checks:
+                if self._commit_checks[v['id']] != (v, artifact):
+                    raise WorkflowConflictError('Approved verification changed during commit')
+                return artifact
             if not evidence_current(v['evidence_manifest']) or not self._artifact_current(artifact, recaptures, deadline=deadline):
                 raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
             if self.db.get_run(step['run_id'])['workflow_version'] in {3, 4, 5}:
@@ -2086,6 +2106,8 @@ class WorkflowService:
                     raise WorkflowConflictError('Approved receipt is stale: ' + str(exc)) from exc
                 if not set(paths) <= {item['path'] for item in v['evidence_manifest']}:
                     raise WorkflowConflictError('Receipt outputs are missing from original evidence chain')
+            if self._commit_checks is not None:
+                self._commit_checks[v['id']] = (v, artifact)
             return artifact
         if scope == 'integrated' and step['checkpoint'].get('integrated_reuse'):
             return self._reused_integrated(step, recaptures=recaptures, deadline=deadline)

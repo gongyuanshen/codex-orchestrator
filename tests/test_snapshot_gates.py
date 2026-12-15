@@ -90,6 +90,66 @@ def test_same_stamp_edit_at_final_commit_rolls_back_step_and_run(env, tmp_path, 
     assert all(ws["status"] == "merged" for ws in db.list_workspaces(run_id=args["run_id"]))
 
 
+def test_evidence_modified_after_insert_rolls_back_the_verification(env, tmp_path, monkeypatch):
+    _, db, rpc = env
+    _, args = _review(env, tmp_path)
+    before = db.board_message_range(args["run_id"])
+    original = WorkflowService.record
+
+    def change_after_record(*a, **kw):
+        result = original(*a, **kw)
+        (tmp_path / "final" / "0000.stderr").write_bytes(b"changed during commit")
+        return result
+
+    monkeypatch.setattr(WorkflowService, "record", change_after_record)
+    with pytest.raises(WorkflowConflictError):
+        rpc("workflow_verifier_turn", **args)
+    service = WorkflowService(db)
+    assert not service._latest_verification(service.get_step(args["step_id"]), "integrated")
+    assert db.board_message_range(args["run_id"]) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows guarded commit sharing")
+def test_changed_record_cannot_reuse_an_earlier_step_check(env, tmp_path, monkeypatch):
+    _, db, rpc = env
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    original = db.update_run_with_effects
+
+    def corrupt(*a, **kw):
+        rows = db.connect().execute("UPDATE verification_records SET request_digest=? WHERE artifact_id=?",
+                                    ("0" * 64, args["artifact_id"]))
+        assert rows.rowcount == 1
+        return original(*a, **kw)
+
+    monkeypatch.setattr(db, "update_run_with_effects", corrupt)
+    with pytest.raises(WorkflowConflictError, match="verification changed"):
+        rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert db.get_run(args["run_id"])["status"] == "active"
+
+
+@pytest.mark.parametrize("name", ["receipt.json", "0000.stdout"])
+def test_evidence_modified_after_run_update_still_rolls_back(env, tmp_path, monkeypatch, name):
+    _, db, rpc = env
+    _, args = _review(env, tmp_path)
+    rpc("workflow_verifier_turn", **args)
+    original = db.update_run_with_effects
+    path = tmp_path / "final" / name
+    before = path.read_bytes()
+
+    def change_after_update(*a, **kw):
+        result = original(*a, **kw)
+        path.write_bytes(before + b"!")
+        return result
+
+    monkeypatch.setattr(db, "update_run_with_effects", change_after_update)
+    with pytest.raises(WorkflowConflictError):
+        rpc("workflow_closeout_run", run_id=args["run_id"])
+    assert db.get_run(args["run_id"])["status"] == "active"
+    assert WorkflowService(db).get_step(args["step_id"])["state"] == "integrated_review"
+    assert all(ws["status"] == "merged" for ws in db.list_workspaces(run_id=args["run_id"]))
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Local Windows read window")
 @pytest.mark.parametrize("via", ["held-writer", "hardlink", "mapping"])
 def test_final_commit_reads_live_bytes_even_without_a_directory_signal(env, tmp_path, monkeypatch, via):
