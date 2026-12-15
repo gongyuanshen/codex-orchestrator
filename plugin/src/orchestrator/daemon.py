@@ -1104,7 +1104,8 @@ def create_app(
                         pass
             dispatcher.stale_monitor.shutdown()
             if stale_executor is not None:
-                stale_executor.shutdown(wait=False, cancel_futures=True)
+                # Cancel queued work; an active scan still owns a connection to this database.
+                await asyncio.to_thread(stale_executor.shutdown, wait=True, cancel_futures=True)
             if compactor is not None:
                 await asyncio.to_thread(compactor.stop)
             if manage_pid_file:

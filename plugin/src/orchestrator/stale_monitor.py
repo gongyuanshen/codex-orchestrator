@@ -73,7 +73,7 @@ class StaleEvidenceMonitor:
         self.projection_guard_sec = float(projection_guard_sec)
         self.legacy_deadline_sec = float(legacy_deadline_sec)
         self.bg_deadline_sec = float(bg_deadline_sec)
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._cache: dict[str, _Entry] = {}
         self._inflight: set[str] = set()
         self._rerun: dict[str, bool] = {}
@@ -182,10 +182,11 @@ class StaleEvidenceMonitor:
         try:
             with self._lock:
                 last = self._last_bg_start.get(run_id)
-            if last is not None:
-                wait = self.min_interval - (self._clock() - last)
-                if wait > 0:
-                    time.sleep(wait)
+                if last is not None:
+                    wait = self.min_interval - (self._clock() - last)
+                    self._lock.wait_for(lambda: self._closed, timeout=wait)
+                if self._closed:
+                    return
             if check_closeout and self.closeout_due_fn is not None and not self.closeout_due_fn(run_id):
                 return
             with self._lock:
@@ -219,3 +220,4 @@ class StaleEvidenceMonitor:
         with self._lock:
             self._closed = True
             self._rerun.clear()
+            self._lock.notify_all()

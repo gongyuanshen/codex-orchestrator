@@ -480,6 +480,46 @@ def test_kick_helper_resolves_the_run_and_is_a_noop_without_executor(env, stale_
     assert kicked == [rid, rid, rid]
 
 
+def test_daemon_joins_inflight_stale_read_before_closing_owned_db(tmp_path, monkeypatch):
+    import asyncio
+    from starlette.testclient import TestClient
+    from orchestrator.config import Settings
+    from orchestrator.daemon import create_app
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("TRI_ORCH_STALE_BACKGROUND", raising=False)
+    app = create_app(Settings(data_dir=tmp_path / "data"), start_watchdog=False, start_gc=False,
+                     stale_background=True)
+    entered, release = threading.Event(), threading.Event()
+    observed = []
+    try:
+        with TestClient(app):
+            db = app.state.db
+            run = db.create_run(project_root=tmp_path, mode="boost", title="inflight", is_git=False)
+            monitor = app.state.dispatcher.stale_monitor
+            shutdown = monitor.shutdown
+
+            def finish_read(rid):
+                entered.set()
+                assert release.wait(3)
+                observed.append(db.get_run(rid)["id"])
+                return None
+
+            def stopping():
+                shutdown()
+                # The event loop must remain free to finish the read while the executor drains.
+                asyncio.get_running_loop().call_later(.05, release.set)
+
+            monkeypatch.setattr(monitor, "fingerprint_fn", finish_read)
+            monkeypatch.setattr(monitor, "shutdown", stopping)
+            monitor._schedule(run["id"], check_closeout=False)
+            assert entered.wait(3)
+        assert observed == [run["id"]]
+        assert not monitor._inflight
+    finally:
+        release.set()
+
+
 def test_daemon_lifespan_wires_and_shuts_down_the_background_monitor(env, monkeypatch):
     from starlette.testclient import TestClient
     from orchestrator.daemon import create_app
