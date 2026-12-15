@@ -2146,12 +2146,7 @@ def create_app(
             raise WorkspaceCleanupGuardError(
                 f"Refusing cleanup for workspace {workspace_id}: status is {ws['status']!r}, must be 'merged'"
             )
-        ws_status = workspace_mgr.workspace_status(workspace_id)
-        if ws_status.get("dirty") or ws_status.get("has_uncommitted_changes"):
-            raise WorkspaceCleanupGuardError(
-                f"Refusing cleanup for workspace {workspace_id}: workspace has uncommitted changes ({ws_status.get('uncommitted_files')})"
-            )
-
+        # The manager checks the live checkout under its project lock, including Git retention proofs.
         res = workspace_mgr.workspace_cleanup(workspace_id, force=False)
         updated_ws = database.get_workspace(workspace_id)
         compact_ws = _compact_workspace_payload(updated_ws) if updated_ws is not None else None

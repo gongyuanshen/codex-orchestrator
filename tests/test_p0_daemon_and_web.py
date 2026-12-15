@@ -589,7 +589,9 @@ def test_swarm_snapshot_message_cap_preserves_global_sequence_gaps_and_reader_cu
 # ---------------------------------------------------------------------------
 
 
-def test_api_workspace_cleanup_strips_snapshot_manifest_from_http_and_sse(tmp_path: Path) -> None:
+def test_api_workspace_cleanup_strips_snapshot_manifest_from_http_and_sse(tmp_path: Path, monkeypatch) -> None:
+    from orchestrator import workspace_mgr
+
     project = tmp_path / "proj_b8"
     project.mkdir()
     for i in range(15):
@@ -610,6 +612,14 @@ def test_api_workspace_cleanup_strips_snapshot_manifest_from_http_and_sse(tmp_pa
             merge_res = ws_mgr.workspace_merge(ws["id"])
             assert merge_res["merged"] is True
 
+            scans = []
+            scan = workspace_mgr._scan_snapshot_files
+
+            def trace(root, **kwargs):
+                scans.append(root)
+                return scan(root, **kwargs)
+
+            monkeypatch.setattr(workspace_mgr, "_scan_snapshot_files", trace)
             sub_id, queue = app.state.event_bus.subscribe(run_id=run["id"])
             try:
                 async with httpx.AsyncClient(
@@ -617,6 +627,7 @@ def test_api_workspace_cleanup_strips_snapshot_manifest_from_http_and_sse(tmp_pa
                 ) as client:
                     resp = await client.post(f"/api/workspaces/{ws['id']}/cleanup", json={})
                     assert resp.status_code == 200, resp.text
+                    assert scans == [Path(ws["path"])]
                     payload = resp.json()
                     assert payload["ok"] is True
                     assert payload["workspace"]["id"] == ws["id"]
