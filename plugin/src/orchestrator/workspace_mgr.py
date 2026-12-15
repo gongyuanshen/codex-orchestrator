@@ -26,11 +26,6 @@ from typing import Any
 from orchestrator.config import Settings
 from orchestrator.db import Database, NotFoundError, resolve_execution_root
 
-if os.name == "nt":
-    import win32con
-    import win32event
-    import win32file
-
 logger = logging.getLogger(__name__)
 
 try:
@@ -150,12 +145,14 @@ def _short_run_id(run_id: str) -> str:
 
 
 def _win32_sha256(path: str) -> str:
+    import win32file
+
     # Open only for the duration of the read: even a delete-shared handle can block an editor's replace.
     try:
         handle = win32file.CreateFile(
-            path, win32con.GENERIC_READ,
-            win32con.FILE_SHARE_READ | win32con.FILE_SHARE_WRITE | win32con.FILE_SHARE_DELETE,
-            None, win32con.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
+            path, win32file.GENERIC_READ,
+            win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE,
+            None, win32file.OPEN_EXISTING, win32file.FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         try:
             h = hashlib.sha256()
@@ -556,6 +553,9 @@ def watch_snapshot(root: Path) -> Iterator[_SnapshotWindow | None]:
     if os.name != "nt":
         yield None
         return
+    import win32con
+    import win32event
+    import win32file
 
     if win32file.GetDriveType(root.anchor) != win32file.DRIVE_FIXED:
         yield None
