@@ -150,6 +150,60 @@ def test_combined_git_review_preserves_existing_results(tmp_path):
         }
 
 
+def test_snapshot_sizing_copy_and_captures_agree_on_nested_scope(tmp_path):
+    import time
+    from orchestrator import workspace_mgr
+    from orchestrator.artifacts import capture_content
+
+    root = tmp_path / "project"
+    nested = root / "目录" / "a" / "b"
+    (nested / "empty").mkdir(parents=True)
+    (nested / ".env").write_bytes(b"nested")
+    (nested / "blob").write_bytes(b"\0" * 130000)
+    (nested / "ignore").write_bytes(b"outside scope")
+    (root / ".env").write_bytes(b"private")
+    (root / ".triignore").write_bytes("目录/**/ignore\n".encode())
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "other").write_bytes(b"do not copy")
+    link = nested / "alias"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(external), str(link))
+    else:
+        link.symlink_to(external, target_is_directory=True)
+    db, mgr, rid = _setup_mgr(tmp_path, root)
+    with db:
+        ws = mgr.workspace_create(rid, "author", copy_env=False)
+        checkout = Path(ws["path"])
+        assert (checkout / "目录/a/b/empty").is_dir() and not (checkout / link.relative_to(root)).exists()
+        contents = capture_content(root)["manifest"]
+        assert set(contents) == {".triignore", "目录/a/b/.env", "目录/a/b/blob"}
+        assert contents == ws["snapshot_manifest"]["files"] == capture_content(root, deadline=time.monotonic() + 10)["manifest"]
+        assert capture_content(root, paths=["目录"])["manifest"] == {k: v for k, v in contents.items() if k != ".triignore"}
+        matcher = workspace_mgr._parse_triignore(workspace_mgr._read_triignore(root))
+        assert workspace_mgr._estimate_snapshot_size(root, copy_env=False, triignore=matcher) == (
+            sum((root / name).stat().st_size for name in contents), len(contents))
+
+
+def test_unreadable_subtree_cannot_silently_look_clean(tmp_path, monkeypatch):
+    from orchestrator.artifacts import capture_content
+
+    hidden = tmp_path / "unreadable"
+    hidden.mkdir()
+    (hidden / "new").write_bytes(b"must not be missed")
+    scan = os.scandir
+
+    def denied(path):
+        if Path(path) == hidden:
+            raise PermissionError(str(hidden))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(PermissionError, match="unreadable"):
+        capture_content(tmp_path)
+
+
 def test_git_clone_isolation_exclude_and_copy_env(tmp_path: Path) -> None:
     repo = _init_git_repo(tmp_path / "repo")
     (repo / ".env").write_text("API_KEY=secret123\n", encoding="utf-8")

@@ -16,6 +16,7 @@ from orchestrator.db import Database, require_runtime_schema
 from orchestrator.workspace_mgr import (
     WorkspaceCleanupGuardError,
     WorkspaceManager,
+    _entry_is_alias,
     _is_reparse_or_symlink,
     _rmtree_safe,
 )
@@ -32,18 +33,9 @@ _BACKUP_MARKER = "backup.json"
 def _is_reparse_entry(entry: os.DirEntry[str]) -> bool:
     """Return True if a DirEntry is a symlink, Windows junction, or other reparse point."""
     try:
-        if entry.is_symlink():
-            return True
-        if hasattr(entry, "is_junction") and entry.is_junction():
-            return True
-        reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        if reparse_attr:
-            st = entry.stat(follow_symlinks=False)
-            if getattr(st, "st_file_attributes", 0) & reparse_attr:
-                return True
+        return _entry_is_alias(entry)
     except OSError:
         return True
-    return False
 
 
 def _file_size_no_follow(path: Path) -> int:

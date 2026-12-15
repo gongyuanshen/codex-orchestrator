@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -63,103 +62,12 @@ def _is_dir_excluded(rel_posix: str, triignore: Any) -> bool:
     return False
 
 
-def _scan_dir_under_root(
-    root: Path,
-    target: Path,
-    *,
-    triignore: Any,
-    exclude_dirs: frozenset[str],
-    is_reparse: Any,
-    sha256_file: Any,
-    deadline: float | None = None,
-) -> dict[str, str]:
-    """Walk target under root applying root-relative POSIX paths to root's triignore matcher."""
-    _check_deadline(deadline)
-    rel_target = target.relative_to(root).as_posix()
-    if _is_dir_excluded(rel_target, triignore):
-        return {}
-    manifest: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(target):
-        _check_deadline(deadline)
-        parent = Path(dirpath)
-        rel_dir = parent.relative_to(root).as_posix()
-        kept_dirs: list[str] = []
-        for idx, d in enumerate(sorted(dirnames)):
-            if (idx & 63) == 0:
-                _check_deadline(deadline)
-            if d in exclude_dirs or is_reparse(parent / d):
-                continue
-            rel_d = f'{rel_dir}/{d}'
-            if triignore.matches(rel_d, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            _check_deadline(deadline)
-            full_path = parent / fname
-            if is_reparse(full_path):
-                continue
-            rel_posix = f'{rel_dir}/{fname}'
-            if triignore.matches(rel_posix, is_dir=False):
-                continue
-            manifest[rel_posix] = sha256_file(full_path)
-    return manifest
-
-
-def _scan_snapshot_files_bounded(
-    root: Path,
-    *,
-    exclude_root_files: Iterable[str],
-    triignore: Any,
-    exclude_dirs: frozenset[str],
-    is_reparse: Any,
-    sha256_file: Any,
-    deadline: float,
-) -> dict[str, str]:
-    """Deadline-bounded mirror of workspace_mgr._scan_snapshot_files with identical exclusion rules."""
-    _check_deadline(deadline)
-    manifest: dict[str, str] = {}
-    if not root.exists():
-        return manifest
-    excluded_root = frozenset(exclude_root_files)
-    for dirpath, dirnames, filenames in os.walk(root):
-        _check_deadline(deadline)
-        parent = Path(dirpath)
-        rel_dir = parent.relative_to(root)
-        is_root = rel_dir == Path('.')
-        rel_dir_posix = '' if is_root else rel_dir.as_posix()
-        kept_dirs: list[str] = []
-        for idx, d in enumerate(sorted(dirnames)):
-            if (idx & 63) == 0:
-                _check_deadline(deadline)
-            if d in exclude_dirs or is_reparse(parent / d):
-                continue
-            rel_d = d if is_root else f'{rel_dir_posix}/{d}'
-            if triignore.matches(rel_d, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            _check_deadline(deadline)
-            if is_root and fname in excluded_root:
-                continue
-            full_path = parent / fname
-            if is_reparse(full_path):
-                continue
-            rel_posix = fname if is_root else f'{rel_dir_posix}/{fname}'
-            if triignore.matches(rel_posix, is_dir=False):
-                continue
-            manifest[rel_posix] = sha256_file(full_path)
-    return manifest
-
-
 def capture_content(root: Path, *, paths: list[str] | None = None,
                     mode: str = 'snapshot', baseline: dict | None = None,
                     deadline: float | None = None) -> dict[str, Any]:
     from orchestrator.workspace_mgr import (
         _scan_snapshot_files,
+        _snapshot_entries,
         _is_reparse_or_symlink,
         _sha256_file,
         _read_triignore,
@@ -174,6 +82,11 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
     triignore = _parse_triignore(_read_triignore(root))
     # Bounded captures also check the deadline inside a single large file, not only between files.
     hash_file = _sha256_file if deadline is None else (lambda path: _sha256_file_bounded(path, deadline))
+
+    def scan_directory(directory: Path, prefix: str) -> dict[str, str]:
+        entries = _snapshot_entries(directory, ENV_FILENAMES, triignore, prefix=prefix,
+                                    check_deadline=lambda: _check_deadline(deadline))
+        return {rel: hash_file(Path(entry.path)) for rel, entry in entries if not entry.is_dir(follow_symlinks=False)}
     manifest = {}
     normalized = None
     if paths is not None:
@@ -196,15 +109,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
             name = relative.as_posix()
             normalized.append(name)
             if target.is_dir():
-                matches = _scan_dir_under_root(
-                    root,
-                    target,
-                    triignore=triignore,
-                    exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
-                    is_reparse=_is_reparse_or_symlink,
-                    sha256_file=hash_file,
-                    deadline=deadline,
-                )
+                matches = {} if _is_dir_excluded(name, triignore) else scan_directory(target, name + '/')
             elif target.is_file():
                 _check_deadline(deadline)
                 matches = {} if triignore.is_rel_path_excluded(name) else {name: hash_file(target)}
@@ -218,15 +123,7 @@ def capture_content(root: Path, *, paths: list[str] | None = None,
     elif deadline is None:
         manifest = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
     else:
-        manifest = _scan_snapshot_files_bounded(
-            root,
-            exclude_root_files=ENV_FILENAMES,
-            triignore=triignore,
-            exclude_dirs=SNAPSHOT_EXCLUDE_DIRS,
-            is_reparse=_is_reparse_or_symlink,
-            sha256_file=hash_file,
-            deadline=deadline,
-        )
+        manifest = scan_directory(root, '')
     result = {'root': str(root), 'mode': mode, 'paths': normalized,
               'manifest': dict(sorted(manifest.items())), 'baseline_digest': digest(baseline or {})}
     if mode == 'git_clone':

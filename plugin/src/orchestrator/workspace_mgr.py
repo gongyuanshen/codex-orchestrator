@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
@@ -504,44 +504,60 @@ def _filter_snapshot_baseline(
     }
 
 
+def _entry_is_alias(entry: os.DirEntry[str]) -> bool:
+    if entry.is_symlink():
+        return True
+    if os.name == "nt":
+        return bool(entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return False
+
+
+def _snapshot_entries(
+    root: Path, exclude_root_files: Iterable[str], triignore: _TriIgnoreMatcher,
+    *, prefix: str = "", check_deadline: Callable[[], None] | None = None,
+) -> Iterator[tuple[str, os.DirEntry[str]]]:
+    """Share the exact traversal boundary for sizing, copying and hashing, including empty dirs."""
+    excluded = frozenset(exclude_root_files)
+    pending = [(str(root), prefix)]
+    while pending:
+        directory, prefix = pending.pop()
+        if check_deadline is not None:
+            check_deadline()
+        if prefix and _is_reparse_or_symlink(Path(directory)):
+            raise WorkspaceConflictError(f"Directory changed to an alias during snapshot: {directory}")
+        children = []
+        # DirEntry carries the Windows attributes; never use size/mtime as a content digest.
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if check_deadline is not None:
+                    check_deadline()
+                if _entry_is_alias(entry):
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                if is_dir and entry.name in SNAPSHOT_EXCLUDE_DIRS:
+                    continue
+                if not is_dir and not prefix and entry.name in excluded:
+                    continue
+                relative = prefix + entry.name
+                if triignore.matches(relative, is_dir=is_dir):
+                    continue
+                if is_dir:
+                    children.append((entry.path, relative + "/"))
+                yield relative, entry
+        pending.extend(reversed(children))
+
+
 def _scan_snapshot_files(
     root: Path,
     *,
     exclude_root_files: Iterable[str] = frozenset(),
     triignore: _TriIgnoreMatcher | None = None,
 ) -> dict[str, str]:
-    """Walk root and return {posix_rel_path: sha256_hex} excluding ignored directories/files."""
-    manifest: dict[str, str] = {}
-    if not root.exists():
-        return manifest
-    excluded_root = frozenset(exclude_root_files)
+    """Walk root and hash every included file. Incomplete enumerations must fail the gate."""
     matcher = triignore if triignore is not None else _parse_triignore(_read_triignore(root))
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        parent = Path(dirpath)
-        rel_dir = parent.relative_to(root)
-        is_root = rel_dir == Path(".")
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            if d in SNAPSHOT_EXCLUDE_DIRS or _is_reparse_or_symlink(parent / d):
-                continue
-            rel_d = d if is_root else f"{rel_dir.as_posix()}/{d}"
-            if matcher.matches(rel_d, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            if is_root and fname in excluded_root:
-                continue
-            full_path = parent / fname
-            if _is_reparse_or_symlink(full_path):
-                continue
-            rel_posix = fname if is_root else f"{rel_dir.as_posix()}/{fname}"
-            if matcher.matches(rel_posix, is_dir=False):
-                continue
-            manifest[rel_posix] = _sha256_file(full_path)
-    return manifest
+    return {rel: _sha256_file(Path(entry.path))
+            for rel, entry in _snapshot_entries(root, exclude_root_files, matcher)
+            if not entry.is_dir(follow_symlinks=False)}
 
 
 def _estimate_snapshot_size(
@@ -550,39 +566,11 @@ def _estimate_snapshot_size(
     copy_env: bool,
     triignore: _TriIgnoreMatcher,
 ) -> tuple[int, int]:
-    """Estimate total bytes and file count that snapshot mode would copy from root."""
-    total_bytes = 0
-    file_count = 0
-
-    for dirpath, dirnames, filenames in os.walk(root):
-        parent = Path(dirpath)
-        rel_dir = parent.relative_to(root)
-        is_root = rel_dir == Path(".")
-        kept_dirs: list[str] = []
-        for d in sorted(dirnames):
-            if d in SNAPSHOT_EXCLUDE_DIRS or _is_reparse_or_symlink(parent / d):
-                continue
-            rel_d = d if is_root else f"{rel_dir.as_posix()}/{d}"
-            if triignore.matches(rel_d, is_dir=True):
-                continue
-            kept_dirs.append(d)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            if not copy_env and is_root and fname in ENV_FILENAMES:
-                continue
-            src_file = parent / fname
-            if _is_reparse_or_symlink(src_file):
-                continue
-            rel_posix = fname if is_root else f"{rel_dir.as_posix()}/{fname}"
-            if triignore.matches(rel_posix, is_dir=False):
-                continue
-            try:
-                total_bytes += src_file.lstat().st_size
-                file_count += 1
-            except OSError:
-                continue
-
+    total_bytes = file_count = 0
+    for _, entry in _snapshot_entries(root, () if copy_env else ENV_FILENAMES, triignore):
+        if not entry.is_dir(follow_symlinks=False):
+            total_bytes += entry.stat(follow_symlinks=False).st_size
+            file_count += 1
     return total_bytes, file_count
 
 
@@ -1183,36 +1171,16 @@ class WorkspaceManager:
             copied_bytes = 0
             file_count = 0
 
-            for dirpath, dirnames, filenames in os.walk(base_root):
-                parent = Path(dirpath)
-                rel_dir = parent.relative_to(base_root)
-                is_root = rel_dir == Path(".")
-                kept_dirs: list[str] = []
-                for d in sorted(dirnames):
-                    if d in SNAPSHOT_EXCLUDE_DIRS or _is_reparse_or_symlink(parent / d):
-                        continue
-                    rel_d = d if is_root else f"{rel_dir.as_posix()}/{d}"
-                    if triignore.matches(rel_d, is_dir=True):
-                        continue
-                    kept_dirs.append(d)
-                dirnames[:] = kept_dirs
-                (ws_dir / rel_dir).mkdir(parents=True, exist_ok=True)
-                for fname in sorted(filenames):
-                    if not copy_env and is_root and fname in ENV_FILENAMES:
-                        continue
-                    src_file = parent / fname
-                    if _is_reparse_or_symlink(src_file):
-                        continue
-                    rel_posix = fname if is_root else f"{rel_dir.as_posix()}/{fname}"
-                    if triignore.matches(rel_posix, is_dir=False):
-                        continue
-                    dst_file = ws_dir / rel_dir / fname
-                    src_size = src_file.lstat().st_size
-                    shutil.copy2(src_file, dst_file)
-                    copied_bytes += src_size
-                    file_count += 1
-                    if not (is_root and fname in ENV_FILENAMES):
-                        baseline_files[rel_posix] = _sha256_file(dst_file)
+            for rel_posix, entry in _snapshot_entries(base_root, () if copy_env else ENV_FILENAMES, triignore):
+                dst_file = ws_dir / rel_posix
+                if entry.is_dir(follow_symlinks=False):
+                    dst_file.mkdir()
+                    continue
+                shutil.copy2(entry.path, dst_file)
+                copied_bytes += entry.stat(follow_symlinks=False).st_size
+                file_count += 1
+                if rel_posix not in ENV_FILENAMES:
+                    baseline_files[rel_posix] = _sha256_file(dst_file)
 
             self._apply_dep_mode(base_root, ws_dir, dep_mode, is_git=False)
 
