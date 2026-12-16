@@ -7,7 +7,7 @@ Tri Orchestrator 是一个在本机运行的 Codex 插件。它把一项任务�
 需要 Git、uv、Python 3.12 或更高版本，以及支持 `codex plugin`、`multi_agent` 和 `multi_agent_v2` 的 Codex CLI。首次安装执行：
 
 ```sh
-codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.8
+codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.9
 codex plugin add tri-orchestrator@tri-orchestrator
 codex features enable multi_agent
 codex features enable multi_agent_v2
@@ -15,14 +15,14 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.8`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.9`，`tri_orchestrator` 应为已启用。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
 只装插件也能使用三种模式：没有专用角色时，技能会在派单时给出角色要求。要让 Codex 使用独立的角色配置，从与插件相同标签的**完整仓库源码**运行安装脚本。插件发行 ZIP 和 Python wheel 不包含这些脚本。
 
 ```sh
-git clone --branch v1.0.8 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
+git clone --branch v1.0.9 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
 cd codex-orchestrator
 ```
 
@@ -118,7 +118,7 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
 ## 从旧版升级
 
-**v1.0.7 升到 v1.0.8 仍使用 schema 11，无需迁移数据库；旧任务沿用原验收规则。** 换版本仍需要停止旧后台、更新插件及已安装的角色，并用新会话连接新版。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
+**v1.0.8 升到 v1.0.9 仍使用 schema 11，无需迁移数据库；旧任务沿用原验收规则。** 换版本仍需要停止旧后台、更新插件及已安装的角色，并用新会话连接新版。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
 
 从 v1.0.3 或其他 schema 10 版本升上来时，新后台第一次打开 `state.db` 会自动迁到 schema 11，保留全部任务，不必先跑离线脚本。停后台会打断正在执行的成员调用，先等活跃任务结束。如果旧后台仍在运行，新的 `tri_orchestrator` 会拒绝连接，原因写在数据目录的 `shim.log`（`Daemon upgrade required … An older daemon is still running (pid=…)`）。升级后仍开着的旧会话应重开。
 
@@ -128,7 +128,7 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 - **第一次启动后空间不会马上释放。** 在一份 368 MB 的实际库上，首次启动约 6–8 秒，后台再用约 7 秒做完改写；这时 `state.db` 仍约 368 MB，`backups/` 里另有一份约 368 MB 的升级前副本，合计约 740 MB。后台常驻，不会自行重启：等 `/api/health` 的 `manifest_compaction.done` 为 `true` 后，按第 1 步的核对方法再停一次后台，再调用一次插件工具让它重新启动；启动时的 `VACUUM` 不到 1 秒，`state.db` 降到约 30 MB（`daemon.log` 会记录 `Startup maintenance reclaimed space`）。升级前副本按上一条的期限保留。
 - 迁移期间插件的 MCP 入口最多等待 120 秒（数据目录中有 `upgrade-progress.json` 且对应进程仍在运行时）。`/api/health` 新增 `manifest_compaction: {done, remaining_rows}`。
 - 一旦迁移，v1.0.3 及更早版本会以 "newer than supported" 拒绝打开这份数据库；回退方法见下方「旧数据库：离线迁移与回滚」。
-- 专用角色的版本标记是 `1.0.8/schema11`，旧角色会出现在 `stale_role_contracts` 中，需要按第 3 步同步。
+- 专用角色的版本标记是 `1.0.9/schema11`，旧角色会出现在 `stale_role_contracts` 中，需要按第 3 步同步。
 - `scripts/upgrade.py` 仍可用于离线升级（要求没有活跃任务）。
 
 1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录（新后台迁移前还会在数据目录里自动另做一份；手动备份最好放到另一块磁盘，以免挤占迁移所需的空间）；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
@@ -136,12 +136,12 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
    ```sh
    codex plugin marketplace remove tri-orchestrator
-   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.8
+   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.9
    codex plugin add tri-orchestrator@tri-orchestrator
    ```
 
 3. **同步角色。** 只在装过专用角色时需要：从新标签的完整源码执行前面对应平台的角色安装命令。检查四个钩子的信任状态。
-4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.8`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`data_dir` 仍是原目录。只有从 schema 10 首次迁移且改写未在首次启动完成时，才需等 `manifest_compaction.done` 为 `true` 后再重启以回收空间。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
+4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.9`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`data_dir` 仍是原目录。只有从 schema 10 首次迁移且改写未在首次启动完成时，才需等 `manifest_compaction.done` 为 `true` 后再重启以回收空间。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
 
 ### 旧数据库：离线迁移与回滚
 
@@ -239,6 +239,13 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 | `CODEX_HOME`、`CODEX_BIN` | 前者默认为 `~/.codex`；后者可指定宿主盲审使用的 Codex CLI 路径。 |
 
 后台配置在进程启动时读取。只开一个新会话会复用健康的旧后台；要更换端口、数据目录或默认工作区后端，先结束活跃任务、按升级步骤核对并停止旧后台，再从设好变量的环境启动。
+
+## v1.0.9 的变化
+
+- **像素龙娘角色与多状态动画。** 新增像素精灵生成脚本与 `/mascot-sprites.js` 静态路由（7 套配色，含协调者金色小皇冠；`head` 24×24 眨眼/说话帧与 `full` 90×90 翅膀/挥手/摆尾动画帧）。成员页、消息板、关系图（Hive / Mentions）、概览页、空状态与 Swarm 入口统一为同一套角色视觉，通过 CSS `steps()` 展示工作中、待命浮 `Z`、停滞告警、已停灰显与完成五种状态，遵守 `prefers-reduced-motion`，并支持在「显示偏好」里随时切回首字母头像。
+- **Swarm 概览页结构改版。** 目标卡与进度卡之间新增「进行中」实时步骤列表（含成员角色标签）；进度卡改为环形进度与「已完成 / 接下来」分组展开；工作线程卡支持查看当前动作并就地展开验收标准与证据；团队成员区改为协调者大卡配合横向成员方块条点击切换；完成态显示像素龙娘完成提示。
+- **成员页与关系图联动。** 成员页按「活跃中 / 待命 / 已退役」分组并展示当前任务；Hive 回放时当前消息涉及的发送者与收件人同步播放工作动画，Mentions 节点与高清导出保持兼容。
+- 沿用 schema 11 和 workflow5，从 v1.0.8 升级无需迁移数据库。因新增 `/mascot-sprites.js` 路由，升级后请停止旧后台并用新会话启动新版。
 
 ## v1.0.8 的变化
 
