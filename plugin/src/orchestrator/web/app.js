@@ -5422,6 +5422,112 @@
     return run.workflow_version > 0 ? '按步骤验收（无独立最终集成）' : '未启用结构化门禁';
   }
 
+  const SWARM_ACTIVE_STEP_STATES = new Set([
+    'implementing', 'dispatched', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review',
+  ]);
+  const SWARM_SPINNER_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5" opacity="0.24"></circle><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5"></path></svg>';
+  const SWARM_CHECK_CIRCLE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><polyline points="5.3 8.1 7.2 10 10.9 6.2"></polyline></svg>';
+  const SWARM_DASHED_CIRCLE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2.4 2.2" aria-hidden="true"><circle cx="8" cy="8" r="6"></circle></svg>';
+
+  function findSwarmOverviewWorker(name) {
+    if (!name) return null;
+    const clean = normalizeHandle(name);
+    const lower = clean.toLowerCase();
+    return state.workers.find((item) => item.name === name || normalizeHandle(item.name).toLowerCase() === lower) || null;
+  }
+
+  function resolveSwarmOverviewRole(name, fallback = 'unknown') {
+    const clean = normalizeHandle(name || '');
+    const lower = clean.toLowerCase();
+    if (lower === 'coordinator') return 'coordinator';
+    if (lower === 'human') return 'human';
+    return findSwarmOverviewWorker(name)?.role || fallback;
+  }
+
+  function renderSwarmOverviewChip(name, fallbackRole = 'unknown') {
+    if (!name) return '';
+    const worker = findSwarmOverviewWorker(name);
+    const role = resolveSwarmOverviewRole(name, fallbackRole);
+    return renderMemberChip(name, role, mascotStateOf(worker || name));
+  }
+
+  function renderSwarmOverviewRoleChip(label, name) {
+    if (!name) {
+      return `<span class="ag-thread-person-pair"><span class="ag-thread-person-label">${escapeHtml(label)}</span><span class="muted-caption">未登记</span></span>`;
+    }
+    const worker = findSwarmOverviewWorker(name);
+    const chip = renderSwarmOverviewChip(name, 'unknown');
+    const control = worker
+      ? `<button type="button" class="ag-chip-btn" data-worker-id="${escapeHtml(worker.id)}">${chip}</button>`
+      : chip;
+    return `<span class="ag-thread-person-pair"><span class="ag-thread-person-label">${escapeHtml(label)}</span>${control}</span>`;
+  }
+
+  function swarmOverviewNextTextHtml(status, byId) {
+    const raw = renderSwarmNext(status, byId);
+    return raw ? raw.replace(/<[^>]+>/g, '') : '';
+  }
+
+  function renderSwarmProgressRing(done, total, toneCls) {
+    const pct = total > 0 ? Math.max(0, Math.min(1, done / total)) : (toneCls === 'is-done' ? 1 : 0);
+    const r = 8;
+    const circ = 2 * Math.PI * r;
+    const offset = circ * (1 - pct);
+    const center = toneCls === 'is-done'
+      ? '<polyline points="6.6 10.2 8.9 12.4 13.6 7.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></polyline>'
+      : toneCls === 'is-warn'
+        ? '<line x1="10" y1="6.4" x2="10" y2="10.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"></line><circle cx="10" cy="13.2" r="0.95" fill="currentColor"></circle>'
+        : '<circle cx="10" cy="10" r="2.1" fill="currentColor"></circle>';
+    return `<span class="ag-progress-ring ${toneCls}" aria-hidden="true"><svg viewBox="0 0 20 20" width="20" height="20"><circle class="ag-ring-track" cx="10" cy="10" r="${r}" fill="none" stroke-width="2.2"></circle><circle class="ag-ring-fill" cx="10" cy="10" r="${r}" fill="none" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 10 10)"></circle>${center}</svg></span>`;
+  }
+
+  function buildSwarmStepCriteria(step) {
+    const rawCriteria = Array.isArray(step.criteria) ? step.criteria : [];
+    const records = (state.workflow?.verifications ?? []).filter((v) => v.step_id === step.id && v.attempt === step.attempt);
+    const latest = records.at(-1);
+    const latestResults = Array.isArray(latest?.criteria_results) ? latest.criteria_results : [];
+    const resultMap = new Map();
+    for (const item of latestResults) {
+      const key = String(item?.criterion || '').trim();
+      if (key) resultMap.set(key, String(item?.status || '').toUpperCase());
+    }
+    const rows = [];
+    const seen = new Set();
+    for (const entry of rawCriteria) {
+      const text = typeof entry === 'string'
+        ? entry.trim()
+        : String(entry?.criterion || entry?.description || entry?.text || entry?.title || '').trim();
+      if (!text) continue;
+      seen.add(text);
+      const status = resultMap.get(text) || (step.state === 'done' ? 'PASS' : '');
+      rows.push({ text, status });
+    }
+    for (const item of latestResults) {
+      const text = String(item?.criterion || '').trim();
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      rows.push({ text, status: String(item?.status || '').toUpperCase() });
+    }
+    return rows;
+  }
+
+  function resolveSwarmTeamSelection(run, activeTeamWorkers) {
+    if (state.swarmTeamSelectedRunId != null && state.swarmTeamSelectedRunId !== run.id) {
+      state.swarmTeamSelected = null;
+    }
+    state.swarmTeamSelectedRunId = run.id;
+    if (state.swarmTeamSelected === undefined) {
+      state.swarmTeamSelected = null;
+    }
+    if (!state.swarmTeamSelected) return null;
+    const matched = activeTeamWorkers.find((w) => String(w.id) === String(state.swarmTeamSelected));
+    if (!matched) {
+      state.swarmTeamSelected = null;
+      return null;
+    }
+    return matched;
+  }
+
   function renderSwarmOverview(run, recent, advanced) {
     const steps = [...new Map((state.workflow?.steps ?? []).map((step) => [step.id, step])).values()];
     const byId = new Map(steps.map((step) => [step.id, step]));
@@ -5431,7 +5537,6 @@
     const gateLabel = swarmIntegrationLabel(run, business, gate);
     const ended = isRunEnded();
     const closed = run.status === 'completed' ? '已关单' : ended ? labelRunStatus(run.status) + '（未通过关单）' : '尚未关单';
-    const progress = business.length ? `${done}/${business.length} 步已完成` : '未建立业务步骤';
     const integration = gate?.state === 'done' ? '集成通过' : `本轮集成：${gateLabel}`;
     const goal = state.taskPacket?.goal || '';
     const goalTitle = state.taskPacket?.title || run.title || '运行目标';
@@ -5439,6 +5544,9 @@
     const goalNote = packetStatus === 'draft' ? '目标未冻结' :
       packetStatus && !['active', 'frozen'].includes(packetStatus) ? `任务包：${labelTaskPacketStatus(packetStatus)}` : '';
     const ordered = [...business].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'));
+    const activeSteps = steps.filter((step) => SWARM_ACTIVE_STEP_STATES.has(step.state));
+    const doneSteps = steps.filter((step) => step.state === 'done');
+    const upcomingSteps = steps.filter((step) => step.state !== 'done');
     const goalKey = 'swarm-goal';
     const goalExpanded = state.overviewExpanded.has(goalKey);
     const attention = renderSwarmAttention(steps, state.workers.filter(needsEndedStopConfirm));
@@ -5462,11 +5570,38 @@
       : '';
 
     const progressIconClass = attention ? 'is-warn' : (run.status === 'completed' || (business.length > 0 && done === business.length)) ? 'is-done' : 'is-active';
-    const progressIconSvg = progressIconClass === 'is-done'
-      ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.5 11.5 12.5 4.5"></polyline></svg>'
-      : progressIconClass === 'is-warn'
-        ? '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><line x1="8" y1="4.5" x2="8" y2="8.8"></line><circle cx="8" cy="11.5" r="0.8" fill="currentColor" stroke="none"></circle></svg>'
-        : '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><circle cx="8" cy="8" r="3.5"></circle></svg>';
+
+    const activeCardHtml = activeSteps.length > 0
+      ? `<section class="ag-card ag-active-card" aria-label="进行中任务" data-overview-region="active">
+          <div class="ag-active-header">
+            <span class="ag-spinner-icon is-header" aria-hidden="true">${SWARM_SPINNER_SVG}</span>
+            <span class="ag-active-heading">进行中</span>
+            <span class="ag-active-count tabular">${activeSteps.length}</span>
+          </div>
+          <div class="ag-active-list">
+            ${activeSteps.map((step) => {
+              const stepTitle = step.kind === 'integration' ? (step.step_key || '最终集成') : (step.step_key || step.id);
+              const status = swarmStepStatus(step);
+              const ownerName = step.owner || (step.kind === 'integration' ? (step.verifier || 'coordinator') : '');
+              const ownerWorker = findSwarmOverviewWorker(ownerName);
+              const ownerRole = resolveSwarmOverviewRole(ownerName, 'unknown');
+              const ownerChip = ownerName ? renderMemberChip(ownerName, ownerRole, mascotStateOf(ownerWorker || ownerName)) : '';
+              const nextTextHtml = swarmOverviewNextTextHtml(status, byId);
+              const actionHtml = ownerWorker?.current_task
+                ? escapeHtml(ownerWorker.current_task)
+                : (nextTextHtml || escapeHtml(status.label));
+              return `<button type="button" class="ag-active-row" data-swarm-step="${escapeHtml(step.id)}">
+                <span class="ag-spinner-icon is-row" aria-hidden="true">${SWARM_SPINNER_SVG}</span>
+                <span class="ag-active-row-main">
+                  <span class="ag-active-row-title" title="${escapeHtml(stepTitle)}">${escapeHtml(stepTitle)}</span>
+                  ${actionHtml ? `<span class="ag-active-row-action">${actionHtml}</span>` : ''}
+                </span>
+                ${ownerChip ? `<span class="ag-active-row-chip">${ownerChip}</span>` : ''}
+              </button>`;
+            }).join('')}
+          </div>
+        </section>`
+      : '';
 
     const stepCriteriaProgress = (step) => {
       const criteria = Array.isArray(step.criteria) ? step.criteria : [];
@@ -5487,15 +5622,30 @@
       const status = swarmStepStatus(step);
       const next = step.state === 'done' ? '' : renderSwarmNext(status, byId);
       const urgent = status.tone === 'tint-warning' && !['宿主待观察', '已观察到未推进'].includes(status.label);
-      const dotCls = step.state === 'done' ? 'is-done' : urgent ? 'is-warn' : ['implementing', 'dispatched', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review'].includes(step.state) ? 'is-active' : '';
+      const dotCls = step.state === 'done' ? 'is-done' : urgent ? 'is-warn' : SWARM_ACTIVE_STEP_STATES.has(step.state) ? 'is-active' : '';
       const fillCls = step.state === 'done' ? '' : urgent ? 'is-warn' : 'is-active';
       const ratio = stepCriteriaProgress(step);
-      const ownerWorker = state.workers.find((w) => w.name === step.owner);
+      const ownerWorker = findSwarmOverviewWorker(step.owner);
       const ownerModel = swarmWorkerModelBadge(step.owner);
-      const descText = next || (ownerWorker?.current_task ? escapeHtml(ownerWorker.current_task) : '');
-      const peopleHtml = renderSwarmPeople(step);
+      const currentTask = ownerWorker?.current_task ? String(ownerWorker.current_task).trim() : '';
+      const threadKey = `thread-${step.id}`;
+      const threadExpanded = state.overviewExpanded.has(threadKey);
+      const criteriaItems = buildSwarmStepCriteria(step);
       const evidenceHtml = renderSwarmStepEvidence(step);
-      return `<div class="ag-thread-card" data-overview-region="task-${escapeHtml(step.id)}">
+      const criteriaHtml = criteriaItems.length > 0
+        ? `<ul class="ag-thread-criteria">${criteriaItems.map((item) => {
+            const st = item.status;
+            const cls = st === 'PASS' ? 'is-pass' : st === 'FAIL' ? 'is-fail' : 'is-pending';
+            const badge = st === 'PASS' ? 'PASS' : st === 'FAIL' ? 'FAIL' : (st || '待验收');
+            const mark = st === 'PASS' ? '✓' : st === 'FAIL' ? '✕' : '○';
+            return `<li class="ag-thread-criterion ${cls}">
+              <span class="ag-criterion-mark" aria-hidden="true">${mark}</span>
+              <span class="ag-criterion-text">${escapeHtml(item.text)}</span>
+              <span class="ag-criterion-badge">${escapeHtml(badge)}</span>
+            </li>`;
+          }).join('')}</ul>`
+        : '<p class="ag-thread-criteria-empty">暂无逐条验收标准登记</p>';
+      return `<div class="ag-thread-card${threadExpanded ? ' is-expanded' : ''}" data-overview-region="task-${escapeHtml(step.id)}">
         <div class="ag-thread-main">
           <div class="ag-thread-left">
             <div class="ag-thread-title-row">
@@ -5504,13 +5654,29 @@
               <span class="ag-thread-status${urgent ? ' is-actionable' : ''}">${escapeHtml(status.label)}</span>
               ${ownerModel}
             </div>
-            ${descText ? `<p class="ag-thread-desc">${descText}</p>` : ''}
-            ${peopleHtml || evidenceHtml ? `<div class="ag-thread-meta-row">${peopleHtml ? `<div class="ag-thread-people">${peopleHtml}</div>` : ''}${evidenceHtml}</div>` : ''}
+            ${currentTask ? `<p class="ag-thread-current"><span class="ag-thread-current-tag">当前</span><span class="ag-thread-current-text" title="${escapeHtml(currentTask)}">${escapeHtml(currentTask)}</span></p>` : ''}
+            ${next ? `<p class="ag-thread-desc">${next}</p>` : ''}
           </div>
           <div class="ag-thread-right">
             <span class="ag-mini-bar" aria-hidden="true"><span class="ag-mini-bar-fill ${fillCls}" style="width:${ratio.pct}%"></span></span>
             <span class="ag-thread-ratio tabular">${ratio.done}/${ratio.total}</span>
-            <button type="button" class="ag-thread-chevron" data-swarm-step="${escapeHtml(step.id)}" title="查看步骤依赖与详情" aria-label="查看 ${escapeHtml(step.step_key)} 详情">${AG_CHEVRON_RIGHT_SVG}</button>
+            <button type="button" id="ag-thread-toggle-${escapeHtml(step.id)}" class="ag-thread-chevron${threadExpanded ? ' is-expanded' : ''}" data-toggle-thread="${escapeHtml(step.id)}" aria-expanded="${threadExpanded ? 'true' : 'false'}" title="${threadExpanded ? '收起线程详情' : '展开线程详情'}" aria-label="${threadExpanded ? '收起' : '展开'} ${escapeHtml(step.step_key)} 详情">${AG_CHEVRON_RIGHT_SVG}</button>
+          </div>
+        </div>
+        <div class="ag-thread-expand"${threadExpanded ? '' : ' hidden'}>
+          <div class="ag-thread-expand-section">
+            <div class="ag-thread-expand-label">验收标准</div>
+            ${criteriaHtml}
+          </div>
+          <div class="ag-thread-meta-row">
+            <div class="ag-thread-people">
+              ${step.kind === 'integration' ? '' : renderSwarmOverviewRoleChip('作者', step.owner)}
+              ${renderSwarmOverviewRoleChip('验收', step.verifier)}
+            </div>
+            ${evidenceHtml}
+          </div>
+          <div class="ag-thread-expand-foot">
+            <button type="button" class="ag-thread-detail-btn" data-swarm-step="${escapeHtml(step.id)}">查看详情 ›</button>
           </div>
         </div>
       </div>`;
@@ -5520,35 +5686,80 @@
     const coordSub = coordLatest ? messageSummary(coordLatest) : (goal || run.trigger_prompt || '负责任务拆解、门禁核对与最终集成。');
     const activeTeamWorkers = state.workers.filter((w) => !['stopped', 'killed'].includes(String(w.status || '').toLowerCase()) && !isLeftoverWorker(w));
     const retiredCount = state.workers.filter((w) => ['stopped', 'killed'].includes(String(w.status || '').toLowerCase())).length;
+    const selectedTeamWorker = resolveSwarmTeamSelection(run, activeTeamWorkers);
 
-    const teamCards = `
-      <button type="button" class="ag-team-card" ${coordLatest ? `data-open-seq="${escapeHtml(coordLatest.seq)}"` : 'data-view="members"'}>
-        ${renderSwarmAvatar('coordinator', 'coordinator', 'lg')}
-        <div class="ag-team-card-body">
-          <div class="ag-team-card-top">
-            <span class="ag-team-card-name">协调者</span>
-            ${mainModelBadge}
-          </div>
-          <p class="ag-team-card-sub">${escapeHtml(coordSub)}</p>
-        </div>
-      </button>
-      ${activeTeamWorkers.map((w) => {
-        const wLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender) === normalizeHandle(w.name));
-        const wModel = renderModelBadge(w.model, w.reasoning_effort, { source: w.model_source || (w.model ? 'snapshot' : null), provider: w.model_provider, threadId: w.codex_thread_id, compact: true });
-        const wSub = wLatest ? messageSummary(wLatest) : (w.current_task || roleResponsibility(w.role));
-        const subTree = Array.isArray(w.subagents) && w.subagents.length > 0 ? renderSubagentTree(w.subagents, true) : '';
-        return `<div><button type="button" class="ag-team-card" data-worker-id="${escapeHtml(w.id)}">
-          ${renderSwarmAvatar(w.name, w.role, 'lg')}
+    const teamHeroHtml = selectedTeamWorker
+      ? (() => {
+          const w = selectedTeamWorker;
+          const wLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender) === normalizeHandle(w.name));
+          const wModel = renderModelBadge(w.model, w.reasoning_effort, { source: w.model_source || (w.model ? 'snapshot' : null), provider: w.model_provider, threadId: w.codex_thread_id, compact: true });
+          const wSub = wLatest ? messageSummary(wLatest) : (w.current_task || roleResponsibility(w.role));
+          const subTree = Array.isArray(w.subagents) && w.subagents.length > 0 ? renderSubagentTree(w.subagents, true) : '';
+          return `<div class="ag-team-hero-wrap">
+            <button type="button" class="ag-team-card ag-team-hero-card is-member" data-worker-id="${escapeHtml(w.id)}">
+              ${renderSwarmAvatar(w.name, w.role, 'lg', mascotStateOf(w))}
+              <div class="ag-team-card-body">
+                <div class="ag-team-card-top">
+                  <span class="ag-team-card-name">@${escapeHtml(normalizeHandle(w.name))}</span>
+                  <span class="ag-team-card-role">${escapeHtml(labelRole(w.role))}</span>
+                  ${wModel}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, isWorkerStalled(w))}
+                </div>
+                <p class="ag-team-card-sub">${escapeHtml(wSub)}</p>
+                ${w.current_task && wLatest ? `<p class="ag-team-card-task" title="${escapeHtml(w.current_task)}">当前：${escapeHtml(w.current_task)}</p>` : ''}
+              </div>
+            </button>
+            ${subTree}
+          </div>`;
+        })()
+      : `<button type="button" class="ag-team-card ag-team-hero-card is-coord" ${coordLatest ? `data-open-seq="${escapeHtml(coordLatest.seq)}"` : 'data-view="members"'}>
+          ${renderSwarmAvatar('coordinator', 'coordinator', 'xl', mascotStateOf('coordinator'))}
           <div class="ag-team-card-body">
             <div class="ag-team-card-top">
-              <span class="ag-team-card-name">@${escapeHtml(normalizeHandle(w.name))}</span>
-              <span class="ag-team-card-role">${escapeHtml(labelRole(w.role))}</span>
-              ${wModel}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, false)}
+              <span class="ag-team-card-name">协调者</span>
+              <span class="ag-team-card-role">主协调者</span>
+              ${mainModelBadge}
+              ${activeTeamWorkers.length > 0 ? `<span class="ag-team-count-pill tabular">${activeTeamWorkers.length} 名活跃</span>` : ''}
             </div>
-            <p class="ag-team-card-sub">${escapeHtml(wSub)}</p>
+            <p class="ag-team-card-sub">${escapeHtml(coordSub)}</p>
           </div>
-        </button>${subTree}</div>`;
-      }).join('')}
+        </button>`;
+
+    const stackPool = [
+      { name: 'coordinator', role: 'coordinator' },
+      ...activeTeamWorkers.slice(0, 2).map((w) => ({ name: w.name, role: w.role })),
+    ];
+    if (stackPool.length < 3) {
+      for (const w of state.workers) {
+        if (stackPool.length >= 3) break;
+        const lower = normalizeHandle(w.name).toLowerCase();
+        if (!stackPool.some((item) => normalizeHandle(item.name).toLowerCase() === lower)) {
+          stackPool.push({ name: w.name, role: w.role });
+        }
+      }
+    }
+
+    const teamStripHtml = activeTeamWorkers.length > 0
+      ? `<div class="ag-team-strip" role="group" aria-label="切换团队成员详情">
+          <button type="button" id="ag-team-tile-all" class="ag-team-tile ag-team-tile-all${selectedTeamWorker === null ? ' is-selected' : ''}" data-team-select="all" aria-pressed="${selectedTeamWorker === null ? 'true' : 'false'}" title="查看协调者与全队概况">
+            <span class="ag-team-all-box ag-team-stack-${stackPool.length}" aria-hidden="true">
+              ${stackPool.map((item, idx) => `<span class="ag-team-stack-item is-slot-${idx}">${renderSwarmAvatar(item.name, item.role, 'xs', null)}</span>`).join('')}
+            </span>
+            <span class="ag-team-tile-label">全部</span>
+          </button>
+          ${activeTeamWorkers.map((w) => {
+            const handle = normalizeHandle(w.name);
+            const isSelected = Boolean(selectedTeamWorker && String(selectedTeamWorker.id) === String(w.id));
+            return `<button type="button" id="ag-team-tile-${escapeHtml(w.id)}" class="ag-team-tile${isSelected ? ' is-selected' : ''}" data-team-select="${escapeHtml(w.id)}" aria-pressed="${isSelected ? 'true' : 'false'}" title="@${escapeHtml(handle)} · ${escapeHtml(labelRole(w.role))} · ${escapeHtml(labelMemberStatus(w.status))}">
+              ${renderSwarmAvatar(w.name, w.role, 'lg', mascotStateOf(w))}
+              <span class="ag-team-tile-label">@${escapeHtml(handle)}</span>
+            </button>`;
+          }).join('')}
+        </div>`
+      : '';
+
+    const teamCards = `
+      ${teamHeroHtml}
+      ${teamStripHtml}
       ${retiredCount > 0 ? `<button type="button" class="ag-section-link" data-view="members" style="align-self:flex-start;padding:2px 4px;">已退役 ${retiredCount} 名成员 · 在「成员」页查看全部 ›</button>` : ''}
       ${state.sessionSubagents.length ? `<details class="retired-members unregistered-subagents-wrap" data-overview-detail="session-subagents" ${state.overviewExpanded.has('session-subagents') ? 'open' : ''}><summary>主会话未登记原生子代理（${state.sessionSubagents.length}）</summary>${renderSubagentTree(state.sessionSubagents, true)}</details>` : ''}
     `;
@@ -5560,6 +5771,19 @@
     const tpCriteriaRaw = state.taskPacket?.acceptance_criteria ?? state.taskPacket?.acceptance_criteria_json;
     const tpCriteria = safeJsonParse(tpCriteriaRaw, []);
     const hasTpCriteria = Array.isArray(tpCriteria) ? tpCriteria.length > 0 : Boolean(tpCriteria);
+
+    const renderProgressStepRow = (s, isDone) => {
+      const st = swarmStepStatus(s);
+      const stepLabel = s.kind === 'integration' ? '最终集成' : s.step_key;
+      const actor = s.owner || (s.kind === 'integration' ? s.verifier : '') || s.verifier || '';
+      const chip = actor ? renderSwarmOverviewChip(actor, 'unknown') : '';
+      return `<li class="ag-progress-step-item ${isDone ? 'is-done' : 'is-upcoming'}">
+        <span class="ag-progress-step-icon ${isDone ? 'is-done' : 'is-upcoming'}" aria-hidden="true">${isDone ? SWARM_CHECK_CIRCLE_SVG : SWARM_DASHED_CIRCLE_SVG}</span>
+        <button type="button" class="swarm-link ag-progress-step-link" data-swarm-step="${escapeHtml(s.id)}">${escapeHtml(stepLabel)}</button>
+        ${!isDone ? `<span class="ag-progress-step-state">${escapeHtml(st.label)}</span>` : ''}
+        ${chip ? `<span class="ag-progress-step-owner">${chip}</span>` : ''}
+      </li>`;
+    };
 
     return `<div class="ag-overview swarm-overview">
       <section class="ag-card ag-goal-card" aria-label="目标" data-overview-region="goal">
@@ -5578,33 +5802,58 @@
         </div>` : ''}
       </section>
 
+      ${activeCardHtml}
+
       <section class="ag-card ag-progress-card" aria-label="运行进度" data-overview-region="progress">
         <details class="ag-progress-details" data-overview-detail="swarm-progress" ${state.overviewExpanded.has('swarm-progress') ? 'open' : ''}>
           <summary>
             <div class="ag-progress-left">
-              <span class="ag-progress-icon ${progressIconClass}">${progressIconSvg}</span>
+              ${renderSwarmProgressRing(done, business.length, progressIconClass)}
               ${business.length
                 ? `<span><strong class="ag-progress-count tabular">${done} / ${business.length}</strong> 项任务已完成</span>`
                 : `<span><strong>${escapeHtml(labelRunStatus(run.status))}</strong> · ${state.workers.length} 名成员 · ${state.boardTotal ?? state.messages.length} 条消息</span>`}
-              ${business.length ? `<span>· <strong>${escapeHtml(closed)}</strong></span>` : ''}
+            </div>
+            <div class="ag-progress-right">
+              ${(business.length || activeSteps.length)
+                ? `<span class="ag-progress-threads-pill${activeSteps.length > 0 ? ' is-active' : ''} tabular">${activeSteps.length} 个线程进行中</span>`
+                : ''}
+              ${AG_CHEVRON_DOWN_SVG}
+            </div>
+          </summary>
+          <div class="ag-progress-body">
+            <div class="ag-progress-meta-row">
+              <span class="ag-progress-closeout">关单状态：<strong>${escapeHtml(closed)}</strong></span>
               ${gate
                 ? `<button type="button" class="ag-progress-gate-btn${gate.state === 'done' ? ' is-pass' : ''}" data-swarm-step="${escapeHtml(gate.id)}">${escapeHtml(integration)}</button>`
                 : (business.length || run.workflow_version > 0 ? `<span class="ag-progress-gate-btn">${escapeHtml(integration)}</span>` : '')}
             </div>
-            ${AG_CHEVRON_DOWN_SVG}
-          </summary>
-          <div class="ag-progress-body">
             ${steps.length
-              ? `<ul class="ag-progress-steps">${steps.map((s) => {
-                  const st = swarmStepStatus(s);
-                  return `<li><span class="ag-status-dot ${s.state === 'done' ? 'is-done' : st.tone === 'tint-warning' ? 'is-warn' : 'is-active'}"></span>
-                    <button type="button" class="swarm-link" data-swarm-step="${escapeHtml(s.id)}">${escapeHtml(s.kind === 'integration' ? '最终集成' : s.step_key)}</button>
-                    <span class="muted-caption">${escapeHtml(st.label)}</span>
-                    ${s.owner ? `<span class="muted-caption">· @${escapeHtml(normalizeHandle(s.owner))}</span>` : ''}</li>`;
-                }).join('')}</ul>`
-              : '<p class="muted-caption" style="margin:0;">当前运行未拆分子步骤，可展开下方「运行详情与高级诊断」查看完整记录。</p>'}
+              ? `<div class="ag-progress-groups">
+                  <div class="ag-progress-group">
+                    <div class="ag-progress-group-head tabular">已完成 · ${doneSteps.length}</div>
+                    ${doneSteps.length
+                      ? `<ul class="ag-progress-steps">${doneSteps.map((s) => renderProgressStepRow(s, true)).join('')}</ul>`
+                      : '<p class="ag-progress-empty">暂未完成任何任务。</p>'}
+                  </div>
+                  ${upcomingSteps.length
+                    ? `<div class="ag-progress-group">
+                        <div class="ag-progress-group-head tabular">接下来 · ${upcomingSteps.length}</div>
+                        <ul class="ag-progress-steps">${upcomingSteps.map((s) => renderProgressStepRow(s, false)).join('')}</ul>
+                      </div>`
+                    : ''}
+                </div>`
+              : '<p class="ag-progress-empty">暂未完成任何任务。</p><p class="muted-caption" style="margin:0;">当前运行未拆分子步骤，可展开下方「运行详情与高级诊断」查看完整记录。</p>'}
           </div>
         </details>
+        ${run.status === 'completed'
+          ? `<div class="ag-progress-complete">
+              <div class="ag-progress-complete-mascot">${renderSwarmAvatar('coordinator', 'coordinator', 'full', 'done')}</div>
+              <div class="ag-progress-complete-copy">
+                <strong class="ag-progress-complete-title">本次运行已完成</strong>
+                <span class="ag-progress-complete-sub">${escapeHtml(business.length ? `全部 ${done} / ${business.length} 项任务已收口 · ${integration}` : `共 ${state.workers.length} 名成员参与 · ${state.boardTotal ?? state.messages.length} 条消息`)}</span>
+              </div>
+            </div>`
+          : ''}
       </section>
 
       ${attention ? `<div class="ag-attention-panel swarm-attention-panel" data-overview-region="attention">${attention}</div>` : ''}
@@ -9122,6 +9371,14 @@ ${situation}
       if (target.hasAttribute('data-toggle-goal')) {
         if (state.overviewExpanded.has('swarm-goal')) state.overviewExpanded.delete('swarm-goal');
         else state.overviewExpanded.add('swarm-goal');
+        renderOverview();
+      } else if (target.dataset.toggleThread) {
+        const key = `thread-${target.dataset.toggleThread}`;
+        if (state.overviewExpanded.has(key)) state.overviewExpanded.delete(key);
+        else state.overviewExpanded.add(key);
+        renderOverview();
+      } else if (target.dataset.teamSelect) {
+        state.swarmTeamSelected = target.dataset.teamSelect === 'all' ? null : target.dataset.teamSelect;
         renderOverview();
       } else if (target.dataset.view) {
         switchTab(target.dataset.view);
