@@ -16,11 +16,39 @@ import threading
 import time
 import urllib.request
 
+from typing import Any
+
 from orchestrator.artifacts import digest, recapture
 from orchestrator.verify_process import ProcessFailure, run_owned
 
 logger = logging.getLogger(__name__)
 _KEEPALIVE_STOP_TIMEOUT_SEC = 2.0
+ALLOWED_COMMAND_EXPECTATIONS: tuple[str, ...] = ('pass', 'fail_before_fix')
+
+
+def command_expectation(command: Mapping[str, Any]) -> str:
+    raw = command.get('expectation')
+    return 'pass' if raw is None else str(raw)
+
+
+def expectation_satisfied(expectation: str, exit_code: int | None) -> bool:
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int):
+        return False
+    if expectation == 'pass':
+        return exit_code == 0
+    if expectation == 'fail_before_fix':
+        return exit_code != 0
+    return False
+
+
+def has_fail_before_fix_commands(manifest: Mapping[str, Any]) -> bool:
+    commands = manifest.get('commands')
+    if not isinstance(commands, Sequence):
+        return False
+    return any(
+        isinstance(cmd, Mapping) and command_expectation(cmd) == 'fail_before_fix'
+        for cmd in commands
+    )
 
 ENV_PROFILE_KEYS: dict[str, tuple[str, ...]] = {
     'none': (),
@@ -188,11 +216,27 @@ def validate_manifest(manifest):
         if type(max_parallel) is not int or max_parallel < 1:
             raise ValueError('max_parallel must be a positive integer')
     required_cmd_keys = {'id', 'argv', 'cwd', 'timeout_sec', 'env_keys', 'criteria'}
-    allowed_cmd_keys = required_cmd_keys | {'parallel_group'}
+    allowed_cmd_keys = required_cmd_keys | {'parallel_group', 'expectation'}
     ids = set()
-    for command in commands:
-        if not isinstance(command, dict) or not required_cmd_keys.issubset(command) or not set(command).issubset(allowed_cmd_keys):
-            raise ValueError('command fields differ from frozen schema')
+    for cmd_index, command in enumerate(commands):
+        cmd_loc = f'verification_commands[{cmd_index}]'
+        if not isinstance(command, dict):
+            raise ValueError(
+                f'prepare stage validation failed at {cmd_loc}: command fields differ from frozen schema '
+                '(expected an object with id, argv, cwd, timeout_sec, env_keys, criteria)'
+            )
+        missing_keys = sorted(required_cmd_keys - set(command))
+        extra_keys = sorted(set(command) - allowed_cmd_keys)
+        if missing_keys or extra_keys:
+            details = []
+            if missing_keys:
+                details.append(f'missing={missing_keys}')
+            if extra_keys:
+                details.append(f'unexpected={extra_keys}')
+            raise ValueError(
+                f"prepare stage validation failed at {cmd_loc}: command fields differ from frozen schema "
+                f"({', '.join(details)}; required={sorted(required_cmd_keys)}, optional=['expectation', 'parallel_group'])"
+            )
         identity = command['id']
         if not isinstance(identity, str) or not identity.strip() or identity in ids:
             raise ValueError('command ids must be unique nonempty strings')
@@ -201,12 +245,30 @@ def validate_manifest(manifest):
             group = command['parallel_group']
             if not isinstance(group, str) or not group.strip() or '\0' in group:
                 raise ValueError(f'{identity}: parallel_group must be a nonempty string or null')
+        if 'expectation' in command and command['expectation'] is not None:
+            exp_val = command['expectation']
+            if not isinstance(exp_val, str) or exp_val not in ALLOWED_COMMAND_EXPECTATIONS:
+                raise ValueError(
+                    f'prepare stage validation failed at {cmd_loc}.expectation ({identity}.expectation): '
+                    f'expectation must be one of {list(ALLOWED_COMMAND_EXPECTATIONS)} (got {exp_val!r})'
+                )
         argv = command['argv']
         if not isinstance(argv, list) or not argv or not argv[0] or any(not isinstance(a, str) or '\0' in a for a in argv):
             raise ValueError(f'{identity}: argv must be nonempty string array without NUL')
-        cwd = _absolute(command['cwd'], f'{identity}.cwd')
+        raw_cwd = command['cwd']
+        cwd_loc = f'{cmd_loc}.cwd ({identity}.cwd)'
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip() or '\0' in raw_cwd or not Path(raw_cwd).is_absolute():
+            raise ValueError(
+                f'prepare stage validation failed at {cwd_loc}: {identity}.cwd must be an absolute path '
+                f'to the actual verification directory (got {raw_cwd!r}; expected an absolute directory path '
+                f'such as {str(root)!r}, relative paths are never guessed)'
+            )
+        cwd = Path(raw_cwd).resolve()
         if not cwd.is_dir():
-            raise ValueError(f'{identity}: cwd does not exist')
+            raise ValueError(
+                f'prepare stage validation failed at {cwd_loc}: {identity}: cwd does not exist '
+                f'(got {raw_cwd!r}; expected an existing absolute directory path such as {str(root)!r})'
+            )
         timeout = command['timeout_sec']
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError(f'{identity}: timeout_sec must be finite and positive')
@@ -368,7 +430,8 @@ def collect(
         out = output_dir / f'{index:04d}.stdout'
         err = output_dir / f'{index:04d}.stderr'
         command_error = None
-        exit_code = ended_at = None
+        exit_code = ended_at = duration_ms = None
+        exp = command_expectation(command)
         status = 'finished'
         with start_order:
             # Evidence is an ordered prefix, even when threads begin out of manifest order.
@@ -376,12 +439,14 @@ def collect(
             if cancel.is_set():
                 return
             current = dict(
-                command_id=command['id'], status='running', started_at=_now(), ended_at=None, exit_code=None,
+                command_id=command['id'], expectation=exp, expectation_met=None,
+                status='running', started_at=_now(), ended_at=None, duration_ms=None, exit_code=None,
                 stdout=dict(path=str(out), bytes=None, sha256=None),
                 stderr=dict(path=str(err), bytes=None, sha256=None),
             )
             receipt['commands'].append(current)
             start_order.notify_all()
+        t0 = time.monotonic()
         try:
             with receipt_lock:
                 _write(receipt_path, receipt)
@@ -389,6 +454,7 @@ def collect(
             with out.open('xb') as stdout, err.open('xb') as stderr:
                 exit_code = run_owned(command['argv'], command['cwd'], command_envs[index], command['timeout_sec'], stdout, stderr, cancel=cancel)
             ended_at = _now()
+            duration_ms = int(round(max(0.0, time.monotonic() - t0) * 1000))
         except BaseException as exc:
             command_error = exc
             status = exc.status if isinstance(exc, ProcessFailure) else ('cancelled' if isinstance(exc, KeyboardInterrupt) else 'collection_failed')
@@ -404,12 +470,24 @@ def collect(
                 for name, path in (('stdout', out), ('stderr', err)):
                     if path.is_file():
                         captured_logs[name] = _log(path)
+                exp_met = (
+                    expectation_satisfied(exp, exit_code)
+                    if status == 'finished'
+                    else None
+                )
                 with receipt_lock:
-                    current.update(captured_logs, status=status, ended_at=ended_at, exit_code=exit_code)
+                    current.update(
+                        captured_logs,
+                        status=status,
+                        ended_at=ended_at,
+                        duration_ms=duration_ms,
+                        exit_code=exit_code,
+                        expectation_met=exp_met,
+                    )
                     _write(receipt_path, receipt)
             except BaseException as capture_error:
                 with receipt_lock:
-                    current.update(status='collection_failed', ended_at=None, exit_code=exit_code)
+                    current.update(status='collection_failed', ended_at=None, exit_code=exit_code, expectation_met=None)
                 raise ProcessFailure('collection_failed', f'primary={command_error!r}; capture={capture_error!r}', exit_code) from capture_error
 
     _persist()
@@ -502,7 +580,15 @@ def _timestamp(value, label):
     return result
 
 
-def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: bool, recapture_fn=None):
+def validate_receipt(
+    manifest: dict,
+    receipt_path: Path,
+    *,
+    require_success: bool,
+    recapture_fn=None,
+    check_current_tree: bool = True,
+    forbid_fail_before_fix: bool = False,
+):
     validate_manifest(manifest)
     path = Path(receipt_path)
     if not path.is_absolute():
@@ -532,6 +618,7 @@ def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: boo
         raise ValueError('receipt commands differ from manifest')
     evidence = [path]
     all_success = True
+    unmet_reasons: list[str] = []
     previous_batch_end = start
     batches = _command_batches(manifest['commands'])
     batch_cursor = 0
@@ -553,8 +640,17 @@ def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: boo
             current_batch_index = b_idx
             current_batch_ends = []
             batch_cursor = b_idx
-        if not isinstance(record, dict) or record.get('command_id') != manifest['commands'][index]['id']:
+        manifest_cmd = manifest['commands'][index]
+        if not isinstance(record, dict) or record.get('command_id') != manifest_cmd['id']:
             raise ValueError('receipt command order/identity mismatch')
+        expected_mode = command_expectation(manifest_cmd)
+        if forbid_fail_before_fix and expected_mode == 'fail_before_fix':
+            raise ValueError(
+                f"command {manifest_cmd['id']!r} uses expectation='fail_before_fix', "
+                "which is reserved for repro_baseline and cannot satisfy a PASS verification gate"
+            )
+        if 'expectation' in record and record['expectation'] is not None and record['expectation'] != expected_mode:
+            raise ValueError('receipt command expectation differs from manifest')
         command_start = _timestamp(record.get('started_at'), 'command.started_at')
         if previous_batch_end is None or command_start < previous_batch_end or (end is not None and command_start > end) or record.get('status') not in allowed:
             raise ValueError('invalid command timing/status')
@@ -571,7 +667,15 @@ def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: boo
             raise ValueError('incomplete command has completion timestamp')
         else:
             current_batch_ends.append(None)
-        all_success = all_success and command_finished and code == 0
+        cmd_satisfied = command_finished and expectation_satisfied(expected_mode, code)
+        if 'expectation_met' in record and record['expectation_met'] is not None:
+            if not isinstance(record['expectation_met'], bool) or (command_finished and record['expectation_met'] != cmd_satisfied):
+                raise ValueError('receipt command expectation_met mismatch')
+        if not cmd_satisfied:
+            unmet_reasons.append(
+                f"{manifest_cmd['id']}(expectation={expected_mode!r}, status={record['status']!r}, exit_code={code!r})"
+            )
+        all_success = all_success and cmd_satisfied
         for name in ('stdout', 'stderr'):
             log = record.get(name)
             if not isinstance(log, dict) or set(log) != {'path', 'bytes', 'sha256'}:
@@ -597,10 +701,133 @@ def validate_receipt(manifest: dict, receipt_path: Path, *, require_success: boo
         raise ValueError('source checkpoint mismatch')
     if require_success:
         if not finished or not all_success:
-            raise ValueError('receipt does not prove complete successful command collection')
-        if digest((recapture_fn or recapture)(manifest['artifact'])) != expected:
+            detail = f": {', '.join(unmet_reasons)}" if unmet_reasons else ''
+            raise ValueError(f'receipt does not prove complete successful command collection{detail}')
+        if check_current_tree and digest((recapture_fn or recapture)(manifest['artifact'])) != expected:
             raise ValueError('current source checkpoint mismatch')
     return evidence
+
+
+def extract_repro_baseline(
+    receipt_path: Path | str,
+    manifest: dict[str, Any] | None = None,
+    *,
+    check_current_tree: bool = False,
+    recapture_fn=None,
+) -> dict[str, Any]:
+    """Validate a Red-to-Green reproduction baseline receipt and return SHA-256-bound metadata.
+
+    Requires at least one finished command with ``expectation == "fail_before_fix"`` and a
+    real non-zero exit code (``exit_code != 0``), rejecting vacuous exit-0 runs.
+    """
+    path = Path(receipt_path)
+    if not path.is_absolute():
+        raise ValueError('repro_baseline receipt path must be absolute')
+    resolved_path = path.resolve(strict=True)
+    if not resolved_path.is_file():
+        raise ValueError(f'repro_baseline receipt file not found: {resolved_path}')
+
+    if manifest is not None:
+        if not has_fail_before_fix_commands(manifest):
+            raise ValueError(
+                "repro_baseline manifest must declare at least one command with expectation='fail_before_fix'"
+            )
+        validate_receipt(
+            manifest,
+            resolved_path,
+            require_success=True,
+            recapture_fn=recapture_fn,
+            check_current_tree=check_current_tree,
+        )
+        raw_bytes = resolved_path.read_bytes()
+        receipt = json.loads(raw_bytes.decode('utf-8'))
+        target_records = [
+            {**rec, 'expectation': command_expectation(manifest['commands'][idx])}
+            for idx, rec in enumerate(receipt['commands'])
+            if command_expectation(manifest['commands'][idx]) == 'fail_before_fix'
+        ]
+    else:
+        raw_bytes = resolved_path.read_bytes()
+        try:
+            receipt = json.loads(raw_bytes.decode('utf-8'))
+        except ValueError as exc:
+            raise ValueError(f'invalid repro_baseline receipt JSON: {resolved_path}: {exc}') from exc
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get('schema_version') != 1
+            or receipt.get('evidence_level') != 'local_collector_v1'
+        ):
+            raise ValueError('invalid repro_baseline receipt schema/evidence_level')
+        if receipt.get('status') != 'finished' or receipt.get('error') is not None:
+            raise ValueError(f"repro_baseline receipt is not finished (status={receipt.get('status')!r})")
+        start = _timestamp(receipt.get('started_at'), 'receipt.started_at')
+        end = _timestamp(receipt.get('ended_at'), 'receipt.ended_at')
+        if end < start:
+            raise ValueError('invalid finished receipt timing/error')
+        before_d = receipt.get('artifact_before_digest')
+        after_d = receipt.get('artifact_after_digest')
+        if not isinstance(before_d, str) or not before_d or before_d != after_d:
+            raise ValueError('repro_baseline source checkpoint mismatch during execution')
+        commands = receipt.get('commands')
+        if not isinstance(commands, list) or not commands:
+            raise ValueError('repro_baseline receipt has no command records')
+        target_records = []
+        for idx, rec in enumerate(commands):
+            if not isinstance(rec, dict) or rec.get('status') != 'finished':
+                raise ValueError('repro_baseline receipt has incomplete command')
+            cmd_id = rec.get('command_id')
+            if not isinstance(cmd_id, str) or not cmd_id.strip():
+                raise ValueError('repro_baseline command_id missing')
+            code = rec.get('exit_code')
+            if code is None or isinstance(code, bool) or not isinstance(code, int):
+                raise ValueError('repro_baseline command lacks real integer exit_code')
+            c_start = _timestamp(rec.get('started_at'), 'command.started_at')
+            c_end = _timestamp(rec.get('ended_at'), 'command.ended_at')
+            if c_start < start or c_end < c_start or c_end > end:
+                raise ValueError('invalid command timing/status')
+            for stream_name in ('stdout', 'stderr'):
+                log = rec.get(stream_name)
+                if not isinstance(log, dict) or set(log) != {'path', 'bytes', 'sha256'}:
+                    raise ValueError('invalid output record')
+                out_file = _absolute(log['path'], 'output.path')
+                if out_file.parent != resolved_path.parent or out_file.name != f'{idx:04d}.{stream_name}':
+                    raise ValueError('output path escapes collector directory or differs from command')
+                if not out_file.is_file() or log != _log(out_file):
+                    raise ValueError('output digest/size mismatch')
+            rec_exp = rec.get('expectation') or 'fail_before_fix'
+            if rec_exp not in ALLOWED_COMMAND_EXPECTATIONS:
+                raise ValueError(f'invalid command expectation {rec_exp!r}')
+            if not expectation_satisfied(rec_exp, code):
+                raise ValueError(
+                    f"repro_baseline command {cmd_id!r} failed expectation={rec_exp!r} with exit_code={code}"
+                )
+            if rec_exp == 'fail_before_fix':
+                target_records.append({**rec, 'expectation': 'fail_before_fix'})
+        if not target_records:
+            raise ValueError(
+                "repro_baseline receipt must contain at least one command with expectation='fail_before_fix'"
+            )
+
+    receipt_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    primary = target_records[0]
+    return {
+        'receipt_file': str(resolved_path),
+        'sha256': receipt_sha256,
+        'manifest_digest': receipt['manifest_digest'],
+        'command_id': primary['command_id'],
+        'exit_code': primary['exit_code'],
+        'expectation': 'fail_before_fix',
+        'captured_at': receipt['ended_at'],
+        'commands': [
+            {
+                'command_id': rec['command_id'],
+                'exit_code': rec['exit_code'],
+                'expectation': rec['expectation'],
+                'duration_ms': rec.get('duration_ms'),
+            }
+            for rec in target_records
+        ],
+    }
 
 
 def main():
@@ -626,8 +853,23 @@ def main():
     except (OSError, ValueError) as exc:
         print(json.dumps(dict(status='collection_failed', error=str(exc)[:1000]), ensure_ascii=True))
         return 1
-    print(json.dumps(dict(status=receipt['status'], receipt_path=str(args.output_dir.resolve() / 'receipt.json'), manifest_digest=receipt['manifest_digest']), ensure_ascii=True))
-    return 0 if receipt['status'] == 'finished' and all(c['exit_code'] == 0 for c in receipt['commands']) else 1
+    resolved_receipt = args.output_dir.resolve() / 'receipt.json'
+    receipt_sha256 = hashlib.sha256(resolved_receipt.read_bytes()).hexdigest()
+    print(json.dumps(dict(
+        status=receipt['status'],
+        receipt_path=str(resolved_receipt),
+        receipt_sha256=receipt_sha256,
+        manifest_digest=receipt['manifest_digest'],
+    ), ensure_ascii=True))
+    all_met = (
+        receipt['status'] == 'finished'
+        and bool(receipt['commands'])
+        and all(
+            expectation_satisfied(c.get('expectation') or 'pass', c['exit_code'])
+            for c in receipt['commands']
+        )
+    )
+    return 0 if all_met else 1
 
 
 if __name__ == '__main__':

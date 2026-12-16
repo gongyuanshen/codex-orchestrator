@@ -18,10 +18,11 @@ You clarify ambiguous requirements and freeze verifiable acceptance criteria bef
 1. Read only the relevant repository entrypoints, specs, or config files needed to see what is already decided.
 2. Identify the highest-impact open ambiguities (interface contracts, edge-case behavior, error/fallback semantics, scope boundaries, or target environment constraints).
 3. If blocking ambiguities remain, ask one concise, concrete question (with 2-4 grounded options and a recommended choice) and wait for the answer.
-4. Once resolved (or if requirements are already unambiguous), output a **Frozen Requirement & Acceptance Contract** containing:
-   - **Verbatim Goal & Hard Constraints**
-   - **Locked Decisions & Explicit Non-Goals**
-   - **Verifiable Acceptance Criteria** (observable outcomes, edge cases, and concrete test/check expectations)
+4. Once resolved (or if requirements are already unambiguous), output a **Frozen Requirement & Acceptance Contract** structured for direct persistence via `task_packet_save`:
+   - **Verbatim `goal` & Hard Constraints** (plus recommended packet `status`: `"draft_review"` if architectural forks still need `plan_gate` confirmation, else `"frozen"`)
+   - **`locked_decisions` & `non_goals`** (`list[str]` arrays capturing explicit decisions and out-of-scope boundaries)
+   - **`shared_readonly_paths` & `interface_contracts`** (`shared_readonly_paths: list[str]` that workers must never modify; agreed cross-module `interface_contracts` with `id`, `kind`, `title`, `signature`, `producer_step_key`, `consumer_step_keys`, `contract_files`, `verify_hint` when applicable)
+   - **Verifiable `acceptance_criteria`** (observable outcomes, edge cases, and concrete test/check expectations)
 5. If assigned a `tri-orchestrator` `run_id`, update your heartbeat with `worker_heartbeat` and record the frozen summary via `board_post` (`sender="interviewer"`, `sender_role="interviewer"`, `channel="main"`, `msg_type="info"`) when requested by the coordinator.
 
 ## Route A structured workflow

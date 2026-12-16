@@ -229,11 +229,53 @@ def _strip_artifact_manifests(artifact: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _compact_finding_item(item: Any) -> Any:
+    if not isinstance(item, dict):
+        return item
+    return {
+        k: v
+        for k, v in item.items()
+        if k not in {'evidence', 'counterexample', 'dismissal_reason'}
+    }
+
+
+def _compact_step_for_status(step: dict[str, Any]) -> dict[str, Any]:
+    """Strip manifests AND verbose challenge/finding/diff_archive prose for compact board_status."""
+    stripped = _strip_step_manifests(step)
+    cp = stripped.get('checkpoint')
+    if not isinstance(cp, dict):
+        return stripped
+    out = dict(stripped)
+    cleaned_cp = dict(cp)
+    findings = cleaned_cp.get('findings')
+    if isinstance(findings, list):
+        cleaned_cp['findings'] = [_compact_finding_item(f) for f in findings]
+    challenge = cleaned_cp.get('challenge')
+    if isinstance(challenge, dict):
+        cleaned_cp['challenge'] = {
+            k: v for k, v in challenge.items() if k != 'evidence'
+        }
+    if 'challenge_history' in cleaned_cp and isinstance(cleaned_cp['challenge_history'], list):
+        cleaned_cp['challenge_history_count'] = len(cleaned_cp.pop('challenge_history'))
+    if 'repro_baseline_history' in cleaned_cp and isinstance(cleaned_cp['repro_baseline_history'], list):
+        cleaned_cp['repro_baseline_history_count'] = len(cleaned_cp.pop('repro_baseline_history'))
+    repro = cleaned_cp.get('repro_baseline')
+    if isinstance(repro, dict) and 'commands' in repro:
+        repro_clean = dict(repro)
+        cmds = repro_clean.pop('commands', None)
+        if isinstance(cmds, list):
+            repro_clean['command_count'] = len(cmds)
+        cleaned_cp['repro_baseline'] = repro_clean
+    cleaned_cp.pop('diff_archive', None)
+    out['checkpoint'] = cleaned_cp
+    return out
+
+
 def _strip_workflow_manifests(wf_summary: dict[str, Any]) -> dict[str, Any]:
-    """Strip manifests from workflow summary steps while preserving digests, file counts, etc."""
+    """Strip manifests and long prose from workflow summary steps for compact coordinator status."""
     result = dict(wf_summary)
     if 'steps' in result:
-        result['steps'] = [_strip_step_manifests(s) for s in result['steps']]
+        result['steps'] = [_compact_step_for_status(s) for s in result['steps']]
     # Stage timings are a dashboard aid; keep compact coordinator polls small.
     result.pop('stage_timings', None)
     return result
@@ -243,10 +285,10 @@ def _native_plan(
     run: dict, packet: dict | None, workflow: dict, progress: dict, controls: list[dict],
 ) -> dict[str, Any]:
     """Project this poll into Codex update_plan arguments, never into workflow evidence."""
-    from orchestrator.workflow import final_integration_required, is_integration_step
+    from orchestrator.workflow import final_integration_required, is_integration_step, is_superseded_step
 
     steps = workflow["steps"]
-    members = [s for s in steps if not is_integration_step(s)]
+    members = [s for s in steps if not is_integration_step(s) and not is_superseded_step(s)]
     final = next((s for s in steps if is_integration_step(s)), None)
     readiness = progress["plan_readiness"]
     stale = {s["step_id"] for s in readiness["stale_steps"]}
@@ -606,7 +648,7 @@ class BoardService:
         # File manifests belong to merge/diff operations, not status transport.
         workspaces = [
             {key: value for key, value in ws.items()
-             if key not in {"snapshot_manifest", "snapshot_manifest_json"}}
+             if key not in {"snapshot_manifest", "snapshot_manifest_json", "diff_archive"}}
             for ws in self.db.list_workspaces(run_id=run_id, include_files=False)
         ]
         latest_task_packet = self.db.get_task_packet(run_id)
@@ -758,6 +800,14 @@ class BoardService:
                 pass
             if include_workspaces is True:
                 payload["workspaces"] = [_strip_raw_json_fields(ws) for ws in workspaces]
+            from orchestrator.native_actions import digest as _state_digest
+            payload["state_digest"] = _state_digest([
+                run["status"],
+                latest_seq,
+                blocking,
+                len(controls),
+                [(s["id"], s["state"], s["revision"]) for s in compact_workflow.get("steps", [])],
+            ])[:16]
             return payload
 
         result: dict[str, Any] = {

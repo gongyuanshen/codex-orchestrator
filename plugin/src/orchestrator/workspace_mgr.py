@@ -22,7 +22,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache, cached_property
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from orchestrator.config import Settings
@@ -127,6 +127,18 @@ def _run_git(
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     return _run_cmd(["git", "-C", str(repo_dir), *args], check=check)
+
+
+def _run_git_readonly(
+    repo_dir: Path,
+    *args: str,
+    check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Read-only git query disabling optional index.lock refreshes and fsmonitor on Windows."""
+    return _run_cmd(
+        ["git", "--no-optional-locks", "-C", str(repo_dir), "-c", "core.fsmonitor=false", *args],
+        check=check,
+    )
 
 
 def _sanitize_segment(raw: str, fallback: str) -> str:
@@ -539,7 +551,7 @@ def _seg_glob_to_regex(segment: str) -> str:
     return "".join(out)
 
 
-def _compile_path_glob(pattern: str) -> re.Pattern[str]:
+def _compile_path_glob(pattern: str, *, case_insensitive: bool | None = None) -> re.Pattern[str]:
     raw_segments = [s for s in pattern.split("/") if s]
     segments: list[str] = []
     for seg in raw_segments:
@@ -564,8 +576,124 @@ def _compile_path_glob(pattern: str) -> re.Pattern[str]:
                 parts_re.append("/")
             parts_re.append(_seg_glob_to_regex(seg))
     parts_re.append("$")
-    flags = re.IGNORECASE if os.name == "nt" else 0
+    use_ci = (os.name == "nt") if case_insensitive is None else bool(case_insensitive)
+    flags = re.IGNORECASE if use_ci else 0
     return re.compile("".join(parts_re), flags)
+
+
+def _normalize_rel_contract_path(root: Path | None, raw: str) -> str | None:
+    """Normalize a relative contract/changed path to case-folded POSIX form without escaping root."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    win_path = PureWindowsPath(text)
+    if win_path.is_absolute() or win_path.drive or ".." in win_path.parts:
+        return None
+    parts = [p for p in win_path.parts if p and p != "."]
+    if not parts:
+        return "."
+    if root is not None and not any(any(ch in part for ch in "*?[") for part in parts):
+        try:
+            resolved_root = root.resolve(strict=False)
+            target = resolved_root.joinpath(*parts).resolve(strict=False)
+            if not target.is_relative_to(resolved_root):
+                return None
+            rel = target.relative_to(resolved_root).as_posix()
+            return "." if rel in ("", ".") else rel.casefold()
+        except OSError:
+            pass
+    return "/".join(parts).replace("\\", "/").strip("/").casefold() or "."
+
+
+def find_readonly_path_violations(
+    root: Path | None,
+    changed_paths: Iterable[str],
+    shared_readonly_paths: Iterable[str] | None,
+) -> list[str]:
+    """Return sorted changed relative paths touching any entry in ``shared_readonly_paths``.
+
+    Enforces case-folding, parent/child directory containment, root-relative normalization, and
+    wildcard/glob rules (e.g. ``migrations/*.sql``, ``src/**``), while also consulting any helper
+    exposed by ``orchestrator.admission``.
+    """
+    if not shared_readonly_paths:
+        return []
+    raw_rules = [r.strip() for r in shared_readonly_paths if isinstance(r, str) and r.strip()]
+    if not raw_rules:
+        return []
+    candidates = [p for p in dict.fromkeys(changed_paths) if isinstance(p, str) and p.strip()]
+    if not candidates:
+        return []
+
+    exact_or_dir_scopes: list[str] = []
+    glob_matchers: list[re.Pattern[str]] = []
+    for raw_rule in raw_rules:
+        has_glob = any(ch in raw_rule for ch in "*?[")
+        if has_glob:
+            norm_glob = raw_rule.replace("\\", "/").strip()
+            while norm_glob.startswith("./"):
+                norm_glob = norm_glob[2:]
+            norm_glob = norm_glob.strip("/")
+            if not norm_glob:
+                continue
+            glob_matchers.append(_compile_path_glob(norm_glob, case_insensitive=True))
+            if norm_glob.endswith("/**"):
+                prefix = norm_glob[:-3].strip("/")
+                if prefix and not any(ch in prefix for ch in "*?["):
+                    exact_or_dir_scopes.append(prefix.casefold())
+        else:
+            norm = _normalize_rel_contract_path(root, raw_rule)
+            if norm is not None:
+                exact_or_dir_scopes.append(norm)
+
+    violated: set[str] = set()
+    # Delegate to orchestrator.admission helper when available so admission & merge stay unified.
+    if root is not None:
+        try:
+            from orchestrator import admission as _admission
+
+            for helper_name in (
+                "find_readonly_path_violations",
+                "readonly_path_violations",
+                "touched_readonly_paths",
+                "check_readonly_path_violations",
+            ):
+                helper = getattr(_admission, helper_name, None)
+                if callable(helper):
+                    delegated = helper(root, candidates, raw_rules)
+                    if isinstance(delegated, (list, tuple, set, frozenset)):
+                        for item in delegated:
+                            if isinstance(item, str) and item in candidates:
+                                violated.add(item)
+                            elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                                violated.add(item["path"])
+                    break
+        except Exception:
+            pass
+
+    for orig_path in candidates:
+        norm_path = _normalize_rel_contract_path(root, orig_path)
+        if norm_path is None:
+            norm_path = orig_path.replace("\\", "/").strip("/").casefold()
+        if any(
+            scope == "."
+            or norm_path == scope
+            or norm_path.startswith(scope + "/")
+            or scope.startswith(norm_path + "/")
+            for scope in exact_or_dir_scopes
+        ):
+            violated.add(orig_path)
+            continue
+        if glob_matchers:
+            posix_path = orig_path.replace("\\", "/").strip("/")
+            parts = [seg for seg in posix_path.split("/") if seg and seg != "."]
+            prefixes = ["/".join(parts[:idx]) for idx in range(1, len(parts) + 1)]
+            if any(rx.match(candidate_rel) for rx in glob_matchers for candidate_rel in prefixes):
+                violated.add(orig_path)
+
+    return sorted(violated)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1006,6 +1134,752 @@ class WorkspaceManager:
         key = os.path.normcase(str(root.resolve()))
         with self._project_locks_guard:
             return self._project_locks.setdefault(key, threading.RLock())
+
+    def _find_workspace_step_safe(self, workspace_id: str) -> dict[str, Any] | None:
+        """Return decoded owning workflow step for workspace_id when one exists, or None."""
+        with self.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workflow_steps WHERE workspace_id = ? ORDER BY created_at DESC;",
+                (workspace_id,),
+            ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = dict(rows[0])
+        decoded: dict[str, Any] = {}
+        for key, value in row.items():
+            if key.endswith("_json"):
+                try:
+                    decoded[key[:-5]] = json.loads(value or "null")
+                except (TypeError, ValueError):
+                    decoded[key[:-5]] = {} if key == "checkpoint_json" else []
+            else:
+                decoded[key] = value
+        if isinstance(decoded.get("checkpoint"), dict):
+            try:
+                decoded["checkpoint"] = self.db.manifests.expand("checkpoint", decoded["checkpoint"])
+            except Exception:
+                pass
+        return decoded
+
+    def _task_packet_for_workspace(
+        self,
+        ws: dict[str, Any],
+        *,
+        step: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        run_id = ws["run_id"]
+        resolved_step = step if step is not None else self._find_workspace_step_safe(ws["id"])
+        pkt_ver = resolved_step.get("packet_version") if isinstance(resolved_step, dict) else None
+        packet = (
+            self.db.get_task_packet(run_id, version=int(pkt_ver))
+            if isinstance(pkt_ver, int) and pkt_ver > 0
+            else None
+        )
+        if packet is None:
+            packet = self.db.get_task_packet(run_id)
+        return packet
+
+    def _shared_readonly_paths_for_workspace(
+        self,
+        ws: dict[str, Any],
+        *,
+        step: dict[str, Any] | None = None,
+    ) -> list[str]:
+        packet = self._task_packet_for_workspace(ws, step=step)
+        raw_paths: Any = None
+        if isinstance(packet, dict):
+            raw_paths = packet.get("shared_readonly_paths")
+        if not isinstance(raw_paths, list):
+            run = self.db.get_run(ws["run_id"])
+            meta = run.get("metadata") if isinstance(run, dict) else None
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except ValueError:
+                    meta = None
+            if isinstance(meta, dict):
+                contracts = meta.get("packet_contracts")
+                if isinstance(contracts, dict) and isinstance(packet, dict):
+                    ver_entry = contracts.get(str(packet.get("version")))
+                    if isinstance(ver_entry, dict):
+                        raw_paths = ver_entry.get("shared_readonly_paths")
+                if not isinstance(raw_paths, list):
+                    raw_paths = meta.get("shared_readonly_paths")
+        if not isinstance(raw_paths, list):
+            return []
+        return [p.strip() for p in raw_paths if isinstance(p, str) and p.strip()]
+
+    def _workspace_readonly_violations(
+        self,
+        ws: dict[str, Any],
+        root: Path,
+        changed_paths: Iterable[str],
+        *,
+        step: dict[str, Any] | None = None,
+        shared_readonly_paths: Iterable[str] | None = None,
+    ) -> list[str]:
+        effective_ro = (
+            list(shared_readonly_paths)
+            if shared_readonly_paths is not None
+            else self._shared_readonly_paths_for_workspace(ws, step=step)
+        )
+        if not effective_ro:
+            return []
+        return find_readonly_path_violations(root, changed_paths, effective_ro)
+
+    def _require_no_readonly_violations(
+        self,
+        ws: dict[str, Any],
+        root: Path,
+        changed_paths: Iterable[str],
+        *,
+        step: dict[str, Any] | None = None,
+        shared_readonly_paths: Iterable[str] | None = None,
+    ) -> None:
+        violations = self._workspace_readonly_violations(
+            ws,
+            root,
+            changed_paths,
+            step=step,
+            shared_readonly_paths=shared_readonly_paths,
+        )
+        if violations:
+            raise WorkspaceConflictError(
+                f"Shared read-only path modified: {', '.join(violations)}"
+            )
+
+    def _compute_criteria_coverage(
+        self,
+        ws: dict[str, Any],
+        step: dict[str, Any] | None,
+        *,
+        override: bool | None = None,
+    ) -> dict[str, Any]:
+        packet = self._task_packet_for_workspace(ws, step=step)
+        raw_pkt = packet.get("acceptance_criteria") if isinstance(packet, dict) else []
+        pkt_criteria = [
+            c.strip()
+            for c in (raw_pkt if isinstance(raw_pkt, list) else [])
+            if isinstance(c, str) and c.strip()
+        ]
+        raw_step = step.get("criteria") if isinstance(step, dict) else []
+        step_criteria = [
+            c.strip()
+            for c in (raw_step if isinstance(raw_step, list) else [])
+            if isinstance(c, str) and c.strip()
+        ]
+        pkt_set = set(pkt_criteria)
+        step_set = set(step_criteria)
+        uncovered = sorted(pkt_set - step_set)
+        computed = bool(pkt_set) and not uncovered
+        if override is not None:
+            full = bool(override) and (computed if pkt_set else True)
+        else:
+            full = computed
+        return {
+            "criteria_full_coverage": full,
+            "uncovered_criteria": uncovered,
+            "step_criteria_count": len(step_set),
+            "packet_criteria_count": len(pkt_set),
+        }
+
+    def _persist_step_merge_equivalence_in_tx(
+        self,
+        conn: Any,
+        step_id: str,
+        merge_equivalence: dict[str, Any],
+    ) -> None:
+        row = conn.execute(
+            "SELECT checkpoint_json FROM workflow_steps WHERE id = ?;",
+            (step_id,),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            cp = json.loads(row["checkpoint_json"] or "{}")
+        except (TypeError, ValueError):
+            cp = {}
+        if not isinstance(cp, dict):
+            cp = {}
+        cp = self.db.manifests.expand("checkpoint", cp)
+        cp["merge_equivalence"] = merge_equivalence
+        conn.execute(
+            "UPDATE workflow_steps SET checkpoint_json = ? WHERE id = ?;",
+            (self.db.dump_checkpoint(conn, cp), step_id),
+        )
+
+    def _build_git_merge_equivalence(
+        self,
+        *,
+        ws: dict[str, Any],
+        step: dict[str, Any],
+        merge_id: str,
+        base_commit: str | None,
+        head_before_merge: str | None,
+        dirty_main_before: bool,
+        dirty_main_after: bool,
+        target_commit: str,
+        merged_tree_sha: str,
+        candidate_artifact: dict[str, Any] | None,
+        candidate_commit: str | None,
+        candidate_tree_sha: str | None,
+        criteria_override: bool | None = None,
+    ) -> dict[str, Any]:
+        from orchestrator.artifacts import digest as _artifact_digest
+
+        cov = self._compute_criteria_coverage(ws, step, override=criteria_override)
+        head_matches_base = bool(base_commit and head_before_merge == base_commit)
+        clean_before = not dirty_main_before
+        clean_after = not dirty_main_after
+        tree_matches = bool(
+            merged_tree_sha and candidate_tree_sha and merged_tree_sha == candidate_tree_sha
+        )
+        reasons: list[str] = []
+        if not head_matches_base:
+            reasons.append("main_repo_advanced_since_base_commit")
+        if not clean_before:
+            reasons.append("dirty_main_repo_before_merge")
+        if not tree_matches:
+            reasons.append("merged_tree_sha_differs_from_candidate_tree_sha")
+        if not clean_after:
+            reasons.append("dirty_main_repo_after_merge")
+        if not cov["criteria_full_coverage"]:
+            reasons.append("incomplete_acceptance_criteria_coverage")
+
+        ok = (
+            head_matches_base
+            and clean_before
+            and clean_after
+            and tree_matches
+            and cov["criteria_full_coverage"]
+        )
+        manifest = ws.get("snapshot_manifest")
+        git_backend = (
+            "worktree"
+            if isinstance(manifest, dict) and manifest.get("git_backend") == "worktree"
+            else "clone"
+        )
+        cand_manifest = (
+            (candidate_artifact.get("descriptor") or {}).get("manifest")
+            if isinstance(candidate_artifact, dict)
+            else None
+        )
+        cand_manifest_digest = (
+            _artifact_digest(dict(sorted(cand_manifest.items())))
+            if isinstance(cand_manifest, dict)
+            else None
+        )
+        return {
+            "single_workspace_equivalence_proof": ok,
+            "eligible": ok,
+            "mode": "git_clone",
+            "git_backend": git_backend,
+            "workspace_id": ws["id"],
+            "step_id": step["id"],
+            "merge_id": merge_id,
+            "candidate_artifact_id": candidate_artifact["id"] if isinstance(candidate_artifact, dict) else None,
+            "candidate_artifact_digest": candidate_artifact["digest"] if isinstance(candidate_artifact, dict) else None,
+            "candidate_manifest_digest": cand_manifest_digest,
+            "head_matches_base_commit": head_matches_base,
+            "clean_main_repo_before_merge": clean_before,
+            "clean_main_repo_after_merge": clean_after,
+            "dirty_main_repo": bool(dirty_main_before),
+            "tree_sha_matches_candidate": tree_matches,
+            "base_commit": base_commit,
+            "head_before_merge": head_before_merge,
+            "target_commit": target_commit,
+            "merged_tree_sha": merged_tree_sha,
+            "candidate_commit": candidate_commit,
+            "candidate_tree_sha": candidate_tree_sha,
+            **cov,
+            "reasons": reasons,
+            "basis": (
+                "single-workspace clean fast-forward: merged tree matches approved candidate artifact"
+                if ok
+                else None
+            ),
+            "recorded_at": time.time(),
+        }
+
+    def _build_snapshot_merge_equivalence(
+        self,
+        *,
+        ws: dict[str, Any],
+        step: dict[str, Any],
+        merge_id: str,
+        external_drift_files: list[str],
+        post_merge_manifest: dict[str, str],
+        candidate_artifact: dict[str, Any] | None,
+        criteria_override: bool | None = None,
+    ) -> dict[str, Any]:
+        from orchestrator.artifacts import digest as _artifact_digest
+
+        cov = self._compute_criteria_coverage(ws, step, override=criteria_override)
+        zero_drift = len(external_drift_files) == 0
+        sorted_target = dict(sorted(post_merge_manifest.items()))
+        target_manifest_digest = _artifact_digest(sorted_target)
+
+        cand_manifest_digest: str | None = None
+        digest_matches = False
+        if isinstance(candidate_artifact, dict) and isinstance(candidate_artifact.get("descriptor"), dict):
+            descriptor = candidate_artifact["descriptor"]
+            raw_cand_manifest = descriptor.get("manifest")
+            if isinstance(raw_cand_manifest, dict):
+                sorted_cand = dict(sorted(raw_cand_manifest.items()))
+                cand_manifest_digest = _artifact_digest(sorted_cand)
+                reconstructed = {**descriptor, "manifest": sorted_target}
+                digest_matches = (
+                    sorted_target == sorted_cand
+                    and _artifact_digest(reconstructed) == candidate_artifact.get("digest")
+                )
+
+        reasons: list[str] = []
+        if not zero_drift:
+            reasons.append("external_baseline_drift_before_merge")
+        if not digest_matches:
+            reasons.append("merged_manifest_differs_from_candidate_digest")
+        if not cov["criteria_full_coverage"]:
+            reasons.append("incomplete_acceptance_criteria_coverage")
+
+        ok = zero_drift and digest_matches and cov["criteria_full_coverage"]
+        return {
+            "single_workspace_equivalence_proof": ok,
+            "eligible": ok,
+            "mode": "snapshot",
+            "git_backend": None,
+            "workspace_id": ws["id"],
+            "step_id": step["id"],
+            "merge_id": merge_id,
+            "candidate_artifact_id": candidate_artifact["id"] if isinstance(candidate_artifact, dict) else None,
+            "candidate_artifact_digest": candidate_artifact["digest"] if isinstance(candidate_artifact, dict) else None,
+            "zero_external_drift_before_merge": zero_drift,
+            "external_drift_files": list(external_drift_files),
+            "target_matches_candidate_digest": digest_matches,
+            "target_manifest_digest": target_manifest_digest,
+            "candidate_manifest_digest": cand_manifest_digest,
+            **cov,
+            "reasons": reasons,
+            "basis": (
+                "single-workspace clean fast-forward: merged tree matches approved candidate artifact"
+                if ok
+                else None
+            ),
+            "recorded_at": time.time(),
+        }
+
+    def verify_post_merge_equivalence(
+        self,
+        workspace_or_step: str | dict[str, Any],
+        *,
+        candidate_artifact: dict[str, Any] | None = None,
+        recaptures: dict[Any, Any] | None = None,
+        commit_reads: dict[str, Any] | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, Any]:
+        """Live closeout helper: verify 0 post-merge tampering or external drift on main repo."""
+        from orchestrator.artifacts import capture_content, digest as _artifact_digest
+
+        if isinstance(workspace_or_step, str):
+            ws = self.db.get_workspace(workspace_or_step)
+            if ws is not None:
+                step = self._find_workspace_step_safe(ws["id"])
+            else:
+                from orchestrator.workflow import WorkflowService
+
+                step = WorkflowService(self.db).get_step(workspace_or_step)
+                ws = self._require_workspace(step["workspace_id"]) if step.get("workspace_id") else None
+        elif isinstance(workspace_or_step, dict) and "step_key" in workspace_or_step:
+            step = workspace_or_step
+            ws = self._require_workspace(step["workspace_id"]) if step.get("workspace_id") else None
+        elif isinstance(workspace_or_step, dict):
+            ws = workspace_or_step
+            step = self._find_workspace_step_safe(ws["id"])
+        else:
+            raise ValueError("workspace_or_step must be a workspace_id, step_id, workspace dict, or step dict")
+
+        if ws is None or step is None:
+            return {
+                "valid": False,
+                "drifted": False,
+                "changed_paths": [],
+                "reason": "missing_workspace_or_step",
+                "mode": ws["mode"] if ws else None,
+            }
+
+        checkpoint = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+        eq = checkpoint.get("merge_equivalence") if isinstance(checkpoint, dict) else None
+        if not isinstance(eq, dict) or not eq.get("single_workspace_equivalence_proof"):
+            return {
+                "valid": False,
+                "drifted": False,
+                "changed_paths": [],
+                "reason": "equivalence_proof_not_established",
+                "mode": ws["mode"],
+            }
+
+        root = self.workspace_source_root(ws).resolve(strict=False)
+        if candidate_artifact is None and eq.get("candidate_artifact_id"):
+            from orchestrator.workflow import WorkflowService
+
+            try:
+                candidate_artifact = WorkflowService(self.db)._artifact(str(eq["candidate_artifact_id"]))
+            except Exception:
+                candidate_artifact = None
+
+        def _live_root_manifest() -> dict[str, str]:
+            root_str = str(root)
+            if isinstance(commit_reads, dict) and root_str in commit_reads:
+                cached = commit_reads[root_str]
+                if isinstance(cached, dict) and isinstance(cached.get("manifest"), dict):
+                    return dict(sorted(cached["manifest"].items()))
+            recapture_mode = "git_clone" if ws["mode"] == "git_clone" else "snapshot"
+            key = (root_str, None, recapture_mode)
+            if isinstance(recaptures, dict):
+                snap_key = (root_str, None, "snapshot")
+                if key not in recaptures and snap_key in recaptures:
+                    return dict(sorted(recaptures[snap_key]["manifest"].items()))
+                if key not in recaptures:
+                    recaptures[key] = capture_content(root, mode="snapshot", deadline=deadline)
+                return dict(sorted(recaptures[key]["manifest"].items()))
+            return dict(sorted(capture_content(root, mode="snapshot", deadline=deadline)["manifest"].items()))
+
+        if ws["mode"] == "git_clone":
+            porcelain = _run_git_readonly(
+                root, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"
+            )
+            dirty_paths: list[str] = []
+            if porcelain.returncode == 0:
+                for line in porcelain.stdout.splitlines():
+                    if not line:
+                        continue
+                    entry = line[3:] if len(line) > 3 else line.strip()
+                    if " -> " in entry:
+                        entry = entry.split(" -> ", 1)[1]
+                    dirty_paths.append(entry)
+            head_proc = _run_git_readonly(root, "rev-parse", "HEAD")
+            tree_proc = _run_git_readonly(root, "rev-parse", "HEAD^{tree}")
+            actual_head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+            actual_tree = tree_proc.stdout.strip() if tree_proc.returncode == 0 else None
+            expected_commit = eq.get("target_commit")
+            expected_tree = eq.get("merged_tree_sha") or eq.get("candidate_tree_sha")
+
+            changed_set: set[str] = set(dirty_paths)
+            if expected_commit and actual_head and actual_head != expected_commit:
+                diff_p = _run_git_readonly(
+                    root,
+                    "-c",
+                    "core.quotepath=false",
+                    "diff",
+                    "--name-only",
+                    str(expected_commit),
+                    actual_head,
+                )
+                if diff_p.returncode == 0:
+                    changed_set.update(ln for ln in diff_p.stdout.splitlines() if ln)
+
+            # Also verify live content bytes of tracked/managed files so same-mtime edits cannot hide,
+            # while ignoring worktree '.git' pointer files and .gitignore-excluded untracked files.
+            merge_history = checkpoint.get("merge_history") if isinstance(checkpoint, dict) else None
+            expected_manifest: dict[str, str] | None = None
+            from_root_history = False
+            if isinstance(merge_history, list) and merge_history:
+                last_merge = merge_history[-1]
+                if isinstance(last_merge, dict) and isinstance(last_merge.get("after_manifest"), dict):
+                    expected_manifest = dict(sorted(last_merge["after_manifest"].items()))
+                    from_root_history = True
+            if expected_manifest is None and isinstance(candidate_artifact, dict):
+                raw_cm = (candidate_artifact.get("descriptor") or {}).get("manifest")
+                if isinstance(raw_cm, dict):
+                    expected_manifest = {
+                        k: v for k, v in sorted(raw_cm.items()) if k != ".git"
+                    }
+
+            manifest_mismatch = False
+            if expected_manifest is not None:
+                live_m = _live_root_manifest()
+                if from_root_history:
+                    compare_keys = set(expected_manifest) | set(live_m)
+                else:
+                    tracked_proc = _run_git_readonly(
+                        root, "-c", "core.quotepath=false", "ls-files"
+                    )
+                    if tracked_proc.returncode == 0:
+                        compare_keys = {
+                            ln for ln in tracked_proc.stdout.splitlines() if ln and ln in expected_manifest
+                        } | set(expected_manifest)
+                    else:
+                        compare_keys = set(expected_manifest)
+                diff_keys = [p for p in compare_keys if expected_manifest.get(p) != live_m.get(p)]
+                if diff_keys:
+                    manifest_mismatch = True
+                    changed_set.update(diff_keys)
+            elif eq.get("target_manifest_digest"):
+                live_m = _live_root_manifest()
+                if _artifact_digest(live_m) != eq["target_manifest_digest"]:
+                    manifest_mismatch = True
+
+            drifted = bool(
+                dirty_paths
+                or porcelain.returncode != 0
+                or actual_head != expected_commit
+                or actual_tree != expected_tree
+                or manifest_mismatch
+            )
+            reason: str | None = None
+            if drifted:
+                if dirty_paths:
+                    reason = "main_repo_has_uncommitted_changes_after_merge"
+                elif actual_head != expected_commit:
+                    reason = "main_repo_head_moved_after_merge"
+                elif actual_tree != expected_tree:
+                    reason = "main_repo_tree_sha_changed_after_merge"
+                else:
+                    reason = "main_repo_file_bytes_tampered_after_merge"
+            return {
+                "valid": not drifted,
+                "drifted": drifted,
+                "changed_paths": sorted(changed_set),
+                "reason": reason,
+                "mode": "git_clone",
+                "target_commit": expected_commit,
+                "actual_commit": actual_head,
+                "expected_tree_sha": expected_tree,
+                "actual_tree_sha": actual_tree,
+            }
+
+        # Snapshot mode
+        live_manifest = _live_root_manifest()
+        live_digest = _artifact_digest(live_manifest)
+        expected_manifest = None
+        if isinstance(candidate_artifact, dict) and isinstance(candidate_artifact.get("descriptor"), dict):
+            raw_cm = candidate_artifact["descriptor"].get("manifest")
+            if isinstance(raw_cm, dict):
+                expected_manifest = dict(sorted(raw_cm.items()))
+        if expected_manifest is None:
+            proof = ((checkpoint.get("merge") or {}).get("proof") if isinstance(checkpoint, dict) else None) or {}
+            if isinstance(proof.get("target_manifest"), dict):
+                expected_manifest = dict(sorted(proof["target_manifest"].items()))
+
+        changed_paths: list[str] = []
+        drifted = False
+        if expected_manifest is not None:
+            if live_manifest != expected_manifest:
+                drifted = True
+                changed_paths = sorted(
+                    p for p in set(expected_manifest) | set(live_manifest)
+                    if expected_manifest.get(p) != live_manifest.get(p)
+                )
+        if eq.get("target_manifest_digest") and live_digest != eq["target_manifest_digest"]:
+            drifted = True
+        if (
+            not drifted
+            and isinstance(candidate_artifact, dict)
+            and isinstance(candidate_artifact.get("descriptor"), dict)
+        ):
+            reconstructed = {**candidate_artifact["descriptor"], "manifest": live_manifest}
+            if _artifact_digest(reconstructed) != candidate_artifact.get("digest"):
+                drifted = True
+
+        return {
+            "valid": not drifted,
+            "drifted": drifted,
+            "changed_paths": changed_paths,
+            "reason": "main_repo_snapshot_drifted_after_merge" if drifted else None,
+            "mode": "snapshot",
+            "target_manifest_digest": eq.get("target_manifest_digest"),
+            "actual_manifest_digest": live_digest,
+        }
+
+    def inspect_merge_reconciliation(self, workspace_id: str) -> dict[str, Any]:
+        """Read-only reconciliation inspection comparing actual target state with merge records."""
+        ws = self._require_workspace(workspace_id)
+        root = self.workspace_source_root(ws)
+        run = self.db.get_run(ws["run_id"])
+        if run is None:
+            raise NotFoundError(f"Run not found: {ws['run_id']}")
+        if run["workflow_version"] == 0:
+            return {
+                "workspace_id": workspace_id,
+                "mode": ws["mode"],
+                "workspace_status": ws["status"],
+                "state": "legacy_no_checkpoint",
+                "can_reconcile": False,
+                "already_merged": ws["status"] == "merged",
+                "reason": "Legacy workflow_version=0 workspace has no structured merge checkpoint",
+            }
+        step = self._find_workspace_step_safe(workspace_id)
+        if step is None:
+            return {
+                "workspace_id": workspace_id,
+                "mode": ws["mode"],
+                "workspace_status": ws["status"],
+                "state": "no_owning_step",
+                "can_reconcile": False,
+                "already_merged": ws["status"] == "merged",
+                "reason": "Workspace has no owning workflow step",
+            }
+
+        cp_merge = (step.get("checkpoint") or {}).get("merge") if isinstance(step.get("checkpoint"), dict) else None
+        if not isinstance(cp_merge, dict) or cp_merge.get("workspace_id") != ws["id"]:
+            return {
+                "workspace_id": workspace_id,
+                "mode": ws["mode"],
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "state": "no_checkpoint",
+                "can_reconcile": False,
+                "already_merged": False,
+                "reason": "No merge checkpoint recorded for this workspace yet",
+            }
+
+        proof = cp_merge.get("proof") if isinstance(cp_merge.get("proof"), dict) else None
+        if ws["mode"] == "snapshot":
+            triignore = _snapshot_triignore(ws, root)
+            current = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
+            if ws["status"] == "merged" and proof is not None and step["state"] in {"integrated_review", "handoff", "done"}:
+                matches_proof = current == proof.get("target_manifest")
+                return {
+                    "workspace_id": workspace_id,
+                    "mode": "snapshot",
+                    "workspace_status": ws["status"],
+                    "step_id": step["id"],
+                    "step_state": step["state"],
+                    "merge_id": cp_merge.get("merge_id"),
+                    "state": "already_recorded_and_verified" if matches_proof else "recorded_but_target_drifted",
+                    "can_reconcile": matches_proof,
+                    "already_merged": True,
+                    "reason": (
+                        "Merge receipt is already recorded and target content matches original merge proof"
+                        if matches_proof
+                        else "Merge receipt is recorded, but current target files differ from original merge proof"
+                    ),
+                }
+            if current == cp_merge.get("desired_manifest"):
+                return {
+                    "workspace_id": workspace_id,
+                    "mode": "snapshot",
+                    "workspace_status": ws["status"],
+                    "step_id": step["id"],
+                    "step_state": step["state"],
+                    "merge_id": cp_merge.get("merge_id"),
+                    "state": "applied_pending_receipt",
+                    "can_reconcile": step["state"] in {"integrating", "reconciliation_required"},
+                    "already_merged": False,
+                    "reason": "Target files match desired merge manifest; call workspace_merge(reconcile=True) to certify without replaying writes",
+                }
+            if current == cp_merge.get("before_manifest"):
+                return {
+                    "workspace_id": workspace_id,
+                    "mode": "snapshot",
+                    "workspace_status": ws["status"],
+                    "step_id": step["id"],
+                    "step_state": step["state"],
+                    "merge_id": cp_merge.get("merge_id"),
+                    "state": "not_applied",
+                    "can_reconcile": False,
+                    "already_merged": False,
+                    "reason": "Target files still match pre-merge baseline; merge has not taken effect",
+                }
+            return {
+                "workspace_id": workspace_id,
+                "mode": "snapshot",
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "merge_id": cp_merge.get("merge_id"),
+                "state": "partially_applied_or_changed",
+                "can_reconcile": False,
+                "already_merged": False,
+                "reason": "Target files differ from both pre-merge and desired manifests; inspect manually without replaying writes",
+            }
+
+        # git_clone mode
+        current_branch = self._current_branch_or_head(root)
+        expected_branch = cp_merge.get("target_branch")
+        dirty = bool(_run_git(root, "status", "--porcelain").stdout.strip())
+        head = _run_git(root, "rev-parse", "HEAD").stdout.strip()
+        tree = _run_git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+        if ws["status"] == "merged" and proof is not None and step["state"] in {"integrated_review", "handoff", "done"}:
+            matches_proof = (
+                not dirty
+                and head == proof.get("target_commit")
+                and tree == proof.get("target_tree")
+            )
+            return {
+                "workspace_id": workspace_id,
+                "mode": "git_clone",
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "merge_id": cp_merge.get("merge_id"),
+                "state": "already_recorded_and_verified" if matches_proof else "recorded_but_target_drifted",
+                "can_reconcile": matches_proof,
+                "already_merged": True,
+                "reason": (
+                    "Merge receipt is already recorded and Git HEAD/tree match original merge proof"
+                    if matches_proof
+                    else "Merge receipt is recorded, but Git working tree or HEAD differs from original merge proof"
+                ),
+            }
+        if expected_branch and expected_branch != "HEAD" and current_branch != expected_branch:
+            return {
+                "workspace_id": workspace_id,
+                "mode": "git_clone",
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "merge_id": cp_merge.get("merge_id"),
+                "state": "branch_mismatch",
+                "can_reconcile": False,
+                "already_merged": False,
+                "reason": f"Git target branch is {current_branch!r}, expected {expected_branch!r}",
+            }
+        if dirty:
+            return {
+                "workspace_id": workspace_id,
+                "mode": "git_clone",
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "merge_id": cp_merge.get("merge_id"),
+                "state": "target_dirty",
+                "can_reconcile": False,
+                "already_merged": False,
+                "reason": "Git target working tree has uncommitted changes; inspect manually without discarding user edits",
+            }
+        before_commit = cp_merge.get("target_before_commit")
+        is_ancestor = (
+            _run_git(root, "merge-base", "--is-ancestor", str(before_commit), head).returncode == 0
+            if before_commit and head
+            else False
+        )
+        if tree == cp_merge.get("desired_tree") and is_ancestor:
+            return {
+                "workspace_id": workspace_id,
+                "mode": "git_clone",
+                "workspace_status": ws["status"],
+                "step_id": step["id"],
+                "step_state": step["state"],
+                "merge_id": cp_merge.get("merge_id"),
+                "state": "applied_pending_receipt",
+                "can_reconcile": step["state"] in {"integrating", "reconciliation_required"},
+                "already_merged": False,
+                "reason": "Git target tree matches desired merge tree; call workspace_merge(reconcile=True) to certify without replaying commits",
+            }
+        state_code = "not_applied" if head == before_commit else "partially_applied_or_changed"
+        return {
+            "workspace_id": workspace_id,
+            "mode": "git_clone",
+            "workspace_status": ws["status"],
+            "step_id": step["id"],
+            "step_state": step["state"],
+            "merge_id": cp_merge.get("merge_id"),
+            "state": state_code,
+            "can_reconcile": False,
+            "already_merged": False,
+            "reason": f"Git target ({state_code}) does not match desired merge tree; inspect manually without replaying commits",
+        }
 
     @staticmethod
     def _detect_git_repo(project_root: Path) -> tuple[bool, Path, Path | None, bool]:
@@ -1792,6 +2666,11 @@ class WorkspaceManager:
                         chunks.append(chunk)
 
             diff_text = "".join(chunks)
+            repo_root = self.workspace_source_root(ws)
+            readonly_violations = self._workspace_readonly_violations(ws, repo_root, files)
+            summary = f"{len(files)} file(s) changed, {status_info['commits_ahead']} commit(s) ahead"
+            if readonly_violations:
+                summary += f"; BLOCKED: Shared read-only path modified ({', '.join(readonly_violations)})"
             result = {
                 "workspace_id": workspace_id,
                 "mode": ws["mode"],
@@ -1802,7 +2681,9 @@ class WorkspaceManager:
                 "diff": diff_text,
                 "commits_ahead": status_info["commits_ahead"],
                 "dirty": status_info["dirty"],
-                "summary": f"{len(files)} file(s) changed, {status_info['commits_ahead']} commit(s) ahead",
+                "readonly_violations": readonly_violations,
+                "has_readonly_violations": bool(readonly_violations),
+                "summary": summary,
             }
             if include_review:
                 result.update(status=status_info, merge_preview=self.workspace_merge_preview(workspace_id))
@@ -1840,6 +2721,10 @@ class WorkspaceManager:
             if chunk:
                 diff_chunks.append(chunk)
 
+        readonly_violations = self._workspace_readonly_violations(ws, snapshot.root, files)
+        summary = f"{len(files)} file(s) changed in snapshot"
+        if readonly_violations:
+            summary += f"; BLOCKED: Shared read-only path modified ({', '.join(readonly_violations)})"
         result = {
             "workspace_id": workspace_id,
             "mode": ws["mode"],
@@ -1850,18 +2735,342 @@ class WorkspaceManager:
             "diff": "".join(diff_chunks),
             "commits_ahead": status_info["commits_ahead"],
             "dirty": status_info["dirty"],
-            "summary": f"{len(files)} file(s) changed in snapshot",
+            "readonly_violations": readonly_violations,
+            "has_readonly_violations": bool(readonly_violations),
+            "summary": summary,
         }
         if include_review:
-            result.update(status=status_info, merge_preview=self._snapshot_preview(ws, snapshot, files))
+            result.update(
+                status=status_info,
+                merge_preview=self._snapshot_preview(ws, snapshot, files, readonly_violations=readonly_violations),
+            )
         return result
+
+    def _finalize_merge_preview(
+        self,
+        *,
+        ws: dict[str, Any],
+        root: Path,
+        target_branch: str | None,
+        conflict_files: list[str],
+        files_changed: list[str],
+        all_workspace_changes: list[str],
+        dirty_workspace: bool,
+        uncommitted_workspace_files: list[str],
+        workspace_branch_mismatch: str | None,
+        dirty_main_repo: bool,
+        dirty_main_files: list[str],
+        readonly_violations: list[str],
+        info_messages: list[str],
+        snapshot_root_changed_files: list[str] | None = None,
+        precomputed_root_files: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Shared precondition evaluator aligning merge_preview, workspace_diff(include_review=True) and workspace_merge."""
+        from orchestrator.admission import contains, ownership_scopes
+
+        workspace_id = ws["id"]
+        mode = ws["mode"]
+        has_conflicts = len(conflict_files) > 0
+        messages = list(info_messages)
+        blockers: list[dict[str, Any]] = []
+        suggested_actions: list[str] = []
+
+        run = self.db.get_run(ws["run_id"])
+        wf_ver = int(run["workflow_version"]) if isinstance(run, dict) and run.get("workflow_version") is not None else 0
+        step = self._find_workspace_step_safe(workspace_id) if wf_ver > 0 else None
+
+        def _add_blocker(kind: str, reason: str, files: list[str] | None = None, actions: list[str] | None = None) -> None:
+            entry: dict[str, Any] = {"kind": kind, "reason": reason}
+            if files:
+                entry["files"] = list(files)
+            if actions:
+                entry["actions"] = list(actions)
+                for act in actions:
+                    if act not in suggested_actions:
+                        suggested_actions.append(act)
+            blockers.append(entry)
+
+        if has_conflicts:
+            _add_blocker(
+                "file_conflict",
+                f"File-level merge conflicts on {len(conflict_files)} file(s): {', '.join(conflict_files)}",
+                files=conflict_files,
+                actions=[
+                    "Resolve overlapping edits between the main repository and the candidate workspace without discarding user changes"
+                ],
+            )
+
+        if readonly_violations:
+            ro_msg = f"Shared read-only path modified: {', '.join(readonly_violations)}"
+            if ro_msg not in messages:
+                messages.append(ro_msg)
+            _add_blocker(
+                "shared_readonly_violation",
+                ro_msg,
+                files=readonly_violations,
+                actions=[
+                    "Revert changes to shared_readonly_paths in the candidate workspace and re-run verification before merging"
+                ],
+            )
+
+        if dirty_main_repo:
+            unrelated_dirty = sorted(set(dirty_main_files) - set(conflict_files))
+            dirty_list_preview = ", ".join(dirty_main_files[:8])
+            if len(dirty_main_files) > 8:
+                dirty_list_preview += f" (+{len(dirty_main_files) - 8} more)"
+            if not has_conflicts:
+                dirty_msg = (
+                    f"No file conflicts, but merge is currently blocked: merge policy requires a clean main repository "
+                    f"(暂不可合入：无文件冲突，但当前合入策略要求干净主仓库；主仓存在未提交文件：{dirty_list_preview})"
+                )
+            else:
+                dirty_msg = f"Main repository has uncommitted changes ({dirty_list_preview})"
+            if dirty_msg not in messages:
+                messages.append(dirty_msg)
+            _add_blocker(
+                "dirty_main_repo",
+                dirty_msg,
+                files=unrelated_dirty or dirty_main_files,
+                actions=[
+                    "Inspect `git status` in the main repository",
+                    "Commit or `git stash` your local main-repository edits (or remove temporary untracked files) before calling `workspace_merge`; never auto-discard user edits",
+                ],
+            )
+
+        if mode == "git_clone":
+            if workspace_branch_mismatch:
+                if workspace_branch_mismatch not in messages:
+                    messages.append(workspace_branch_mismatch)
+                _add_blocker(
+                    "workspace_branch_changed",
+                    workspace_branch_mismatch,
+                    actions=[f"Switch candidate workspace back to branch {ws['branch_name']!r} before merging"],
+                )
+            if dirty_workspace:
+                ws_dirty_msg = (
+                    f"Candidate workspace has {len(uncommitted_workspace_files)} uncommitted file(s) not on branch "
+                    f"({', '.join(uncommitted_workspace_files[:8])})"
+                )
+                if ws_dirty_msg not in messages:
+                    messages.append(ws_dirty_msg)
+                _add_blocker(
+                    "dirty_workspace",
+                    ws_dirty_msg,
+                    files=uncommitted_workspace_files,
+                    actions=[
+                        "Commit intended workspace changes (and re-verify candidate) or remove scratch untracked files in the workspace before merging"
+                    ],
+                )
+
+        if wf_ver in {4, 5} and step is not None and all_workspace_changes:
+            cp = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+            admission = cp.get("admission") if isinstance(cp, dict) else None
+            allowed_scopes: list[str] | None = None
+            if isinstance(admission, dict) and isinstance(admission.get("allowed_scopes"), list):
+                allowed_scopes = [str(s) for s in admission["allowed_scopes"]]
+            else:
+                packet = self._task_packet_for_workspace(ws, step=step)
+                ownership = packet.get("file_ownership") if isinstance(packet, dict) else None
+                owner_paths = ownership.get(step.get("owner")) if isinstance(ownership, dict) else None
+                if isinstance(owner_paths, list):
+                    try:
+                        allowed_scopes = ownership_scopes(root, owner_paths)
+                    except Exception:
+                        allowed_scopes = None
+            if allowed_scopes is not None:
+                out_of_scope = sorted(p for p in all_workspace_changes if not contains(allowed_scopes, p))
+                if out_of_scope:
+                    own_msg = f"Planned merge exceeds frozen file_ownership: {', '.join(out_of_scope)}"
+                    if own_msg not in messages:
+                        messages.append(own_msg)
+                    _add_blocker(
+                        "ownership_exceeded",
+                        own_msg,
+                        files=out_of_scope,
+                        actions=[
+                            "Revert out-of-scope file edits in the candidate workspace or explicitly revise task_packet file_ownership"
+                        ],
+                    )
+
+        reconcile_status: dict[str, Any] | None = None
+        already_merged = False
+        awaiting_verification = False
+        if wf_ver > 0:
+            if step is not None and step["state"] in {"integrating", "reconciliation_required"}:
+                if mode == "snapshot" and precomputed_root_files is not None:
+                    cp_merge = (step.get("checkpoint") or {}).get("merge") or {}
+                    if precomputed_root_files == cp_merge.get("desired_manifest"):
+                        rec_state = "applied_pending_receipt"
+                        can_rec = True
+                    elif precomputed_root_files == cp_merge.get("before_manifest"):
+                        rec_state = "not_applied"
+                        can_rec = False
+                    else:
+                        rec_state = "partially_applied_or_changed"
+                        can_rec = False
+                    reconcile_status = {
+                        "state": rec_state,
+                        "can_reconcile": can_rec,
+                        "merge_id": cp_merge.get("merge_id"),
+                    }
+                else:
+                    reconcile_status = self.inspect_merge_reconciliation(workspace_id)
+                rec_state = str(reconcile_status.get("state") or "reconciliation_required")
+                rec_msg = (
+                    f"Uncertain merge in state {step['state']!r} ({rec_state}): "
+                    "requires explicit workspace_merge(reconcile=True) without replaying writes"
+                )
+                if rec_msg not in messages:
+                    messages.append(rec_msg)
+                _add_blocker(
+                    "reconciliation_required",
+                    rec_msg,
+                    actions=[
+                        "Call `workspace_merge(workspace_id=..., reconcile=True)` to verify target state and record receipt if already applied, or inspect manually if partially applied"
+                    ],
+                )
+            elif ws["status"] == "merged" and step is not None and step["state"] in {"integrated_review", "handoff", "done"}:
+                already_merged = True
+            elif step is None:
+                awaiting_verification = True
+                _add_blocker(
+                    "no_owning_step",
+                    "Workspace has no bound workflow step yet",
+                    actions=["Bind and verify the workflow step before calling `workspace_merge`"],
+                )
+            elif step["state"] != "ready_to_merge":
+                awaiting_verification = True
+                _add_blocker(
+                    "awaiting_candidate_pass",
+                    f"Step {step['step_key']!r} is in state {step['state']!r}; independent candidate PASS ('ready_to_merge') is required before `workspace_merge`",
+                    actions=["Complete independent candidate verification (`workflow_verifier_turn` PASS) before calling `workspace_merge`"],
+                )
+
+        hard_blocked = any(
+            b["kind"]
+            in {
+                "file_conflict",
+                "shared_readonly_violation",
+                "dirty_main_repo",
+                "dirty_workspace",
+                "workspace_branch_changed",
+                "ownership_exceeded",
+                "reconciliation_required",
+            }
+            for b in blockers
+        )
+
+        if has_conflicts:
+            merge_state = "conflict"
+            can_merge = False
+        elif reconcile_status is not None:
+            merge_state = (
+                "applied_pending_reconcile"
+                if reconcile_status.get("state") == "applied_pending_receipt"
+                else "reconciliation_required"
+            )
+            can_merge = False
+        elif hard_blocked:
+            merge_state = "blocked"
+            can_merge = False
+        elif already_merged:
+            merge_state = "already_merged"
+            can_merge = False
+        elif awaiting_verification:
+            merge_state = "awaiting_verification"
+            can_merge = False
+        else:
+            merge_state = "ready"
+            can_merge = True
+
+        summary_parts: list[str] = []
+        if has_conflicts:
+            label = "conflicting file(s)" if mode == "git_clone" else "overlapping file(s)"
+            summary_parts.append(
+                f"CONFLICT: {len(conflict_files)} {label}: {', '.join(conflict_files)}"
+            )
+            if readonly_violations:
+                summary_parts.append(f"Shared read-only path modified: {', '.join(readonly_violations)}")
+            if dirty_main_repo:
+                summary_parts.append("main repository also has uncommitted changes")
+        elif hard_blocked:
+            reasons_short: list[str] = []
+            if readonly_violations:
+                reasons_short.append(f"Shared read-only path modified ({', '.join(readonly_violations)})")
+            if dirty_main_repo:
+                reasons_short.append(
+                    "current merge policy requires a clean main repository (暂不可合入：无文件冲突，但当前合入策略要求干净主仓库)"
+                )
+            if workspace_branch_mismatch:
+                reasons_short.append(workspace_branch_mismatch)
+            if mode == "git_clone" and dirty_workspace:
+                reasons_short.append(
+                    f"candidate workspace has {len(uncommitted_workspace_files)} uncommitted file(s) not on branch"
+                )
+            for b in blockers:
+                if b["kind"] in {"ownership_exceeded", "reconciliation_required"}:
+                    reasons_short.append(str(b["reason"]))
+            summary_parts.append("MERGE BLOCKED (no file conflicts): " + "; ".join(reasons_short))
+            if suggested_actions:
+                summary_parts.append("Next: " + suggested_actions[0])
+        elif already_merged:
+            summary_parts.append(
+                f"Already merged ({len(files_changed)} file(s) changed; workspace status='merged')"
+            )
+        elif awaiting_verification:
+            target_desc = f" onto {target_branch}" if mode == "git_clone" and target_branch else ""
+            step_desc = f"step state={step['state']!r}" if step is not None else "no workflow step bound"
+            summary_parts.append(
+                f"No file conflicts and main repository is clean{target_desc} ({len(files_changed)} file(s) changed); "
+                f"temporarily not mergeable until candidate PASS ({step_desc})"
+            )
+        else:
+            if mode == "git_clone":
+                summary_parts.append(
+                    f"Clean merge preview onto {target_branch} ({len(files_changed)} file(s) changed)"
+                )
+            else:
+                summary_parts.append(
+                    f"Clean snapshot merge preview ({len(files_changed)} file(s) changed)"
+                )
+                if snapshot_root_changed_files:
+                    summary_parts.append(
+                        f"Note: main directory has {len(snapshot_root_changed_files)} non-overlapping change(s) since snapshot baseline (full-tree final verification required)"
+                    )
+
+        preview_payload: dict[str, Any] = {
+            "workspace_id": workspace_id,
+            "mode": mode,
+            "target_branch": target_branch if mode == "git_clone" else None,
+            "has_conflicts": has_conflicts,
+            "conflict_files": conflict_files,
+            "files_changed": files_changed,
+            "dirty_workspace": dirty_workspace,
+            "dirty_main_repo": dirty_main_repo,
+            "dirty_main_files": dirty_main_files,
+            "readonly_violations": readonly_violations,
+            "has_readonly_violations": bool(readonly_violations),
+            "can_merge": can_merge,
+            "merge_blocked": bool(not can_merge and not already_merged),
+            "merge_state": merge_state,
+            "blockers": blockers,
+            "suggested_actions": suggested_actions,
+            "messages": messages,
+            "summary": "; ".join(summary_parts),
+        }
+        if snapshot_root_changed_files is not None:
+            preview_payload["root_changed_files"] = snapshot_root_changed_files
+            preview_payload["main_repo_drifted"] = bool(snapshot_root_changed_files)
+        if reconcile_status is not None:
+            preview_payload["reconcile_status"] = reconcile_status
+        return preview_payload
 
     def workspace_merge_preview(
         self,
         workspace_id: str,
         target_branch: str | None = None,
     ) -> dict[str, Any]:
-        """Perform non-destructive conflict preview without mutating main repo working tree."""
+        """Perform non-destructive conflict and merge-gate preview without mutating main repo working tree."""
         ws = self._require_workspace(workspace_id)
         ws_path = Path(ws["path"])
         if not ws_path.exists():
@@ -1876,9 +3085,18 @@ class WorkspaceManager:
                     raise WorkspaceError(f"Workspace {workspace_id} has no branch_name")
 
                 ws_status = self.workspace_status(workspace_id)
+                actual_ws_branch = (
+                    self._current_branch_or_head(ws_path) if (ws_path / ".git").exists() else ws_branch
+                )
+                branch_mismatch = (
+                    f"Candidate workspace is on {actual_ws_branch!r}, expected branch {ws_branch!r}"
+                    if actual_ws_branch != ws_branch
+                    else None
+                )
                 preview_ref = f"refs/swarm-preview/{_sanitize_segment(workspace_id, uuid.uuid4().hex[:8])}"
                 conflict_files: list[str] = []
                 files_changed: list[str] = []
+                branch_diff_from_base: list[str] = []
                 info_messages: list[str] = []
 
                 try:
@@ -1896,6 +3114,18 @@ class WorkspaceManager:
                     )
                     if diff_proc.returncode == 0:
                         files_changed = [ln for ln in diff_proc.stdout.splitlines() if ln]
+
+                    if ws.get("base_commit"):
+                        base_diff_proc = _run_git(
+                            repo_root,
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--name-only",
+                            f"{ws['base_commit']}..{preview_ref}",
+                        )
+                        if base_diff_proc.returncode == 0:
+                            branch_diff_from_base = [ln for ln in base_diff_proc.stdout.splitlines() if ln]
 
                     mt_proc = _run_git(
                         repo_root,
@@ -1945,15 +3175,15 @@ class WorkspaceManager:
                     main_porcelain = _run_git(
                         repo_root, "-c", "core.quotepath=false", "status", "--porcelain", "-uall"
                     )
-                    main_dirty_files: set[str] = set()
+                    main_dirty_files_set: set[str] = set()
                     for line in main_porcelain.stdout.splitlines():
                         if not line:
                             continue
                         entry = line[3:] if len(line) > 3 else line.strip()
                         if " -> " in entry:
                             entry = entry.split(" -> ", 1)[1]
-                        main_dirty_files.add(entry)
-                    dirty_overlaps = sorted(main_dirty_files & set(files_changed))
+                        main_dirty_files_set.add(entry)
+                    dirty_overlaps = sorted(main_dirty_files_set & set(files_changed))
                     if dirty_overlaps:
                         conflict_files.extend(dirty_overlaps)
                         info_messages.append(
@@ -1963,62 +3193,76 @@ class WorkspaceManager:
                     _run_git(repo_root, "update-ref", "-d", preview_ref)
 
                 dedup_conflicts = sorted(set(conflict_files))
-                has_conflicts = len(dedup_conflicts) > 0
-                summary_parts: list[str] = []
-                if has_conflicts:
-                    summary_parts.append(
-                        f"CONFLICT: {len(dedup_conflicts)} conflicting file(s): {', '.join(dedup_conflicts)}"
-                    )
-                else:
-                    summary_parts.append(
-                        f"Clean merge preview onto {resolved_target} ({len(files_changed)} file(s) changed)"
-                    )
-                if ws_status["dirty"]:
-                    summary_parts.append(
-                        f"Warning: workspace has {len(ws_status['uncommitted_files'])} uncommitted file(s) not on branch"
-                    )
-
-                return {
-                    "workspace_id": workspace_id,
-                    "mode": ws["mode"],
-                    "target_branch": resolved_target,
-                    "has_conflicts": has_conflicts,
-                    "conflict_files": dedup_conflicts,
-                    "files_changed": files_changed,
-                    "dirty_workspace": ws_status["dirty"],
-                    "dirty_main_repo": bool(main_dirty_files),
-                    "messages": info_messages,
-                    "summary": "; ".join(summary_parts),
-                }
+                dirty_main_sorted = sorted(main_dirty_files_set)
+                all_ws_changes = sorted(
+                    set(files_changed)
+                    | set(branch_diff_from_base)
+                    | set(ws_status.get("changed_files") or [])
+                )
+                readonly_violations = self._workspace_readonly_violations(
+                    ws, repo_root, all_ws_changes
+                )
+                return self._finalize_merge_preview(
+                    ws=ws,
+                    root=repo_root,
+                    target_branch=resolved_target,
+                    conflict_files=dedup_conflicts,
+                    files_changed=files_changed,
+                    all_workspace_changes=all_ws_changes,
+                    dirty_workspace=bool(ws_status["dirty"]),
+                    uncommitted_workspace_files=list(ws_status.get("uncommitted_files") or []),
+                    workspace_branch_mismatch=branch_mismatch,
+                    dirty_main_repo=bool(dirty_main_sorted),
+                    dirty_main_files=dirty_main_sorted,
+                    readonly_violations=readonly_violations,
+                    info_messages=info_messages,
+                )
 
         snapshot = self._compare_snapshot(ws)
         changed = self._snapshot_status(ws, snapshot, include_root=False)["changed_files"]
         return self._snapshot_preview(ws, snapshot, changed)
 
-    @staticmethod
-    def _snapshot_preview(ws: dict[str, Any], snapshot: _SnapshotComparison,
-                          files_changed: list[str]) -> dict[str, Any]:
-        workspace_id = ws["id"]
-        conflict_files = [p for p in files_changed if snapshot.root_files.get(p) != snapshot.baseline.get(p)
-                          and snapshot.files.get(p) != snapshot.root_files.get(p)]
-        has_conflicts = len(conflict_files) > 0
-        summary = (
-            f"CONFLICT: {len(conflict_files)} overlapping file(s): {', '.join(conflict_files)}"
-            if has_conflicts
-            else f"Clean snapshot merge preview ({len(files_changed)} file(s) changed)"
+    def _snapshot_preview(
+        self,
+        ws: dict[str, Any],
+        snapshot: _SnapshotComparison,
+        files_changed: list[str],
+        *,
+        readonly_violations: list[str] | None = None,
+    ) -> dict[str, Any]:
+        conflict_files = [
+            p
+            for p in files_changed
+            if snapshot.root_files.get(p) != snapshot.baseline.get(p)
+            and snapshot.files.get(p) != snapshot.root_files.get(p)
+        ]
+        root_changed_files = sorted(
+            p
+            for p in snapshot.baseline.keys() | snapshot.root_files.keys()
+            if snapshot.root_files.get(p) != snapshot.baseline.get(p)
         )
-        return {
-            "workspace_id": workspace_id,
-            "mode": ws["mode"],
-            "target_branch": None,
-            "has_conflicts": has_conflicts,
-            "conflict_files": conflict_files,
-            "files_changed": files_changed,
-            "dirty_workspace": bool(files_changed),
-            "dirty_main_repo": False,
-            "messages": [],
-            "summary": summary,
-        }
+        resolved_ro = (
+            readonly_violations
+            if readonly_violations is not None
+            else self._workspace_readonly_violations(ws, snapshot.root, files_changed)
+        )
+        return self._finalize_merge_preview(
+            ws=ws,
+            root=snapshot.root,
+            target_branch=None,
+            conflict_files=conflict_files,
+            files_changed=files_changed,
+            all_workspace_changes=files_changed,
+            dirty_workspace=bool(files_changed),
+            uncommitted_workspace_files=[],
+            workspace_branch_mismatch=None,
+            dirty_main_repo=False,
+            dirty_main_files=[],
+            readonly_violations=resolved_ro,
+            info_messages=[],
+            snapshot_root_changed_files=root_changed_files,
+            precomputed_root_files=snapshot.root_files,
+        )
 
     @staticmethod
     def _merge_manifest_with_diff_archive(
@@ -2298,12 +3542,26 @@ class WorkspaceManager:
         return self._merge_manifest_with_diff_archive(ws, fallback_archive)
 
     def workspace_merge(
-        self, workspace_id: str, target_branch: str | None = None,
-        strategy: str = "merge", reconcile: bool = False,
+        self,
+        workspace_id: str,
+        target_branch: str | None = None,
+        strategy: str = "merge",
+        reconcile: bool = False,
+        *,
+        complete_step: bool = False,
+        discard_bakeoff_peers: bool = False,
+        bakeoff_peer_workspace_ids: Iterable[str] | None = None,
+        criteria_covers_packet: bool | None = None,
     ) -> dict[str, Any]:
         """Gate every new-workflow merge at the shared mutation boundary."""
         if type(reconcile) is not bool:
             raise ValueError("reconcile must be a boolean")
+        if type(complete_step) is not bool:
+            raise ValueError("complete_step must be a boolean")
+        if type(discard_bakeoff_peers) is not bool:
+            raise ValueError("discard_bakeoff_peers must be a boolean")
+        if criteria_covers_packet is not None and type(criteria_covers_packet) is not bool:
+            raise ValueError("criteria_covers_packet must be a boolean or None")
         if strategy not in VALID_MERGE_STRATEGIES:
             raise ValueError(f"Invalid merge strategy: {strategy!r}")
         ws = self._require_workspace(workspace_id)
@@ -2321,14 +3579,66 @@ class WorkspaceManager:
             service = WorkflowService(self.db)
             step = service.find_step_for_workspace(workspace_id)
             if reconcile:
-                return self._reconcile_merge(service, step, ws, root)
-            if step["state"] in {"integrating", "reconciliation_required"}:
-                raise WorkspaceConflictError("Uncertain merge requires explicit reconcile=True")
-            if not Path(ws["path"]).is_dir():
-                raise FileNotFoundError(f"Workspace directory missing: {ws['path']}")
-            if ws["mode"] == "git_clone":
-                return self._merge_git_gated(service, ws, root, target_branch, strategy)
-            return self._merge_snapshot_gated(service, ws, root, strategy)
+                res = self._reconcile_merge(
+                    service,
+                    step,
+                    ws,
+                    root,
+                    criteria_covers_packet=criteria_covers_packet,
+                )
+            else:
+                if step["state"] in {"integrating", "reconciliation_required"}:
+                    raise WorkspaceConflictError(
+                        "Uncertain merge requires explicit reconcile=True to verify actual target state without replaying writes"
+                    )
+                if not Path(ws["path"]).is_dir():
+                    raise FileNotFoundError(f"Workspace directory missing: {ws['path']}")
+                if ws["mode"] == "git_clone":
+                    res = self._merge_git_gated(
+                        service,
+                        ws,
+                        root,
+                        target_branch,
+                        strategy,
+                        criteria_covers_packet=criteria_covers_packet,
+                    )
+                else:
+                    res = self._merge_snapshot_gated(
+                        service,
+                        ws,
+                        root,
+                        strategy,
+                        criteria_covers_packet=criteria_covers_packet,
+                    )
+
+            if res.get("merged"):
+                if complete_step and step is not None:
+                    refreshed_step = service.get_step(step["id"])
+                    if refreshed_step["state"] == "integrated_review":
+                        advanced_step = service.step_advance(
+                            refreshed_step["id"],
+                            "complete",
+                            refreshed_step["revision"],
+                        )
+                        res["step"] = advanced_step
+                        res["step_completed"] = advanced_step["state"] == "done"
+                if discard_bakeoff_peers or bakeoff_peer_workspace_ids is not None:
+                    peer_ids = self._resolve_bakeoff_peer_workspace_ids(
+                        run,
+                        winning_workspace_id=workspace_id,
+                        explicit_peer_ids=bakeoff_peer_workspace_ids,
+                    )
+                    discarded_peers: list[dict[str, Any]] = []
+                    for peer_ws_id in peer_ids:
+                        discarded_peers.append(
+                            self.archive_bakeoff_runner_up(
+                                peer_ws_id,
+                                winning_workspace_id=workspace_id,
+                                reason=f"Superseded by winning workspace {workspace_id} in bake-off",
+                            )
+                        )
+                    res["discarded_bakeoff_workspaces"] = discarded_peers
+            return res
 
     @staticmethod
     def _merge_file(root: Path, relative: str) -> Path:
@@ -2361,8 +3671,15 @@ class WorkspaceManager:
                 temp.unlink()
 
     @snapshot_readers()
-    def _merge_snapshot_gated(self, service: Any, ws: dict[str, Any], root: Path,
-                              strategy: str) -> dict[str, Any]:
+    def _merge_snapshot_gated(
+        self,
+        service: Any,
+        ws: dict[str, Any],
+        root: Path,
+        strategy: str,
+        *,
+        criteria_covers_packet: bool | None = None,
+    ) -> dict[str, Any]:
         source = Path(ws["path"])
         manifest = ws.get("snapshot_manifest") or {}
         triignore = _snapshot_triignore(ws, root)
@@ -2373,10 +3690,24 @@ class WorkspaceManager:
         step = service.require_candidate(ws["id"], manifest=approved)
         changes = sorted(p for p in set(baseline) | set(approved)
                          if baseline.get(p) != approved.get(p))
+        self._require_no_readonly_violations(ws, root, changes, step=step)
         conflicts = [p for p in changes if before.get(p) != baseline.get(p)
                      and before.get(p) != approved.get(p)]
         if conflicts:
             raise WorkspaceConflictError(f"Snapshot merge conflicts: {conflicts}")
+        external_drift_files = sorted(
+            p for p in set(baseline) | set(before) if baseline.get(p) != before.get(p)
+        )
+        if "triignore" in manifest and _read_triignore(root) != triignore.text:
+            if TRIIGNORE_FILENAME not in external_drift_files:
+                external_drift_files.append(TRIIGNORE_FILENAME)
+                external_drift_files.sort()
+        candidate_verification = service._latest_verification(step, "candidate")
+        candidate_artifact = (
+            service._artifact(candidate_verification["artifact_id"])
+            if candidate_verification is not None
+            else None
+        )
         desired = dict(before)
         for rel in changes:
             if rel in approved:
@@ -2442,12 +3773,37 @@ class WorkspaceManager:
                     self._replace_merge_file(staged, target)
                 elif target.exists():
                     target.unlink()
-            if _scan_snapshot_files(root, exclude_root_files=excluded, triignore=triignore) != desired:
+            after_scan = _scan_snapshot_files(root, exclude_root_files=excluded, triignore=triignore)
+            if after_scan != desired:
                 raise WorkspaceConflictError("Snapshot target differs from approved merge result")
-            proof = {"merge_id": merge_id, "mode": "snapshot", "project_root": str(root),
-                     "source_manifest": approved, "target_manifest": desired}
+            # Off-lock (tx_depth == 0): if .triignore itself changed, scan once with live .triignore to match capture_content.
+            if approved.get(TRIIGNORE_FILENAME) != baseline.get(TRIIGNORE_FILENAME):
+                live_post_manifest = _scan_snapshot_files(
+                    root,
+                    exclude_root_files=excluded,
+                    triignore=_parse_triignore(_read_triignore(root)),
+                )
+            else:
+                live_post_manifest = after_scan
+            merge_equivalence = self._build_snapshot_merge_equivalence(
+                ws=ws,
+                step=step,
+                merge_id=merge_id,
+                external_drift_files=external_drift_files,
+                post_merge_manifest=live_post_manifest,
+                candidate_artifact=candidate_artifact,
+                criteria_override=criteria_covers_packet,
+            )
+            proof = {
+                "merge_id": merge_id,
+                "mode": "snapshot",
+                "project_root": str(root),
+                "source_manifest": approved,
+                "target_manifest": desired,
+                "merge_equivalence": merge_equivalence,
+            }
             # The post-apply proof is a separate phase; no pre-merge hash may certify the result.
-            with service.snapshot_transaction(ws["run_id"], [root] if guarded else [], steps=[pending]) as (_, gate):
+            with service.snapshot_transaction(ws["run_id"], [root] if guarded else [], steps=[pending]) as (conn, gate):
                 if self._require_workspace(ws["id"]) != ws:
                     raise WorkspaceConflictError("Workspace changed during merge apply")
                 self.db.update_workspace(
@@ -2460,12 +3816,15 @@ class WorkspaceManager:
                         triignore=triignore.text,
                     ),
                 )
-                gate.finish_merge(step["id"], proof)
+                finished_step = gate.finish_merge(step["id"], proof)
+                if finished_step["checkpoint"].get("merge_equivalence") != merge_equivalence:
+                    self._persist_step_merge_equivalence_in_tx(conn, step["id"], merge_equivalence)
             merge_finished = True
             return {"workspace_id": ws["id"], "mode": "snapshot", "merged": True,
                     "has_conflicts": False, "status": "merged", "target_branch": None,
                     "strategy": strategy, "commits_merged": [], "files_changed": changes,
                     "conflict_files": [], "merge_id": merge_id,
+                    "merge_equivalence": merge_equivalence,
                     "message": f"Applied and read back {len(changes)} approved snapshot changes"}
         except BaseException as exc:
             if begun_merge and not merge_finished:
@@ -2480,17 +3839,29 @@ class WorkspaceManager:
                     except OSError:
                         pass
 
-    def _merge_git_gated(self, service: Any, ws: dict[str, Any], root: Path,
-                         target_branch: str | None, strategy: str) -> dict[str, Any]:
+    def _merge_git_gated(
+        self,
+        service: Any,
+        ws: dict[str, Any],
+        root: Path,
+        target_branch: str | None,
+        strategy: str,
+        *,
+        criteria_covers_packet: bool | None = None,
+    ) -> dict[str, Any]:
+        from orchestrator.artifacts import digest as _artifact_digest
+
         source = Path(ws["path"])
         if self.workspace_status(ws["id"])["dirty"]:
             raise WorkspaceConflictError("Candidate workspace has uncommitted changes")
         if self._current_branch_or_head(source) != ws["branch_name"]:
             raise WorkspaceConflictError("Candidate workspace branch changed")
-        if _run_git(root, "status", "--porcelain", check=True).stdout.strip():
+        dirty_main_before = bool(_run_git(root, "status", "--porcelain", "-uall", check=True).stdout.strip())
+        if dirty_main_before:
             raise WorkspaceConflictError("Target repository has uncommitted changes")
         branch = self._current_branch_or_head(root)
         target = target_branch or branch
+        head_before = _run_git(root, "rev-parse", "HEAD", check=True).stdout.strip()
         ref = "refs/swarm-merge/" + uuid.uuid4().hex
         try:
             self._fetch_workspace_branch_to_ref(root, ws, source, ws["branch_name"], ref)
@@ -2501,14 +3872,46 @@ class WorkspaceManager:
             if preview.returncode != 0:
                 raise WorkspaceConflictError(f"Git merge preview failed: {preview.stdout} {preview.stderr}")
             desired_tree = preview.stdout.splitlines()[0].strip()
+            base_commit = ws.get("base_commit")
+            planned_changes_set: set[str] = set(
+                ln
+                for ln in _run_git(
+                    root, "-c", "core.quotepath=false", "diff", "--name-only", before, desired_tree, check=True
+                ).stdout.splitlines()
+                if ln
+            )
+            if base_commit:
+                base_diff = _run_git(
+                    root, "-c", "core.quotepath=false", "diff", "--name-only", base_commit, ref
+                )
+                if base_diff.returncode == 0:
+                    planned_changes_set.update(ln for ln in base_diff.stdout.splitlines() if ln)
+            self._require_no_readonly_violations(ws, root, sorted(planned_changes_set), step=step)
             commits = _run_git(root, "rev-list", "--reverse", f"{before}..{ref}", check=True).stdout.splitlines()
             if strategy == "cherry-pick" and _run_git(root, "rev-list", "--merges", f"{before}..{ref}", check=True).stdout.strip():
                 raise WorkspaceConflictError("Cherry-pick requires no source-only merge commits")
+            candidate_verification = service._latest_verification(step, "candidate")
+            candidate_artifact = (
+                service._artifact(candidate_verification["artifact_id"])
+                if candidate_verification is not None
+                else None
+            )
+            candidate_commit = (
+                (candidate_artifact.get("descriptor") or {}).get("source_commit")
+                if isinstance(candidate_artifact, dict)
+                else None
+            ) or commit
+            cand_tree_proc = _run_git(root, "rev-parse", f"{candidate_commit}^{{tree}}")
+            candidate_tree_sha = (
+                cand_tree_proc.stdout.strip()
+                if cand_tree_proc.returncode == 0 and cand_tree_proc.stdout.strip()
+                else None
+            )
             merge_id = "merge_" + uuid.uuid4().hex
             checkpoint = {"merge_id": merge_id, "workspace_id": ws["id"], "mode": "git_clone",
                           "project_root": str(root), "source_commit": commit,
-                          "target_before_commit": before, "target_branch": target,
-                          "desired_tree": desired_tree, "strategy": strategy}
+                          "target_before_commit": before, "head_before_commit": head_before,
+                          "target_branch": target, "desired_tree": desired_tree, "strategy": strategy}
             service.begin_merge(step["id"], checkpoint)
             merge_finished = False
             try:
@@ -2523,12 +3926,35 @@ class WorkspaceManager:
                         abort = _run_git(root, "merge" if strategy == "merge" else "cherry-pick", "--abort")
                         raise WorkspaceConflictError(f"Git {strategy} failed: {proc.stderr or proc.stdout}; abort={abort.returncode}")
                 actual_tree = _run_git(root, "rev-parse", "HEAD^{tree}", check=True).stdout.strip()
-                if actual_tree != desired_tree or _run_git(root, "status", "--porcelain", check=True).stdout.strip():
+                dirty_main_after = bool(_run_git(root, "status", "--porcelain", "-uall", check=True).stdout.strip())
+                if actual_tree != desired_tree or dirty_main_after:
                     raise WorkspaceConflictError("Git target differs from approved merge tree")
                 target_commit = _run_git(root, "rev-parse", "HEAD", check=True).stdout.strip()
-                proof = {"merge_id": merge_id, "mode": "git_clone", "project_root": str(root),
-                         "source_commit": commit, "target_commit": target_commit, "target_tree": actual_tree}
-                base_commit = ws.get("base_commit")
+                effective_head_before = head_before if before == head_before else before
+                merge_equivalence = self._build_git_merge_equivalence(
+                    ws=ws,
+                    step=step,
+                    merge_id=merge_id,
+                    base_commit=base_commit,
+                    head_before_merge=effective_head_before,
+                    dirty_main_before=dirty_main_before,
+                    dirty_main_after=dirty_main_after,
+                    target_commit=target_commit,
+                    merged_tree_sha=actual_tree,
+                    candidate_artifact=candidate_artifact,
+                    candidate_commit=candidate_commit,
+                    candidate_tree_sha=candidate_tree_sha,
+                    criteria_override=criteria_covers_packet,
+                )
+                proof = {
+                    "merge_id": merge_id,
+                    "mode": "git_clone",
+                    "project_root": str(root),
+                    "source_commit": commit,
+                    "target_commit": target_commit,
+                    "target_tree": actual_tree,
+                    "merge_equivalence": merge_equivalence,
+                }
                 diff_archive = self._capture_git_diff_archive(
                     root,
                     source="merge",
@@ -2540,7 +3966,7 @@ class WorkspaceManager:
                     commits_ahead=None if base_commit else len(commits),
                 )
                 merged_manifest = self._merge_manifest_with_diff_archive(ws, diff_archive)
-                with self.db.transaction():
+                with self.db.transaction() as conn:
                     self.db.update_workspace(
                         ws["id"],
                         status="merged",
@@ -2548,7 +3974,14 @@ class WorkspaceManager:
                         merged_target_commit=target_commit,
                         snapshot_manifest=merged_manifest,
                     )
-                    service.finish_merge(step["id"], proof)
+                    finished_step = service.finish_merge(step["id"], proof)
+                    merge_hist = finished_step["checkpoint"].get("merge_history") or []
+                    if merge_hist and isinstance(merge_hist[-1].get("after_manifest"), dict):
+                        merge_equivalence["target_manifest_digest"] = _artifact_digest(
+                            dict(sorted(merge_hist[-1]["after_manifest"].items()))
+                        )
+                    if finished_step["checkpoint"].get("merge_equivalence") != merge_equivalence:
+                        self._persist_step_merge_equivalence_in_tx(conn, step["id"], merge_equivalence)
                 merge_finished = True
                 return {"workspace_id": ws["id"], "mode": "git_clone", "merged": True,
                         "has_conflicts": False, "status": "merged", "target_branch": target,
@@ -2557,6 +3990,7 @@ class WorkspaceManager:
                             root, "-c", "core.quotepath=false", "diff", "--name-only", before, "HEAD", check=True
                         ).stdout.splitlines(),
                         "conflict_files": [], "merge_id": merge_id,
+                        "merge_equivalence": merge_equivalence,
                         "message": "Merged and read back the approved candidate"}
             except BaseException as exc:
                 if merge_finished:
@@ -2571,31 +4005,111 @@ class WorkspaceManager:
         finally:
             _run_git(root, "update-ref", "-d", ref)
 
-    def _reconcile_merge(self, service: Any, step: dict[str, Any], ws: dict[str, Any],
-                         root: Path) -> dict[str, Any]:
+    def _reconcile_merge(
+        self,
+        service: Any,
+        step: dict[str, Any] | None,
+        ws: dict[str, Any],
+        root: Path,
+        *,
+        criteria_covers_packet: bool | None = None,
+    ) -> dict[str, Any]:
+        from orchestrator.artifacts import digest as _artifact_digest
+
+        if step is None:
+            raise WorkspaceConflictError("No owning workflow step or uncertain merge checkpoint to reconcile")
+        checkpoint = step["checkpoint"].get("merge")
+        if not checkpoint or checkpoint.get("workspace_id") != ws["id"] or Path(checkpoint["project_root"]).resolve() != root.resolve():
+            raise WorkspaceConflictError("No uncertain merge checkpoint to reconcile or checkpoint identity mismatch")
+
+        existing_proof = checkpoint.get("proof") if isinstance(checkpoint.get("proof"), dict) else None
+        if ws["status"] == "merged" and existing_proof is not None and step["state"] in {"integrated_review", "handoff", "done"}:
+            if ws["mode"] == "snapshot":
+                triignore = _snapshot_triignore(ws, root)
+                current = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
+                if current != existing_proof.get("target_manifest"):
+                    raise WorkspaceConflictError(
+                        "Merge receipt already recorded, but current snapshot target differs from original merge proof; inspect manually without replaying writes"
+                    )
+            else:
+                if _run_git(root, "status", "--porcelain", check=True).stdout.strip():
+                    raise WorkspaceConflictError(
+                        "Merge receipt already recorded, but Git target has uncommitted changes; inspect manually without discarding user edits"
+                    )
+                head = _run_git(root, "rev-parse", "HEAD", check=True).stdout.strip()
+                tree = _run_git(root, "rev-parse", "HEAD^{tree}", check=True).stdout.strip()
+                if head != existing_proof.get("target_commit") or tree != existing_proof.get("target_tree"):
+                    raise WorkspaceConflictError(
+                        "Merge receipt already recorded, but Git target HEAD/tree differs from original merge proof; inspect manually without replaying commits"
+                    )
+            existing_eq = step["checkpoint"].get("merge_equivalence") or existing_proof.get("merge_equivalence")
+            return {
+                "workspace_id": ws["id"],
+                "mode": ws["mode"],
+                "merged": True,
+                "has_conflicts": False,
+                "status": "merged",
+                "reconciled": True,
+                "already_merged": True,
+                "merge_id": checkpoint["merge_id"],
+                "merge_equivalence": existing_eq,
+                "message": "Existing merged target and receipt verified; no files or commits replayed",
+            }
+
         if step["state"] not in {"integrating", "reconciliation_required"}:
             raise WorkspaceConflictError("No uncertain merge checkpoint to reconcile")
-        checkpoint = step["checkpoint"].get("merge")
-        if not checkpoint or checkpoint["workspace_id"] != ws["id"] or Path(checkpoint["project_root"]).resolve() != root.resolve():
-            raise WorkspaceConflictError("Merge checkpoint identity mismatch")
-        proof = {"merge_id": checkpoint["merge_id"], "mode": ws["mode"], "project_root": str(root)}
+
+        candidate_verification = service._latest_verification(step, "candidate")
+        candidate_artifact = (
+            service._artifact(candidate_verification["artifact_id"])
+            if candidate_verification is not None
+            else None
+        )
+        proof: dict[str, Any] = {"merge_id": checkpoint["merge_id"], "mode": ws["mode"], "project_root": str(root)}
         if ws["mode"] == "snapshot":
             triignore = _snapshot_triignore(ws, root)
             current = _scan_snapshot_files(root, exclude_root_files=ENV_FILENAMES, triignore=triignore)
             if current != checkpoint["desired_manifest"]:
                 state = "not_applied" if current == checkpoint["before_manifest"] else "partially_applied_or_changed"
                 raise WorkspaceConflictError(f"Merge reconciliation needs a decision: {state}; no files replayed")
-            proof.update(source_manifest=checkpoint["source_manifest"], target_manifest=current)
+            baseline = _filter_snapshot_baseline(
+                dict((ws.get("snapshot_manifest") or {}).get("files") or {}),
+                triignore=triignore,
+            )
+            before_manifest = checkpoint.get("before_manifest") or {}
+            external_drift_files = sorted(
+                p for p in set(baseline) | set(before_manifest)
+                if baseline.get(p) != before_manifest.get(p)
+            )
+            approved_manifest = checkpoint.get("source_manifest") or {}
+            if approved_manifest.get(TRIIGNORE_FILENAME) != baseline.get(TRIIGNORE_FILENAME):
+                live_post_manifest = _scan_snapshot_files(
+                    root,
+                    exclude_root_files=ENV_FILENAMES,
+                    triignore=_parse_triignore(_read_triignore(root)),
+                )
+            else:
+                live_post_manifest = current
+            merge_equivalence = self._build_snapshot_merge_equivalence(
+                ws=ws,
+                step=step,
+                merge_id=checkpoint["merge_id"],
+                external_drift_files=external_drift_files,
+                post_merge_manifest=live_post_manifest,
+                candidate_artifact=candidate_artifact,
+                criteria_override=criteria_covers_packet,
+            )
+            proof.update(
+                source_manifest=checkpoint["source_manifest"],
+                target_manifest=current,
+                merge_equivalence=merge_equivalence,
+            )
             reconcile_extra: dict[str, Any] = {
                 "files": checkpoint["source_manifest"],
                 "triignore": triignore.text,
             }
             staging_dir = checkpoint.get("staging_dir")
             if staging_dir and (Path(staging_dir) / "source").is_dir():
-                baseline = _filter_snapshot_baseline(
-                    dict((ws.get("snapshot_manifest") or {}).get("files") or {}),
-                    triignore=triignore,
-                )
                 reconcile_archive = self._capture_snapshot_diff_archive(
                     ws["id"],
                     changes=list(checkpoint.get("operations") or []),
@@ -2606,7 +4120,7 @@ class WorkspaceManager:
                     before_dir=Path(staging_dir) / "before",
                     source="merge",
                 )
-                updates = {
+                updates: dict[str, Any] = {
                     "snapshot_manifest": self._merge_manifest_with_diff_archive(
                         ws, reconcile_archive, **reconcile_extra
                     )
@@ -2624,9 +4138,41 @@ class WorkspaceManager:
             head = _run_git(root, "rev-parse", "HEAD", check=True).stdout.strip()
             if _run_git(root, "merge-base", "--is-ancestor", checkpoint["target_before_commit"], head).returncode:
                 raise WorkspaceConflictError("Git target no longer descends from merge checkpoint")
-            proof.update(source_commit=checkpoint["source_commit"], target_commit=head, target_tree=tree)
-            ws_path = Path(ws["path"])
             base_commit = ws.get("base_commit")
+            cand_commit = (
+                (candidate_artifact.get("descriptor") or {}).get("source_commit")
+                if isinstance(candidate_artifact, dict)
+                else None
+            ) or checkpoint.get("source_commit")
+            cand_tree_proc = _run_git(root, "rev-parse", f"{cand_commit}^{{tree}}") if cand_commit else None
+            cand_tree_sha = (
+                cand_tree_proc.stdout.strip()
+                if cand_tree_proc is not None and cand_tree_proc.returncode == 0 and cand_tree_proc.stdout.strip()
+                else None
+            )
+            head_before = checkpoint.get("head_before_commit") or checkpoint.get("target_before_commit")
+            merge_equivalence = self._build_git_merge_equivalence(
+                ws=ws,
+                step=step,
+                merge_id=checkpoint["merge_id"],
+                base_commit=base_commit,
+                head_before_merge=head_before,
+                dirty_main_before=False,
+                dirty_main_after=False,
+                target_commit=head,
+                merged_tree_sha=tree,
+                candidate_artifact=candidate_artifact,
+                candidate_commit=cand_commit,
+                candidate_tree_sha=cand_tree_sha,
+                criteria_override=criteria_covers_packet,
+            )
+            proof.update(
+                source_commit=checkpoint["source_commit"],
+                target_commit=head,
+                target_tree=tree,
+                merge_equivalence=merge_equivalence,
+            )
+            ws_path = Path(ws["path"])
             use_ws_repo = bool(base_commit) and (ws_path / ".git").exists()
             reconcile_archive = self._capture_git_diff_archive(
                 ws_path if use_ws_repo else root,
@@ -2642,9 +4188,24 @@ class WorkspaceManager:
                 "merged_target_commit": head,
                 "snapshot_manifest": self._merge_manifest_with_diff_archive(ws, reconcile_archive),
             }
-        with self.db.transaction():
-            self.db.update_workspace(ws["id"], status="merged", **updates)
-            service.finish_merge(step["id"], proof)
+        guarded = ws["mode"] == "snapshot" and self.db.get_run(ws["run_id"])["workflow_version"] == 5
+        if guarded:
+            with service.snapshot_transaction(ws["run_id"], [root], steps=[step]) as (conn, gate):
+                self.db.update_workspace(ws["id"], status="merged", **updates)
+                finished_step = gate.finish_merge(step["id"], proof)
+                if finished_step["checkpoint"].get("merge_equivalence") != merge_equivalence:
+                    self._persist_step_merge_equivalence_in_tx(conn, step["id"], merge_equivalence)
+        else:
+            with self.db.transaction() as conn:
+                self.db.update_workspace(ws["id"], status="merged", **updates)
+                finished_step = service.finish_merge(step["id"], proof)
+                merge_hist = finished_step["checkpoint"].get("merge_history") or []
+                if ws["mode"] == "git_clone" and merge_hist and isinstance(merge_hist[-1].get("after_manifest"), dict):
+                    merge_equivalence["target_manifest_digest"] = _artifact_digest(
+                        dict(sorted(merge_hist[-1]["after_manifest"].items()))
+                    )
+                if finished_step["checkpoint"].get("merge_equivalence") != merge_equivalence:
+                    self._persist_step_merge_equivalence_in_tx(conn, step["id"], merge_equivalence)
         if ws["mode"] == "snapshot" and checkpoint.get("staging_dir"):
             reconciled_staging = Path(checkpoint["staging_dir"])
             reconciled_parent = reconciled_staging.parent
@@ -2656,7 +4217,8 @@ class WorkspaceManager:
                     pass
         return {"workspace_id": ws["id"], "mode": ws["mode"], "merged": True,
                 "has_conflicts": False, "status": "merged", "reconciled": True,
-                "merge_id": checkpoint["merge_id"], "message": "Existing target verified; no files or commits replayed"}
+                "merge_id": checkpoint["merge_id"], "merge_equivalence": merge_equivalence,
+                "message": "Existing target verified; no files or commits replayed"}
 
     def _workspace_merge_legacy(
         self,
@@ -2727,6 +4289,19 @@ class WorkspaceManager:
                     )
                     if diff_proc.returncode == 0:
                         files_changed = [ln for ln in diff_proc.stdout.splitlines() if ln]
+                    ro_check_files = set(files_changed)
+                    if ws.get("base_commit"):
+                        base_diff_proc = _run_git(
+                            repo_root,
+                            "-c",
+                            "core.quotepath=false",
+                            "diff",
+                            "--name-only",
+                            f"{ws['base_commit']}..{merge_ref}",
+                        )
+                        if base_diff_proc.returncode == 0:
+                            ro_check_files.update(ln for ln in base_diff_proc.stdout.splitlines() if ln)
+                    self._require_no_readonly_violations(ws, repo_root, sorted(ro_check_files))
 
                     rev_args = ["--reverse", f"{resolved_target}..{merge_ref}"]
                     if strategy == "cherry-pick":
@@ -2929,6 +4504,8 @@ class WorkspaceManager:
                     ops.append(("delete", rel_path))
                 else:
                     ops.append(("write", rel_path))
+
+            self._require_no_readonly_violations(ws, project_root, files_changed)
 
             if conflict_files:
                 self.db.update_workspace(workspace_id, status="conflict")
@@ -3744,3 +5321,312 @@ class WorkspaceManager:
                 )
                 return {**check, "discarded": True, "already_cleaned": False, "status": "cleaned",
                         "discard_reason": reason.strip()}
+
+    # ------------------------------------------------------------------
+    # Phase 1 (2.4): Best-of-2 Bake-off runner-up diff archival & cleanup
+    # ------------------------------------------------------------------
+
+    def _resolve_bakeoff_peer_workspace_ids(
+        self,
+        run: dict[str, Any],
+        *,
+        winning_workspace_id: str,
+        explicit_peer_ids: Iterable[str] | None = None,
+    ) -> list[str]:
+        if explicit_peer_ids is not None:
+            return [
+                wid.strip()
+                for wid in dict.fromkeys(explicit_peer_ids)
+                if isinstance(wid, str) and wid.strip() and wid.strip() != winning_workspace_id
+            ]
+        meta = run.get("metadata")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = None
+        bakeoff = meta.get("boost_bakeoff") if isinstance(meta, dict) else None
+        peer_ids: list[str] = []
+        if isinstance(bakeoff, dict):
+            raw_ws_ids = bakeoff.get("workspace_ids")
+            if isinstance(raw_ws_ids, list):
+                for wid in raw_ws_ids:
+                    if isinstance(wid, str) and wid.strip() and wid.strip() != winning_workspace_id:
+                        peer_ids.append(wid.strip())
+            raw_variants = bakeoff.get("variants") or bakeoff.get("steps")
+            if isinstance(raw_variants, list):
+                for item in raw_variants:
+                    if isinstance(item, dict):
+                        wid = item.get("workspace_id")
+                        if isinstance(wid, str) and wid.strip() and wid.strip() != winning_workspace_id:
+                            peer_ids.append(wid.strip())
+            raw_step_keys = bakeoff.get("step_keys") or bakeoff.get("step_ids")
+            if not peer_ids and isinstance(raw_step_keys, list):
+                keys_set = {str(k) for k in raw_step_keys if isinstance(k, str)}
+                with self.db.read_connection() as conn:
+                    rows = conn.execute(
+                        "SELECT id, step_key, workspace_id FROM workflow_steps WHERE run_id = ? AND workspace_id IS NOT NULL;",
+                        (run["id"],),
+                    ).fetchall()
+                for row in rows:
+                    if (row["id"] in keys_set or row["step_key"] in keys_set) and row["workspace_id"] != winning_workspace_id:
+                        peer_ids.append(str(row["workspace_id"]))
+        return list(dict.fromkeys(peer_ids))
+
+    def _capture_bakeoff_runner_up_diff_archive(self, ws: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Fail-open full diff archive (source='bakeoff_runner_up') + detected git HEAD commit."""
+        mode = ws["mode"]
+        ws_path = Path(ws["path"])
+        base_commit = ws.get("base_commit")
+        head_commit: str | None = None
+        try:
+            if mode == "git_clone":
+                if ws_path.is_dir() and (ws_path / ".git").exists():
+                    head_proc = _run_git(ws_path, "rev-parse", "HEAD")
+                    if head_proc.returncode == 0 and head_proc.stdout.strip():
+                        head_commit = head_proc.stdout.strip()
+                    base_ref = base_commit or head_commit or "HEAD"
+                    commits_ahead = 0
+                    if base_commit and head_commit:
+                        cnt_proc = _run_git(ws_path, "rev-list", "--count", f"{base_commit}..{head_commit}")
+                        if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
+                            commits_ahead = int(cnt_proc.stdout.strip())
+                    diff_proc = _run_git(
+                        ws_path, "-c", "core.quotepath=false", "diff", "--no-color", base_ref, check=True
+                    )
+                    ns_proc = _run_git(
+                        ws_path, "-c", "core.quotepath=false", "diff", "--name-status", base_ref, check=True
+                    )
+                    untracked_proc = _run_git(
+                        ws_path,
+                        "-c",
+                        "core.quotepath=false",
+                        "ls-files",
+                        "--others",
+                        "--exclude-standard",
+                        check=True,
+                    )
+                    file_statuses: list[dict[str, str]] = []
+                    seen_files: set[str] = set()
+                    for line in ns_proc.stdout.splitlines():
+                        if not line.strip():
+                            continue
+                        parts = line.split("\t")
+                        code = parts[0].strip()
+                        fpath = parts[-1].strip()
+                        if fpath:
+                            seen_files.add(fpath)
+                            file_statuses.append({"path": fpath, "status": code})
+                    chunks = [diff_proc.stdout] if diff_proc.stdout else []
+                    for rel_path in untracked_proc.stdout.splitlines():
+                        if not rel_path:
+                            continue
+                        full_file = ws_path / rel_path
+                        if full_file.is_file():
+                            if rel_path not in seen_files:
+                                seen_files.add(rel_path)
+                                file_statuses.append({"path": rel_path, "status": "A"})
+                            lines, is_bin = _read_text_lines_or_binary(full_file)
+                            chunk = _synthesize_unified_diff(rel_path, None, lines, is_binary=is_bin)
+                            if chunk:
+                                chunks.append(chunk)
+                    return (
+                        _build_diff_archive(
+                            source="bakeoff_runner_up",
+                            mode="git_clone",
+                            file_statuses=file_statuses,
+                            diff="".join(chunks),
+                            base_commit=base_commit,
+                            merged_commit=head_commit,
+                            merged_target_commit=None,
+                            commits_ahead=commits_ahead,
+                        ),
+                        head_commit,
+                    )
+                if self._uses_git_worktree(ws) and ws.get("branch_name"):
+                    repo_root = self.workspace_source_root(ws)
+                    tip_proc = _run_git(
+                        repo_root, "branch", "--format=%(objectname)", "--list", ws["branch_name"]
+                    )
+                    if tip_proc.returncode == 0 and tip_proc.stdout.strip():
+                        head_commit = tip_proc.stdout.strip()
+                    if base_commit and head_commit:
+                        return (
+                            self._capture_git_diff_archive(
+                                repo_root,
+                                source="bakeoff_runner_up",
+                                base_commit=base_commit,
+                                merged_commit=head_commit,
+                                merged_target_commit=None,
+                                diff_from=base_commit,
+                                diff_to=head_commit,
+                            ),
+                            head_commit,
+                        )
+                return (
+                    _build_diff_archive(
+                        source="bakeoff_runner_up",
+                        mode="git_clone",
+                        base_commit=base_commit,
+                        merged_commit=head_commit,
+                        merged_target_commit=None,
+                    ),
+                    head_commit,
+                )
+
+            if not ws_path.is_dir():
+                return (
+                    _build_diff_archive(
+                        source="bakeoff_runner_up",
+                        mode="snapshot",
+                    ),
+                    None,
+                )
+            snapshot = self._compare_snapshot(ws)
+            changes = sorted(
+                p
+                for p in set(snapshot.baseline) | set(snapshot.files)
+                if snapshot.baseline.get(p) != snapshot.files.get(p)
+            )
+            before = snapshot.root_files if changes else {}
+            return (
+                self._capture_snapshot_diff_archive(
+                    ws["id"],
+                    changes=changes,
+                    baseline=snapshot.baseline,
+                    approved=snapshot.files,
+                    before=before,
+                    source_dir=ws_path,
+                    before_dir=snapshot.root,
+                    source="bakeoff_runner_up",
+                ),
+                None,
+            )
+        except Exception as exc:
+            logger.warning("Bake-off runner-up diff archive capture failed for %s: %s", ws.get("id"), exc)
+            return (
+                _error_diff_archive(
+                    source="bakeoff_runner_up",
+                    mode=mode,
+                    capture_error=f"{type(exc).__name__}: {exc}",
+                    base_commit=base_commit,
+                    merged_commit=head_commit,
+                    merged_target_commit=None,
+                ),
+                head_commit,
+            )
+
+    def archive_bakeoff_runner_up(
+        self,
+        workspace_id: str,
+        *,
+        winning_workspace_id: str | None = None,
+        reason: str = "Superseded bake-off runner-up",
+    ) -> dict[str, Any]:
+        """Archive a bake-off runner-up workspace's diff (source='bakeoff_runner_up') and safely remove its checkout."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("archive_bakeoff_runner_up requires a nonblank reason")
+        ws = self._require_workspace(workspace_id)
+        root = self.workspace_source_root(ws)
+        with self._workspace_mutation_lock(ws, root):
+            with self._lock:
+                ws = self._require_workspace(workspace_id)
+                ws_path = Path(ws["path"])
+                is_reparse = _is_reparse_or_symlink(ws_path)
+                exists = ws_path.exists() or is_reparse
+
+                if ws["status"] == "cleaned" and not exists:
+                    manifest = ws.get("snapshot_manifest")
+                    existing_archive = (
+                        manifest.get("diff_archive") if isinstance(manifest, dict) else None
+                    )
+                    return {
+                        "workspace_id": workspace_id,
+                        "run_id": ws["run_id"],
+                        "worker_name": ws["worker_name"],
+                        "mode": ws["mode"],
+                        "cleaned": True,
+                        "already_cleaned": True,
+                        "status": "cleaned",
+                        "archive_source": (
+                            existing_archive.get("source")
+                            if isinstance(existing_archive, dict)
+                            else "bakeoff_runner_up"
+                        ),
+                        "winning_workspace_id": winning_workspace_id,
+                    }
+
+                if ws["status"] == "merged":
+                    raise WorkspaceCleanupGuardError(
+                        f"Refusing runner-up discard for workspace {workspace_id}: workspace is already 'merged'"
+                    )
+                if is_reparse:
+                    raise WorkspaceCleanupGuardError(
+                        f"Refusing runner-up cleanup for workspace {workspace_id}: path is a symlink or junction"
+                    )
+                unresolved = self._unresolved_actions_for(ws)
+                if unresolved:
+                    raise WorkspaceCleanupGuardError(
+                        f"Refusing runner-up cleanup for workspace {workspace_id}: "
+                        f"{len(unresolved)} native action(s) are unresolved"
+                    )
+                if working := self._working_workspace_guard(ws):
+                    raise WorkspaceCleanupGuardError(
+                        f"Refusing runner-up cleanup for workspace {workspace_id}: {working}"
+                    )
+
+                runner_up_archive, head_commit = self._capture_bakeoff_runner_up_diff_archive(ws)
+                if winning_workspace_id:
+                    runner_up_archive["winning_workspace_id"] = winning_workspace_id
+
+                if self._uses_git_worktree(ws):
+                    expected_tip = head_commit
+                    if not expected_tip and ws.get("branch_name"):
+                        tip_proc = _run_git(
+                            root, "branch", "--format=%(objectname)", "--list", ws["branch_name"]
+                        )
+                        if tip_proc.returncode == 0 and tip_proc.stdout.strip():
+                            expected_tip = tip_proc.stdout.strip()
+                    self._detach_git_worktree_safe(
+                        root,
+                        ws_path,
+                        ws["branch_name"],
+                        expected_tip or ws["base_commit"] or "",
+                    )
+                else:
+                    _rmtree_safe(ws_path)
+
+                parent = ws_path.parent
+                if parent.name == WORKSPACES_DIRNAME and parent.exists():
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        pass
+
+                archived_manifest = self._merge_manifest_with_diff_archive(ws, runner_up_archive)
+                self.db.update_workspace(
+                    workspace_id,
+                    status="cleaned",
+                    snapshot_manifest=archived_manifest,
+                )
+                return {
+                    "workspace_id": workspace_id,
+                    "run_id": ws["run_id"],
+                    "worker_name": ws["worker_name"],
+                    "mode": ws["mode"],
+                    "cleaned": True,
+                    "already_cleaned": False,
+                    "status": "cleaned",
+                    "archive_source": "bakeoff_runner_up",
+                    "winning_workspace_id": winning_workspace_id,
+                    "discard_reason": reason.strip(),
+                    "diff_archive_summary": {
+                        "source": "bakeoff_runner_up",
+                        "total_files": runner_up_archive["total_files"],
+                        "added_lines": runner_up_archive["added_lines"],
+                        "deleted_lines": runner_up_archive["deleted_lines"],
+                        "commits_ahead": runner_up_archive["commits_ahead"],
+                    },
+                }
+
+    discard_bakeoff_runner_up = archive_bakeoff_runner_up

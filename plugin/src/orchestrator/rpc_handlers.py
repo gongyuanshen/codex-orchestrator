@@ -21,8 +21,20 @@ from pathlib import Path
 from typing import Any
 
 from orchestrator import codex_bridge, host_features
+from orchestrator.admission import (
+     contains as admission_contains,
+    detect_readonly_ownership_conflicts,
+    overlap as admission_overlap,
+    ownership_scopes,
+    validate_interface_contract_dependencies,
+)
 from orchestrator.artifacts import capture_content, digest as artifact_digest
-from orchestrator.board import BoardService, _strip_artifact_manifests, _strip_step_manifests
+from orchestrator.board import (
+    BoardService,
+    _compact_finding_item,
+    _strip_artifact_manifests,
+    _strip_step_manifests,
+)
 from orchestrator.native_actions import NativeActionStore, digest as native_digest, unresolved_native_failures
 from orchestrator.stale_monitor import COMPLETE_CHECKS, StaleEvidenceMonitor, StaleVerdict
 from orchestrator.inbox import INBOX_TOOL_DEFINITIONS, InboxConflictError, InboxStore
@@ -37,6 +49,7 @@ from orchestrator.workflow import (
     final_verify_hint,
     is_integration_step,
     is_stale_evidence,
+    is_superseded_step,
     run_integration_gate,
     stale_evidence_message,
     stale_evidence_recovery,
@@ -56,6 +69,7 @@ from orchestrator.db import (
 )
 from orchestrator.gc import _dir_size_bytes
 from orchestrator.workspace_mgr import (
+    ENV_FILENAMES,
     PreparedWorkspaceCheckout,
     VALID_DEP_MODES,
     VALID_GIT_BACKENDS,
@@ -64,6 +78,7 @@ from orchestrator.workspace_mgr import (
     WorkspaceCleanupGuardError,
     WorkspaceManager,
     _is_reparse_or_symlink,
+    _run_git,
     snapshot_readers,
 )
 
@@ -309,6 +324,38 @@ class EventBus:
     emit = publish
 
 
+_VERIFY_COMMAND_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "cwd": {"type": "string", "description": "Absolute dir."},
+        "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
+        "env_keys": {"type": "array", "uniqueItems": True, "items": {"type": "string"}, "default": []},
+        "criteria": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
+        "parallel_group": {"type": ["string", "null"], "minLength": 1},
+        "expectation": {"type": "string", "enum": ["pass", "fail_before_fix"]},
+    },
+    "required": ["id", "argv", "cwd", "timeout_sec", "criteria"],
+    "additionalProperties": False,
+}
+
+_CRITERION_RESULT_ITEM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "criterion": {"type": "string"},
+        "status": {"type": "string", "enum": ["PASS", "FAIL", "NOT_RUN"]},
+    },
+    "required": ["criterion", "status"],
+    "additionalProperties": False,
+}
+
+
+def _sanitize_task_name(raw: str, fallback: str = "worker") -> str:
+    cleaned = re.sub(r"[^a-z0-9_-]+", "_", raw.strip().lower()).strip("_")[:48]
+    return cleaned or fallback
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "run_create",
@@ -321,30 +368,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": sorted(VALID_RUN_MODES),
                 },
                 "title": {"type": "string"},
-                "project_root": {
-                    "type": "string",
-                    "description": "Absolute project root.",
-                },
-                "project_id": {
-                    "type": "string",
-                    "description": "Instead of project_root.",
-                },
+                "project_root": {"type": "string"},
+                "project_id": {"type": "string"},
                 "project_name": {"type": "string"},
-                "is_git": {"type": "boolean", "description": "Optional git repo override."},
+                "is_git": {"type": "boolean"},
                 "status": {
                     "type": "string",
                     "enum": sorted(VALID_RUN_STATUSES),
                     "default": "active",
                 },
                 "metadata": {"type": "object"},
-                "session_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Root host session for hooks.",
-                },
-                "turn_id": {"type": "string", "description": "Triggering Codex turn."},
-                "trigger_prompt": {"type": "string", "description": "Triggering prompt."},
-                "execution_root": {"type": "string", "description": "Execution directory at or below the registered project root."},
+                "session_id": {"type": "string", "minLength": 1},
+                "turn_id": {"type": "string"},
+                "trigger_prompt": {"type": "string"},
+                "execution_root": {"type": "string"},
                 "on_active_session_run": {
                     "type": "string",
                     "enum": ["reject", "archive_previous", "allow_parallel"],
@@ -405,20 +442,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "task_packet_save",
-        "description": "Persist a monotonically versioned task packet (frozen goal, file ownership matrix, acceptance criteria).",
+        "description": "Save versioned task packet and contracts.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "title": {"type": "string"},
                 "goal": {"type": "string"},
-                "file_ownership": {
-                    "description": "Mutually exclusive file ownership map or list.",
-                },
-                "acceptance_criteria": {
-                    "description": "List of verifiable acceptance criteria.",
-                },
-                "status": {"type": "string", "default": "active"},
+                "file_ownership": {},
+                "acceptance_criteria": {},
+                "locked_decisions": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
+                "shared_readonly_paths": {"type": "array", "items": {"type": "string"}},
+                "interface_contracts": {"type": "array", "items": {"type": "object"}},
+                "status": {"type": "string", "default": "frozen"},
             },
             "required": ["run_id", "title", "goal"],
             "additionalProperties": False,
@@ -439,7 +476,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "board_post",
-        "description": "Post a message/report/diff summary to the #seq SQLite board and return a compact pointer.",
+        "description": "Post message to #seq board.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -457,7 +494,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": sorted(VALID_MSG_TYPES),
                     "default": "info",
-                    "description": "Coordinator uses info; human is reserved for users.",
+                    "description": "human reserved for user.",
                 },
             },
             "required": ["run_id", "sender"],
@@ -466,7 +503,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "board_read",
-        "description": "Incrementally read board messages after since_seq or reader cursor, with optional channel/@mention filters.",
+        "description": "Read board messages after since_seq or cursor.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -493,16 +530,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "compact": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Adds native_plan for update_plan; trims actions, bodies and raw JSON.",
+                    "description": "Compact poll with native_plan.",
                 },
-                "include_workspaces": {
-                    "type": "boolean",
-                    "description": "Include workspaces (default: not compact).",
-                },
+                "include_workspaces": {"type": "boolean"},
                 "controls_only": {
                     "type": "boolean",
                     "default": False,
-                    "description": "Only run_id, run, workers and control_requests; no disk scan.",
+                    "description": "Controls/workers only; no scan.",
                 },
             },
             "required": ["run_id"],
@@ -652,7 +686,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace_merge",
-        "description": "Merge or cherry-pick a clean verified workspace branch back into the main repository (aborts on conflict).",
+        "description": "Merge verified workspace into main repo.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -664,6 +698,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "merge",
                 },
                 "reconcile": {"type": "boolean", "default": False},
+                "complete_step": {"type": "boolean", "default": False},
+                "discard_bakeoff_peers": {"type": "boolean", "default": False},
             },
             "required": ["workspace_id"],
             "additionalProperties": False,
@@ -776,15 +812,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                     "default": "none",
                     "description": "Optional explicit environment key allowlist template (stores key names only, never values).",
                 },
-                "verification_commands": {"type": "array", "minItems": 1, "items": {
-                    "type": "object", "properties": {
-                        "id": {"type": "string", "minLength": 1},
-                        "argv": {"type": "array", "minItems": 1, "items": {"type": "string"}},
-                        "cwd": {"type": "string"}, "timeout_sec": {"type": "number", "exclusiveMinimum": 0},
-                        "env_keys": {"type": "array", "uniqueItems": True, "items": {"type": "string"}, "default": []},
-                        "criteria": {"type": "array", "minItems": 1, "uniqueItems": True, "items": {"type": "string"}},
-                        "parallel_group": {"type": ["string", "null"], "minLength": 1}},
-                    "required": ["id", "argv", "cwd", "timeout_sec", "criteria"], "additionalProperties": False}},
+                "verification_commands": {"type": "array", "minItems": 1, "items": _VERIFY_COMMAND_ITEM_SCHEMA},
                 "max_parallel": {"type": "integer", "minimum": 1},
             },
             "required": ["step_id"], "additionalProperties": False,
@@ -800,9 +828,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                 "verifier": {"type": "string"},
                 "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
                 "key": {"type": "string"},
-                "criteria_results": {"type": "array", "items": {
-                    "type": "object", "properties": {"criterion": {"type": "string"}, "status": {"type": "string"}},
-                    "required": ["criterion", "status"], "additionalProperties": False}},
+                "criteria_results": {"type": "array", "items": _CRITERION_RESULT_ITEM_SCHEMA},
                 "evidence_files": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 "receipt_files": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                 "resolved_finding_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
@@ -826,17 +852,29 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
     },
     {
         "name": "workflow_prepare_dispatch",
-        "description": "Prepare native dispatch; Solo accept_local starts the local author, submit_local_for_verify submits and prepares the review ticket.",
+        "description": "Prepare dispatch, boost_begin, prepare_wave, or Solo turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
+                "project_root": {"type": "string"},
+                "project_id": {"type": "string"},
+                "is_git": {"type": "boolean"},
+                "execution_root": {"type": "string"},
+                "on_active_session_run": {
+                    "type": "string",
+                    "enum": ["reject", "archive_previous", "allow_parallel"],
+                },
+                "turn_id": {"type": "string"},
+                "trigger_prompt": {"type": "string"},
                 "dispatch_action": {
                     "type": "string",
                     "enum": ["dispatch", "start_rework", "request_verify", "request_final_verify", "accept_local",
-                             "submit_local_for_verify"],
+                             "submit_local_for_verify", "boost_begin", "prepare_wave"],
                     "default": "dispatch",
                 },
+                "wave_items": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+                "bakeoff_variants": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}},
                 "create_workspace": {"type": "boolean", "default": False},
                 "workspace_id": {"type": "string"},
                 "workspace_base_mode": {
@@ -893,13 +931,17 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                     "additionalProperties": False,
                 },
                 "sender": {"type": "string", "default": "coordinator"},
-                "message_key": {"type": "string", "description": "Choose before dispatch. On timeout use inbox_get(run_id, sender, message_key), never replay."},
-                "key": {"type": "string", "description": "Alias for message_key."},
+                "message_key": {"type": "string"},
+                "key": {"type": "string"},
                 "kind": {"type": "string", "enum": ["task", "rework", "review", "result", "notice"]},
                 "subject": {"type": "string"},
                 "summary": {"type": "string"},
                 "body_md": {"type": "string"},
                 "session_id": {"type": "string", "minLength": 1},
+                "locked_decisions": {"type": "array", "items": {"type": "string"}},
+                "non_goals": {"type": "array", "items": {"type": "string"}},
+                "shared_readonly_paths": {"type": "array", "items": {"type": "string"}},
+                "interface_contracts": {"type": "array", "items": {"type": "object"}},
                 "effort_plan": {
                     "type": "object",
                     "description": "Audit-only inheritance record (planned_source='explicit' forbidden; omit model and reasoning_effort on spawn_agent to inherit parent).",
@@ -909,13 +951,12 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                     "description": "Low-frequency fields folded into one object; each key is validated exactly like the same top-level field.",
                 },
             },
-            "required": ["run_id"],
             "additionalProperties": False,
         },
     },
     {
         "name": "native_action_record_call",
-        "description": "Atomically persist host call receipt JSON to disk, compute 64-hex SHA-256 digest, and record/reconcile native action (backfilling workflow5 spawn bindings).",
+        "description": "Save SHA-256 host receipt and record/reconcile native action(s).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -929,17 +970,12 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                     "type": "string",
                     "enum": ["confirmed", "failed", "not_called", "rejected", "unknown"],
                 },
-                "raw_response": {
-                    "description": "Raw host tool return payload (JSON object or string).",
-                },
+                "raw_response": {},
                 "agent_id": {"type": "string"},
                 "error_text": {"type": "string"},
                 "reconcile": {"type": "boolean", "default": False},
                 "cancel": {"type": "boolean", "default": False},
-                "observed_effort": {
-                    "type": "object",
-                    "description": "{observed_effort, observed_source, evidence_ref[, evidence_kind, codex_thread_id]}",
-                },
+                "observed_effort": {"type": "object"},
             },
             "required": ["run_id", "outcome", "raw_response"],
             "additionalProperties": False,
@@ -947,7 +983,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
     },
     {
         "name": "workflow_author_turn",
-        "description": "Acknowledge the author ticket and accept or submit its step atomically.",
+        "description": "Accept or submit an author step ticket.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -960,7 +996,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
                 "expected_revision": {"type": "integer", "minimum": 0},
                 "summary": {"type": "string"},
                 "evidence": {"type": "string"},
-                "body_md": {"type": "string", "description": "Detailed body for board note when post_board_note is true."},
+                "body_md": {"type": "string"},
                 "artifact_ids": {"type": "array", "items": {"type": "string"}},
                 "post_board_note": {"type": "boolean", "default": False},
             },
@@ -970,29 +1006,32 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
     },
     {
         "name": "workflow_verifier_turn",
-        "description": "Atomic verifier macro: prepare (ack inbox + set working + artifact_capture) or record (auto-challenge + verification_record + ack completed + set waiting).",
+        "description": "Verifier macro: prepare capture/templates or record gate.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {"type": "string"},
                 "step_id": {"type": "string"},
                 "phase": {"type": "string", "enum": ["prepare", "record"]},
-                "message_id": {"type": "string", "description": "Inbox message_id; auto-located if omitted."},
+                "message_id": {"type": "string"},
                 "scope": {"type": "string", "enum": ["candidate", "integrated"]},
                 "verifier": {"type": "string"},
                 "paths": {"type": "array", "items": {"type": "string"}},
-                "verification_commands": {"type": "array", "items": {"type": "object"}},
+                "verification_commands": {"type": "array", "items": _VERIFY_COMMAND_ITEM_SCHEMA},
                 "env_profile": {"type": "string"},
                 "max_parallel": {"type": "integer", "minimum": 1},
                 "artifact_id": {"type": "string"},
                 "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
-                "criteria_results": {"type": "array", "items": {"type": "object"}},
+                "criteria_results": {"type": "array", "items": _CRITERION_RESULT_ITEM_SCHEMA},
                 "evidence_files": {"type": "array", "items": {"type": "string"}},
                 "key": {"type": "string"},
                 "receipt_files": {"type": "array", "items": {"type": "string"}},
+                "repro_baseline_receipt": {"type": "string"},
+                "challenge_report_file": {"type": "string"},
                 "review_dimensions": {"type": "object"},
                 "resolved_finding_ids": {"type": "array", "items": {"type": "string"}},
                 "dismissed_finding_ids": {"type": "array", "items": {"type": "string"}},
+                "dismissal_reasons": {"type": ["object", "string"]},
                 "challenge_evidence": {"type": "string"},
                 "summary": {"type": "string"},
                 "post_board_note": {"type": "boolean", "default": False},
@@ -1004,7 +1043,7 @@ TOOL_DEFINITIONS.extend(INBOX_TOOL_DEFINITIONS + [
     },
     {
         "name": "workflow_closeout_run",
-        "description": "Revalidate gates, complete steps, clean merged workspaces, stop workers and close run.",
+        "description": "Revalidate gates, complete steps, clean workspaces and close run.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1099,6 +1138,11 @@ ADVANCED_TOOL_NAMES: frozenset[str] = frozenset({
 # Low-frequency workflow_prepare_dispatch fields accepted inside ``options`` and omitted from the
 # core-tier advertised schema.  They remain valid top-level arguments for existing callers.
 PREPARE_DISPATCH_OPTION_KEYS: frozenset[str] = frozenset({
+    "project_id",
+    "is_git",
+    "execution_root",
+    "turn_id",
+    "trigger_prompt",
     "workspace_base_mode",
     "git_backend",
     "copy_env",
@@ -1110,8 +1154,6 @@ PREPARE_DISPATCH_OPTION_KEYS: frozenset[str] = frozenset({
     "stall_threshold_sec",
     "verifier_agent_id",
     "save_step",
-    "goal",
-    "acceptance_criteria",
     "commands",
     "step_kind",
     "handoff_required",
@@ -1121,18 +1163,27 @@ PREPARE_DISPATCH_OPTION_KEYS: frozenset[str] = frozenset({
     "observation",
     "key",
     "subject",
+    "locked_decisions",
+    "non_goals",
+    "shared_readonly_paths",
+    "interface_contracts",
     "effort_plan",
+})
+_LEGACY_PREPARE_DISPATCH_OPTION_COMPAT_KEYS: frozenset[str] = frozenset({
+    "goal",
+    "acceptance_criteria",
+    "on_active_session_run",
 })
 OPTION_FOLDED_TOOLS: dict[str, frozenset[str]] = {
     "workflow_prepare_dispatch": PREPARE_DISPATCH_OPTION_KEYS,
 }
+OPTION_ACCEPTED_TOOLS: dict[str, frozenset[str]] = {
+    "workflow_prepare_dispatch": PREPARE_DISPATCH_OPTION_KEYS | _LEGACY_PREPARE_DISPATCH_OPTION_COMPAT_KEYS,
+}
 
 TOOL_ADVANCED_DEFINITION: dict[str, Any] = {
     "name": "tool_advanced",
-    "description": (
-        "Describe (omit arguments) or call (pass arguments) an advanced primitive hidden from the "
-        "default tool list. Same validation and write discipline as a direct call; never retry writes."
-    ),
+    "description": "Describe (omit arguments) or call an advanced primitive.",
     "inputSchema": {
         "type": "object",
         "properties": {
@@ -1144,6 +1195,10 @@ TOOL_ADVANCED_DEFINITION: dict[str, Any] = {
     },
 }
 TOOL_DEFINITIONS.append(TOOL_ADVANCED_DEFINITION)
+
+CORE_TOOL_NAMES: tuple[str, ...] = tuple(
+    item["name"] for item in TOOL_DEFINITIONS if item["name"] not in ADVANCED_TOOL_NAMES
+)
 
 ALL_RPC_DEFINITIONS: list[dict[str, Any]] = TOOL_DEFINITIONS + INTERNAL_RPC_DEFINITIONS
 
@@ -1167,7 +1222,7 @@ def _slim_folded_schema(definition: dict[str, Any], option_keys: frozenset[str])
     properties = {key: value for key, value in schema["properties"].items() if key not in option_keys}
     properties["options"] = {
         "type": "object",
-        "description": "Optional low-frequency fields: " + ", ".join(sorted(option_keys)) + ".",
+        "description": "Folded: " + ",".join(sorted(option_keys)),
     }
     return {**definition, "inputSchema": {**schema, "properties": properties}}
 
@@ -1187,7 +1242,7 @@ def get_mcp_tool_definitions(tier: str | None = None) -> list[dict[str, Any]]:
 
 def _fold_options(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Merge a folded ``options`` object into top-level arguments, rejecting conflicts."""
-    option_keys = OPTION_FOLDED_TOOLS.get(tool_name)
+    option_keys = OPTION_ACCEPTED_TOOLS.get(tool_name) or OPTION_FOLDED_TOOLS.get(tool_name)
     if option_keys is None or "options" not in args:
         return args
     options = args["options"]
@@ -1276,6 +1331,13 @@ class RpcDispatcher:
     def list_tools(self) -> list[dict[str, Any]]:
         """Return MCP tool definitions for tools/list."""
         return get_tool_definitions()
+
+    def get_tool_schema(self, tool_name: str) -> dict[str, Any]:
+        """Return inputSchema for a registered RPC tool."""
+        for tool in ALL_RPC_DEFINITIONS:
+            if tool["name"] == tool_name:
+                return dict(tool["inputSchema"])
+        raise ValueError(f"Unknown RPC tool: {tool_name!r}")
 
     def dispatch(
         self, tool_name: str, arguments: dict[str, Any] | None = None
@@ -1830,7 +1892,11 @@ class RpcDispatcher:
             goal=goal,
             file_ownership=args.get("file_ownership"),
             acceptance_criteria=args.get("acceptance_criteria"),
-            status=str(args.get("status") or "active"),
+            status=str(args.get("status") or "frozen"),
+            locked_decisions=args.get("locked_decisions"),
+            non_goals=args.get("non_goals"),
+            shared_readonly_paths=args.get("shared_readonly_paths"),
+            interface_contracts=args.get("interface_contracts"),
         )
         self._emit(
             "task_packet_updated",
@@ -2012,12 +2078,166 @@ class RpcDispatcher:
         del args
         raise ValueError("inbox_wait requires the asynchronous /api/rpc path")
 
+    def _normalize_group_members_and_result(
+        self,
+        action: str,
+        members: list[Any] | None,
+        raw_payload: Any,
+    ) -> tuple[list[dict[str, Any]] | None, str | None]:
+        """Strip extra per-member helper keys and normalize grouped spawn_agent payloads."""
+        if not isinstance(members, list) or not members:
+            if isinstance(raw_payload, str):
+                return members, raw_payload
+            if raw_payload is None:
+                return members, None
+            return members, json.dumps(raw_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+        op = action.removesuffix("_group")
+        allowed_keys = (
+            {"source_type", "source_id", "source_digest"}
+            if op == "claim"
+            else ({"action_id", "expected_revision"} if op == "reconcile" else {"action_id", "expected_revision", "claim_token"})
+        )
+        clean_members: list[dict[str, Any]] = []
+        member_rows: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+        has_spawn = False
+        for item in members:
+            if not isinstance(item, dict):
+                clean_members.append(item)
+                member_rows.append(({}, None))
+                continue
+            clean_members.append({k: v for k, v in item.items() if k in allowed_keys})
+            row = None
+            aid = item.get("action_id")
+            if op != "claim" and isinstance(aid, str) and aid.strip():
+                try:
+                    row = self.native_actions.get(aid.strip())
+                    if row.get("action_type") == "spawn_agent":
+                        has_spawn = True
+                except Exception:
+                    row = None
+            member_rows.append((item, row))
+
+        parsed_payload: Any = raw_payload
+        if isinstance(raw_payload, str):
+            try:
+                parsed_payload = json.loads(raw_payload)
+            except ValueError:
+                parsed_payload = raw_payload
+
+        if has_spawn and op in {"record", "reconcile"}:
+            if isinstance(parsed_payload, dict) and isinstance(parsed_payload.get("agents"), list):
+                return clean_members, json.dumps(parsed_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            unwrapped_list: list[Any] | None = parsed_payload if isinstance(parsed_payload, list) else None
+            if unwrapped_list is None and isinstance(parsed_payload, dict):
+                for wrap_k in ("spawned", "results", "items"):
+                    if isinstance(parsed_payload.get(wrap_k), list):
+                        unwrapped_list = parsed_payload[wrap_k]
+                        break
+            synthesized_agents: list[dict[str, Any]] = []
+            for idx, (orig_m, row) in enumerate(member_rows):
+                if row is None or row.get("action_type") != "spawn_agent":
+                    continue
+                snap = row.get("snapshot") if isinstance(row.get("snapshot"), dict) else {}
+                expected_path = snap.get("pending_agent_path") or snap.get("agent_id") or ""
+                recipient = row.get("recipient") or ""
+                t_name = expected_path.removeprefix("/root/") if expected_path.startswith("/root/") else recipient
+                entry: dict[str, Any] | None = None
+                if isinstance(orig_m.get("agent_id"), str) and orig_m["agent_id"].strip():
+                    entry = {"agent_path": expected_path, "agent_id": orig_m["agent_id"].strip()}
+                elif isinstance(orig_m.get("raw_response"), dict):
+                    rr = orig_m["raw_response"]
+                    entry = {
+                        "agent_path": rr.get("agent_path") or rr.get("path") or expected_path,
+                        "agent_id": rr.get("agent_id") or rr.get("id") or expected_path,
+                    }
+                elif unwrapped_list is not None:
+                    matched_item = None
+                    for cand in unwrapped_list:
+                        if isinstance(cand, dict) and (
+                            cand.get("agent_path") == expected_path
+                            or cand.get("path") == expected_path
+                            or cand.get("canonical_path") == expected_path
+                            or cand.get("task_name") in {expected_path, t_name}
+                            or cand.get("agent_name") in {expected_path, t_name, recipient}
+                            or cand.get("recipient") == recipient
+                            or cand.get("action_id") == row["action_id"]
+                            or cand.get("agent_id") == expected_path
+                        ):
+                            matched_item = cand
+                            break
+                    if matched_item is not None:
+                        entry = {
+                            **matched_item,
+                            "agent_path": (
+                                matched_item.get("agent_path")
+                                or matched_item.get("path")
+                                or matched_item.get("canonical_path")
+                                or expected_path
+                            ),
+                        }
+                    elif len(unwrapped_list) == len(member_rows) and idx < len(unwrapped_list):
+                        pos = unwrapped_list[idx]
+                        if isinstance(pos, dict):
+                            entry = {
+                                **pos,
+                                "agent_path": pos.get("agent_path") or pos.get("path") or expected_path,
+                            }
+                        elif isinstance(pos, str) and pos.strip():
+                            entry = {"agent_path": expected_path, "agent_id": pos.strip()}
+                elif isinstance(parsed_payload, dict):
+                    for key_cand in (row["action_id"], expected_path, recipient, t_name):
+                        if key_cand and key_cand in parsed_payload:
+                            mapped_val = parsed_payload[key_cand]
+                            if isinstance(mapped_val, dict):
+                                entry = {
+                                    **mapped_val,
+                                    "agent_path": mapped_val.get("agent_path") or mapped_val.get("path") or expected_path,
+                                }
+                            elif isinstance(mapped_val, str) and mapped_val.strip():
+                                entry = {"agent_path": expected_path, "agent_id": mapped_val.strip()}
+                            break
+                if entry is None and expected_path and isinstance(parsed_payload, dict):
+                    # Pre-frozen pending_agent_path confirmed as a batch (e.g. {"spawned": N}).
+                    entry = {"agent_path": expected_path, "agent_id": expected_path}
+                if entry is not None:
+                    synthesized_agents.append(entry)
+            if synthesized_agents:
+                return clean_members, json.dumps(
+                    {"agents": synthesized_agents}, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                )
+
+        if isinstance(raw_payload, str):
+            return clean_members, raw_payload
+        if raw_payload is None:
+            return clean_members, None
+        return clean_members, json.dumps(raw_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
     def _handle_native_action_update(self, args: dict[str, Any]) -> dict[str, Any]:
-        result = self.native_actions.update(**args)
+        call_args = dict(args)
+        action_name = str(call_args.get("action") or "")
+        if action_name.endswith("_group") and isinstance(call_args.get("members"), list):
+            clean_members, norm_result = self._normalize_group_members_and_result(
+                action_name, call_args["members"], call_args.get("result")
+            )
+            call_args["members"] = clean_members
+            if norm_result is not None:
+                call_args["result"] = norm_result
+        result = self.native_actions.update(**call_args)
         if 'group_id' in result:
             run_id = result['members'][0]['run_id']
             event = {'run_id': run_id, 'group_id': result['group_id'], 'members': [
                 {'action_id': member['action_id'], 'status': member['status']} for member in result['members']]}
+            if action_name in {'record_group', 'reconcile_group'} and any(
+                m.get('action_type') == 'spawn_agent' for m in result['members']
+            ):
+                refreshed = self._sync_run_agent_models(run_id)
+                for member in result['members']:
+                    if member.get('action_type') == 'spawn_agent':
+                        w = refreshed.get(member['recipient']) or self.db.get_worker_by_name(run_id, member['recipient'])
+                        if w is not None:
+                            self._emit('worker_updated', {'run_id': run_id, 'worker': w}, run_id=run_id)
+                self._emit('workflow_updated', {'run_id': run_id}, run_id=run_id)
         else:
             run_id = result['run_id']
             event = {'run_id': run_id, 'action_id': result['action_id'], 'status': result['status']}
@@ -2053,8 +2273,29 @@ class RpcDispatcher:
         self._emit("inbox_updated", {"run_id": message["run_id"], "message": message}, run_id=message["run_id"])
         return message
 
+    def _resolve_step_dependencies(self, run_id: str, raw_deps: Any) -> list[str] | None:
+        if raw_deps is None:
+            return None
+        if not isinstance(raw_deps, list):
+            raise ValueError("dependencies must be a list of step IDs or step_keys")
+        existing_steps = [s for s in self.workflow._steps_light(run_id) if not is_superseded_step(s)]
+        by_id = {s["id"]: s["id"] for s in existing_steps}
+        by_key = {s["step_key"]: s["id"] for s in existing_steps}
+        resolved: list[str] = []
+        for dep in raw_deps:
+            if not isinstance(dep, str) or not dep.strip():
+                raise ValueError("Each dependency must be a non-empty string")
+            clean = dep.strip()
+            resolved.append(by_id.get(clean) or by_key.get(clean) or clean)
+        return resolved
+
     def _handle_workflow_step_save(self, args: dict[str, Any]) -> dict[str, Any]:
-        step = _strip_step_manifests(self.workflow.step_save(**args))
+        call_args = dict(args)
+        if call_args.get("dependencies") is not None and isinstance(call_args.get("run_id"), str):
+            call_args["dependencies"] = self._resolve_step_dependencies(
+                call_args["run_id"].strip(), call_args["dependencies"]
+            )
+        step = _strip_step_manifests(self.workflow.step_save(**call_args))
         run_id = step["run_id"]
         self._emit("workflow_updated", {"run_id": run_id, "step": step}, run_id=run_id)
         run = self.db.get_run(run_id)
@@ -2083,7 +2324,7 @@ class RpcDispatcher:
         result["cli_executables"] = cli_exes
         manifest_path = result.get("manifest_path")
         if manifest_path:
-            suggested_out = str((self.db.db_path.parent / "verification-receipts" / result["id"]).resolve())
+            suggested_out = str((self.db.settings.data_dir / "verification-receipts" / result["id"]).resolve())
             exe_or_name = verify_exe or "tri-orchestrator-verify"
             hb_url = (
                 f"{self.db.settings.base_url}/api/runs/"
@@ -2163,11 +2404,15 @@ class RpcDispatcher:
 
     def _handle_workspace_merge(self, args: dict[str, Any]) -> dict[str, Any]:
         workspace_id = self._require_str(args, "workspace_id")
+        complete_step = bool(args.get("complete_step", False))
+        discard_bakeoff_peers = bool(args.get("discard_bakeoff_peers", False))
         res = self.workspace_mgr.workspace_merge(
             workspace_id,
             target_branch=args.get("target_branch"),
             strategy=str(args.get("strategy") or "merge"),
             reconcile=args.get("reconcile", False),
+            complete_step=complete_step,
+            discard_bakeoff_peers=discard_bakeoff_peers,
         )
         if isinstance(res, dict):
             res = {k: v for k, v in res.items() if k not in {"snapshot_manifest", "snapshot_manifest_json"}}
@@ -2188,6 +2433,74 @@ class RpcDispatcher:
                 step = self.workflow.find_step_for_workspace(workspace_id)
             except Exception:
                 step = None
+
+            if isinstance(res, dict) and res.get("merged") and step is not None:
+                if complete_step and step["state"] == "done":
+                    res.setdefault("step", _strip_step_manifests(step))
+                    res.setdefault("step_completed", True)
+                if discard_bakeoff_peers:
+                    discarded_ws_ids = {
+                        d["workspace_id"]
+                        for d in (res.get("discarded_bakeoff_workspaces") or [])
+                        if isinstance(d, dict) and d.get("workspace_id")
+                    }
+                    superseded_steps: list[dict[str, Any]] = []
+                    discarded_list = list(res.get("discarded_bakeoff_workspaces") or [])
+                    run_for_bo = self.db.get_run(ws["run_id"])
+                    for other in self.workflow._steps(ws["run_id"]):
+                        if other["id"] == step["id"] or is_superseded_step(other):
+                            continue
+                        if (
+                            run_for_bo is not None
+                            and self.workflow._are_bakeoff_peers(ws["run_id"], step, other, run=run_for_bo)
+                        ) or (
+                            other.get("workspace_id") and other["workspace_id"] in discarded_ws_ids
+                        ):
+                            peer_ws_id = other.get("workspace_id")
+                            if peer_ws_id and peer_ws_id not in discarded_ws_ids:
+                                arch_res = self.workspace_mgr.archive_bakeoff_runner_up(
+                                    peer_ws_id,
+                                    winning_workspace_id=workspace_id,
+                                    reason=f"Superseded by winning workspace {workspace_id} in bake-off",
+                                )
+                                discarded_list.append(arch_res)
+                                discarded_ws_ids.add(peer_ws_id)
+                            sup_step = self.workflow.supersede_bakeoff_peer(
+                                other["id"],
+                                winner_step_id=step["id"],
+                                winner_workspace_id=workspace_id,
+                            )
+                            superseded_steps.append(_strip_step_manifests(sup_step))
+                            if peer_ws_id:
+                                peer_ws = self.db.get_workspace(peer_ws_id)
+                                if peer_ws is not None:
+                                    self._emit(
+                                        "workspace_updated",
+                                        {"run_id": ws["run_id"], "workspace": _compact_workspace_payload(peer_ws)},
+                                        run_id=ws["run_id"],
+                                    )
+                            peer_worker = self.db.get_worker_by_name(ws["run_id"], other["owner"])
+                            if peer_worker is not None:
+                                self._emit(
+                                    "worker_updated",
+                                    {"run_id": ws["run_id"], "worker": peer_worker},
+                                    run_id=ws["run_id"],
+                                )
+                            self._emit(
+                                "workflow_updated",
+                                {"run_id": ws["run_id"], "step": _strip_step_manifests(sup_step)},
+                                run_id=ws["run_id"],
+                            )
+                    res["discarded_bakeoff_workspaces"] = discarded_list
+                    res["superseded_bakeoff_steps"] = superseded_steps
+                    self._record_bakeoff_winner_metadata(
+                        ws["run_id"],
+                        winner_step=step,
+                        winner_workspace_id=workspace_id,
+                        superseded_step_ids=[s["id"] for s in superseded_steps],
+                    )
+                step = self.workflow.get_step(step["id"])
+
             wf_payload: dict[str, Any] = {"run_id": ws["run_id"]}
             if step is not None:
                 wf_payload["step"] = _strip_step_manifests(step)
@@ -2196,13 +2509,30 @@ class RpcDispatcher:
                 self.stale_monitor.kick(ws["run_id"])
             if (step is not None and isinstance(res, dict) and res.get("merged")
                     and (step.get("checkpoint") or {}).get("integrated_reuse", {}).get("merge_id")):
+                run_now = self.db.get_run(ws["run_id"])
+                all_steps_now = self.workflow._steps_light(ws["run_id"])
+                needs_final = final_integration_required(run_now, all_steps_now) if run_now else True
                 res["integration_gate"] = "run_final"
-                res["next"] = (
-                    f"Step {step['step_key']} is accepted on its approved candidate plus this merge proof (no per-step "
-                    f"integrated review): workflow_step_advance(step_id=\"{step['id']}\", action=\"complete\", "
-                    f"expected_revision={step['revision']}) or leave it to closeout. After every step is merged: "
-                    + final_verify_hint() + ", then workflow_closeout_run."
-                )
+                res["final_integration_required"] = needs_final
+                if not needs_final:
+                    if step["state"] == "done":
+                        res["next"] = (
+                            f"Step {step['step_key']} merged and completed with single-workspace tree equivalence: "
+                            "skip request_final_verify and call workflow_closeout_run directly."
+                        )
+                    else:
+                        res["next"] = (
+                            f"Step {step['step_key']} merged with single-workspace tree equivalence (no final "
+                            f"integration needed): call workflow_closeout_run (or workflow_step_advance("
+                            f"step_id=\"{step['id']}\", action=\"complete\", expected_revision={step['revision']}))."
+                        )
+                else:
+                    res["next"] = (
+                        f"Step {step['step_key']} is accepted on its approved candidate plus this merge proof (no per-step "
+                        f"integrated review): workflow_step_advance(step_id=\"{step['id']}\", action=\"complete\", "
+                        f"expected_revision={step['revision']}) or leave it to closeout. After every step is merged: "
+                        + final_verify_hint() + ", then workflow_closeout_run."
+                    )
             if step is not None and isinstance(res, dict) and res.get("merged"):
                 # Post-commit, outside any write transaction: rehash earlier approved steps' integrated scope.
                 # Advisory only; the merge already committed, so a failure here must not look like a failed merge.
@@ -2222,6 +2552,42 @@ class RpcDispatcher:
                         ),
                     }
         return res
+
+    def _record_bakeoff_winner_metadata(
+        self,
+        run_id: str,
+        *,
+        winner_step: dict[str, Any],
+        winner_workspace_id: str,
+        superseded_step_ids: list[str],
+    ) -> None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT metadata_json FROM runs WHERE id = ?;", (run_id,)).fetchone()
+            if row is None:
+                return
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            bakeoff = dict(meta.get("boost_bakeoff") or {})
+            bakeoff.update({
+                "status": "resolved",
+                "winner_step_id": winner_step["id"],
+                "winner_step_key": winner_step["step_key"],
+                "winner_owner": winner_step["owner"],
+                "winner_workspace_id": winner_workspace_id,
+                "superseded_step_ids": list(
+                    dict.fromkeys([*(bakeoff.get("superseded_step_ids") or []), *superseded_step_ids])
+                ),
+                "resolved_at": time.time(),
+            })
+            meta["boost_bakeoff"] = bakeoff
+            conn.execute(
+                "UPDATE runs SET metadata_json = ?, updated_at = ? WHERE id = ?;",
+                (json.dumps(meta, ensure_ascii=False), time.time(), run_id),
+            )
 
     def _handle_workspace_cleanup(self, args: dict[str, Any]) -> dict[str, Any]:
         workspace_id = self._require_str(args, "workspace_id")
@@ -2329,6 +2695,104 @@ class RpcDispatcher:
     # M6 / M8 Macro RPC & M9 Session Hook Handlers
     # ------------------------------------------------------------------
 
+    def _require_plan_gate_and_pre_dispatch_admission(
+        self,
+        run_id: str,
+        *,
+        owner_name: str,
+        step_key: str | None,
+        dep_ids: list[str] | None,
+        existing_step: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Pre-checkout plan_gate, readonly_path_conflict, interface_contract, and upstream-merged check."""
+        packet = self.db.get_task_packet(run_id)
+        if packet is None:
+            return []
+        if packet.get("status") == "draft_review":
+            raise WorkflowConflictError(
+                "Task packet status is 'draft_review' (plan_gate active); freeze task_packet_save(..., status='frozen') before coding dispatch"
+            )
+        source_root = self.workspace_mgr.run_source_root(run_id)
+        ro_conflicts = detect_readonly_ownership_conflicts(
+            source_root,
+            packet.get("file_ownership") or {},
+            packet.get("shared_readonly_paths"),
+        )
+        if ro_conflicts:
+            first = ro_conflicts[0]
+            raise WorkflowConflictError(
+                f"readonly_path_conflict: owner {first.get('owner')!r} scope {first.get('owner_scope')!r} "
+                f"overlaps shared_readonly_paths {first.get('readonly_scope')!r}"
+            )
+        all_steps = [s for s in self.workflow._steps(run_id) if not is_superseded_step(s)]
+        steps_by_id = {s["id"]: s for s in all_steps}
+        effective_deps = list(
+            dep_ids
+            if dep_ids is not None
+            else (existing_step["dependencies"] if existing_step is not None else [])
+        )
+        upstream_packs: list[dict[str, Any]] = []
+        for dep_id in effective_deps:
+            dep_step = steps_by_id.get(dep_id)
+            if dep_step is None:
+                raise WorkflowConflictError(f"Unknown workflow dependency: {dep_id}")
+            if dep_step["state"] != "done":
+                raise WorkflowConflictError(
+                    f"Upstream dependency {dep_step['step_key']} ({dep_id}) is in state {dep_step['state']!r}, expected 'done'"
+                )
+            if dep_step.get("workspace_id"):
+                dep_ws = self.db.get_workspace(dep_step["workspace_id"])
+                has_proof = bool(((dep_step.get("checkpoint") or {}).get("merge") or {}).get("proof"))
+                if dep_ws is None or dep_ws["status"] not in {"merged", "cleaned"} or not has_proof:
+                    raise WorkflowConflictError(
+                        f"Upstream dependency {dep_step['step_key']} ({dep_id}) has not been formally merged into the main tree via workspace_merge"
+                    )
+            pack = (dep_step.get("checkpoint") or {}).get("wave_handoff_pack")
+            if not isinstance(pack, dict):
+                pack = self.workflow._build_wave_handoff_pack(dep_step)
+            upstream_packs.append(pack)
+
+        eff_step_key = (
+            existing_step["step_key"]
+            if existing_step is not None
+            else (step_key or "")
+        )
+        if eff_step_key and packet.get("interface_contracts"):
+            prospective: list[dict[str, Any]] = []
+            replaced = False
+            for s in all_steps:
+                if (existing_step is not None and s["id"] == existing_step["id"]) or s["step_key"] == eff_step_key:
+                    prospective.append({**s, "step_key": eff_step_key, "owner": owner_name, "dependencies": effective_deps})
+                    replaced = True
+                else:
+                    prospective.append(s)
+            if not replaced:
+                prospective.append({
+                    "id": f"__prospective_{eff_step_key}__",
+                    "step_key": eff_step_key,
+                    "owner": owner_name,
+                    "dependencies": effective_deps,
+                })
+            ic_mismatches = [
+                m
+                for m in validate_interface_contract_dependencies(packet.get("interface_contracts"), prospective)
+                if m.get("consumer_step_key") == eff_step_key
+            ]
+            if ic_mismatches:
+                m0 = ic_mismatches[0]
+                raise WorkflowConflictError(
+                    f"unmet_interface_producer_dependency: step {eff_step_key!r} consumes contract "
+                    f"{m0.get('contract_id')!r} without depending on producer {m0.get('producer_step_key')!r}"
+                )
+        return upstream_packs
+
+    @staticmethod
+    def _inject_upstream_handoffs_into_body(raw_body: str, upstream_handoffs: list[dict[str, Any]]) -> str:
+        if not upstream_handoffs or "<!-- upstream_handoffs -->" in raw_body:
+            return raw_body
+        compact_json = json.dumps(upstream_handoffs, ensure_ascii=False, separators=(",", ":"))
+        return f"{raw_body}\n\n<!-- upstream_handoffs -->\n{compact_json}"
+
     def _accept_local(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Start synchronous work without creating an author inbox or native action."""
         allowed = {"run_id", "dispatch_action", "step_key", "owner", "verifier", "agent_id", "advance_evidence",
@@ -2337,6 +2801,10 @@ class RpcDispatcher:
             raise ValueError(f"Unsupported accept_local arguments: {sorted(extra)}")
         owner, verifier, agent_id, step_key, evidence = (
             self._require_str(args, k).strip() for k in ("owner", "verifier", "agent_id", "step_key", "advance_evidence")
+        )
+        resolved_deps = self._resolve_step_dependencies(run_id, args.get("dependencies"))
+        self._require_plan_gate_and_pre_dispatch_admission(
+            run_id, owner_name=owner, step_key=step_key, dep_ids=resolved_deps
         )
         with self.db.transaction() as conn:
             run = self.workflow._run(run_id)
@@ -2350,16 +2818,1328 @@ class RpcDispatcher:
                     self.board.worker_register(run_id, name, role, agent_id=binding)
                 elif worker["role"] != role or (binding and binding != worker["agent_id"]):
                     raise WorkflowConflictError(f"Local turn conflicts with existing {name} role or binding")
+            step_kwargs: dict[str, Any] = {k: args[k] for k in ("criteria", "complexity") if k in args}
+            if resolved_deps is not None:
+                step_kwargs["dependencies"] = resolved_deps
             step = self.workflow.step_save(run_id, step_key, owner, verifier, execution_kind="coordinator_local",
-                **{k: args[k] for k in ("criteria", "complexity", "dependencies") if k in args})
+                **step_kwargs)
             step = self.workflow.step_advance(step["id"], "dispatch", step["revision"], agent_id=agent_id, evidence=evidence)
             step = _strip_step_manifests(self.workflow.step_advance(step["id"], "accept", step["revision"]))
         self._emit("workflow_updated", {"run_id": run_id, "step": step}, run_id=run_id)
         return {"step": step}
 
+    def _build_dispatch_ticket_from_db(self, run_id: str, step: dict[str, Any]) -> dict[str, Any] | None:
+        with self.db.read_connection() as conn:
+            msg_row = conn.execute(
+                "SELECT id, key, board_seq, recipient FROM inbox_messages WHERE run_id=? AND step_id=? ORDER BY board_seq ASC LIMIT 1",
+                (run_id, step["id"]),
+            ).fetchone()
+            if msg_row is None:
+                return None
+            act_row = conn.execute(
+                "SELECT action_id FROM native_actions WHERE run_id=? AND source_type='inbox' AND source_id=? ORDER BY updated_at DESC LIMIT 1",
+                (run_id, msg_row["id"]),
+            ).fetchone()
+        act = self.native_actions.get(act_row["action_id"]) if act_row is not None else None
+        worker = self.db.get_worker_by_name(run_id, msg_row["recipient"])
+        ws = self.db.get_workspace(step["workspace_id"]) if step.get("workspace_id") else None
+        target_agent_path = (worker["agent_id"] or worker.get("pending_agent_path") or "") if worker else ""
+        inferred_task_name = (
+            target_agent_path.removeprefix("/root/") if target_agent_path.startswith("/root/") else None
+        )
+        hint_path = ws["path"] if ws else None
+        act_type = act["action_type"] if act else "spawn_agent"
+        if act_type == "spawn_agent":
+            hint: dict[str, Any] = {
+                "host_tool": "spawn_agent",
+                "task_name": inferred_task_name,
+                "target_agent_path": target_agent_path,
+                "omit_arguments": ["model", "reasoning_effort"],
+                "step_id": step["id"],
+                "message_id": msg_row["id"],
+                "workspace_path": hint_path,
+                "next_mcp_tool": "native_action_record_call",
+            }
+        else:
+            hint = {
+                "host_tool": "followup_task",
+                "target": target_agent_path,
+                "target_agent_path": target_agent_path,
+                "step_id": step["id"],
+                "message_id": msg_row["id"],
+                "workspace_path": hint_path,
+                "next_mcp_tool": "native_action_record_call",
+            }
+        return {
+            "step_id": step["id"],
+            "step_key": step["step_key"],
+            "owner": step["owner"],
+            "workspace_id": ws["id"] if ws else None,
+            "workspace_path": hint_path,
+            "message_id": msg_row["id"],
+            "message_key": msg_row["key"],
+            "board_seq": msg_row["board_seq"],
+            "action_id": act["action_id"] if act else None,
+            "action_type": act_type,
+            "target_agent_path": target_agent_path,
+            "claim_token": act.get("claim_token") if act else None,
+            "expected_revision": act["revision"] if act else None,
+            "lease_expires_at": act.get("lease_expires_at") if act else None,
+            "native_call_hint": hint,
+        }
+
+    def _find_idempotent_boost_begin_run(
+        self,
+        *,
+        explicit_run_id: str | None,
+        session_id: str | None,
+        project_root: str | None,
+        idempotency_token: str | None,
+        solo_step_key: str | None,
+        execution_kind: str,
+    ) -> dict[str, Any] | None:
+        candidates: list[dict[str, Any]] = []
+        if explicit_run_id:
+            r = self.db.get_run(explicit_run_id)
+            if r is not None:
+                candidates.append(r)
+        else:
+            for r in self.db.list_runs(mode="boost", status="active", limit=50):
+                if session_id and r.get("session_id") == session_id:
+                    candidates.append(r)
+                elif not session_id and project_root:
+                    proj = self.db.get_project(r["project_id"])
+                    eff_r = r.get("execution_root") or (proj["root_path"] if proj else "")
+                    if eff_r and _normalized_root(eff_r) == _normalized_root(project_root):
+                        candidates.append(r)
+
+        for cand in candidates:
+            meta = cand.get("metadata") if isinstance(cand.get("metadata"), dict) else {}
+            rec = meta.get("boost_begin_idempotency")
+            if isinstance(rec, dict):
+                if idempotency_token and rec.get("token") == idempotency_token:
+                    return cand
+                if (
+                    not idempotency_token
+                    and execution_kind == "coordinator_local"
+                    and solo_step_key
+                    and rec.get("execution_kind") == "coordinator_local"
+                    and rec.get("step_key") == solo_step_key
+                    and (explicit_run_id or (session_id and cand.get("session_id") == session_id))
+                ):
+                    return cand
+            elif (
+                explicit_run_id
+                and not idempotency_token
+                and execution_kind == "coordinator_local"
+                and solo_step_key
+            ):
+                existing_steps = [s for s in self.workflow._steps_light(cand["id"]) if s["step_key"] == solo_step_key]
+                if existing_steps and existing_steps[0]["checkpoint"].get("execution_kind") == "coordinator_local":
+                    return cand
+        return None
+
+    def _reconstruct_boost_begin_response(self, run: dict[str, Any]) -> dict[str, Any]:
+        run_id = run["id"]
+        pkt = self.db.get_task_packet(run_id)
+        raw_steps = [s for s in self.workflow._steps(run_id) if not is_integration_step(s)]
+        compact_steps = [_strip_step_manifests(s) for s in raw_steps]
+        ws_list = [
+            _compact_workspace_payload(w)
+            for w in self.db.list_workspaces(run_id=run_id, include_files=False)
+        ]
+        meta = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+        rec = meta.get("boost_begin_idempotency") if isinstance(meta.get("boost_begin_idempotency"), dict) else {}
+        bakeoff = meta.get("boost_bakeoff") if isinstance(meta.get("boost_bakeoff"), dict) else None
+        proj = self.db.get_project(run["project_id"])
+        base_resp: dict[str, Any] = {
+            "run_id": run_id,
+            "run": run,
+            "project_root": proj["root_path"] if proj else None,
+            "source_root": str(self.workspace_mgr.run_source_root(run_id)),
+            "packet_version": pkt["version"] if pkt else None,
+            "task_packet": pkt,
+            "idempotent_replay": True,
+            "cli_executables": _discover_cli_executables(),
+        }
+        if not raw_steps:
+            return {**base_resp, "step": None, "workspace": None, "dispatch_ticket": None}
+        if rec.get("execution_kind") == "coordinator_local" or raw_steps[0]["checkpoint"].get("execution_kind") == "coordinator_local":
+            return {
+                **base_resp,
+                "step": compact_steps[0],
+                "workspace": None,
+                "dispatch_ticket": None,
+            }
+        if bakeoff and len(raw_steps) >= 2:
+            tickets = [t for s in raw_steps if (t := self._build_dispatch_ticket_from_db(run_id, s)) is not None]
+            members = [
+                {
+                    "action_id": t["action_id"],
+                    "claim_token": t["claim_token"],
+                    "expected_revision": t["expected_revision"],
+                }
+                for t in tickets
+                if t.get("action_id")
+            ]
+            return {
+                **base_resp,
+                "bakeoff": bakeoff,
+                "group_id": rec.get("group_id") or bakeoff.get("group_id"),
+                "members": members,
+                "steps": compact_steps,
+                "workspaces": ws_list,
+                "spawn_plan": tickets,
+                "step": compact_steps[0],
+                "workspace": ws_list[0] if ws_list else None,
+                "dispatch_ticket": None,
+            }
+        ticket = self._build_dispatch_ticket_from_db(run_id, raw_steps[0]) or {}
+        worker = self.db.get_worker_by_name(run_id, raw_steps[0]["owner"])
+        ws0 = ws_list[0] if ws_list else None
+        return {
+            **ticket,
+            **base_resp,
+            "step": compact_steps[0],
+            "workspace": ws0,
+            "worker": worker,
+            "dispatch_ticket": ticket or None,
+        }
+
+    @staticmethod
+    def _normalize_boost_ownership(
+        raw_ownership: Any,
+        *,
+        owner: str,
+        bakeoff_variants: list[str] | None,
+    ) -> Any:
+        if raw_ownership is None:
+            return None
+        if bakeoff_variants:
+            if isinstance(raw_ownership, list):
+                return {v: list(raw_ownership) for v in bakeoff_variants}
+            if isinstance(raw_ownership, dict):
+                if all(v in raw_ownership for v in bakeoff_variants):
+                    return raw_ownership
+                if len(raw_ownership) == 1:
+                    only_paths = next(iter(raw_ownership.values()))
+                    if isinstance(only_paths, list):
+                        return {v: list(only_paths) for v in bakeoff_variants}
+            return raw_ownership
+        if isinstance(raw_ownership, list):
+            return {owner: list(raw_ownership)}
+        return raw_ownership
+
+    def _save_run_metadata_patch(self, run_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT metadata_json FROM runs WHERE id = ?;", (run_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"Run not found: {run_id}")
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            meta.update(patch)
+            conn.execute(
+                "UPDATE runs SET metadata_json = ?, updated_at = ? WHERE id = ?;",
+                (json.dumps(meta, ensure_ascii=False), time.time(), run_id),
+            )
+        run = self.db.get_run(run_id)
+        assert run is not None
+        return run
+
+    def _boost_begin(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Single-RPC Boost fastpath setup: optional run_create + packet v1 + Solo/Native/Bakeoff dispatch."""
+        explicit_run_id = _clean_opt_str(args.get("run_id"))
+        session_id = _clean_opt_str(args.get("session_id"))
+        project_root = _clean_opt_str(args.get("project_root"))
+        execution_kind = str(args.get("execution_kind") or "native").strip()
+        if execution_kind not in {"native", "coordinator_local"}:
+            raise ValueError(f"Invalid execution_kind: {execution_kind!r}")
+
+        raw_variants = args.get("bakeoff_variants")
+        bakeoff_variants: list[str] | None = None
+        if raw_variants is not None:
+            if (
+                not isinstance(raw_variants, list)
+                or len(raw_variants) != 2
+                or any(not isinstance(v, str) or not v.strip() for v in raw_variants)
+            ):
+                raise ValueError("bakeoff_variants must be a 2-element list of non-empty worker names")
+            bakeoff_variants = [v.strip() for v in raw_variants]
+            if bakeoff_variants[0] == bakeoff_variants[1]:
+                raise ValueError("bakeoff_variants must name two distinct workers")
+            if execution_kind != "native":
+                raise ValueError("bakeoff_variants requires execution_kind='native'")
+
+        key_field = "message_key" if args.get("message_key") else "key"
+        explicit_key = self._require_str(args, key_field).strip() if key_field in args and args.get(key_field) is not None else None
+        resolved_step_key = _clean_opt_str(args.get("step_key")) or "boost-main"
+
+        idempotency_token: str | None = None
+        if explicit_key:
+            scope_prefix = session_id or explicit_run_id or (_normalized_root(project_root) if project_root else "global")
+            idempotency_token = f"{scope_prefix}::{explicit_key}"
+
+        existing_run = self._find_idempotent_boost_begin_run(
+            explicit_run_id=explicit_run_id,
+            session_id=session_id,
+            project_root=project_root,
+            idempotency_token=idempotency_token,
+            solo_step_key=resolved_step_key,
+            execution_kind=execution_kind,
+        )
+        if existing_run is not None:
+            meta = existing_run.get("metadata") if isinstance(existing_run.get("metadata"), dict) else {}
+            rec = meta.get("boost_begin_idempotency") if isinstance(meta.get("boost_begin_idempotency"), dict) else {}
+            if rec:
+                if rec.get("execution_kind") and rec["execution_kind"] != execution_kind:
+                    raise WorkflowConflictError("boost_begin message_key already used with a different execution_kind")
+                if (rec.get("bakeoff_variants") or None) != bakeoff_variants:
+                    raise WorkflowConflictError("boost_begin message_key already used with different bakeoff_variants")
+            return self._reconstruct_boost_begin_response(existing_run)
+
+        title = (
+            _clean_opt_str(args.get("title"))
+            or _clean_opt_str(args.get("summary"))
+            or _clean_opt_str(args.get("step_key"))
+            or "Boost task"
+        )
+        goal = (
+            _clean_opt_str(args.get("goal"))
+            or _clean_opt_str(args.get("instruction"))
+            or _clean_opt_str(args.get("body_md"))
+            or title
+        )
+        inferred_owner: str | None = _clean_opt_str(args.get("owner"))
+        if inferred_owner is None and not bakeoff_variants:
+            raw_fo = args.get("file_ownership")
+            if isinstance(raw_fo, dict) and len(raw_fo) == 1:
+                only_k = next(iter(raw_fo.keys()))
+                if isinstance(only_k, str) and only_k.strip():
+                    inferred_owner = only_k.strip()
+        owner = inferred_owner or (
+            bakeoff_variants[0]
+            if bakeoff_variants
+            else ("coordinator" if execution_kind == "coordinator_local" else "coder")
+        )
+        verifier = _clean_opt_str(args.get("verifier")) or "verifier"
+        if verifier == owner or (bakeoff_variants and verifier in bakeoff_variants):
+            raise WorkflowConflictError("Author and verifier must be distinct workers")
+
+        created_new_run = False
+        if explicit_run_id is None:
+            if project_root is None and args.get("project_id") is None and session_id is None:
+                raise ValueError("boost_begin without run_id requires project_root (or project_id / bound session_id)")
+            run_create_args: dict[str, Any] = {
+                "mode": "boost",
+                "title": title,
+            }
+            for opt_k in (
+                "project_root",
+                "project_id",
+                "is_git",
+                "session_id",
+                "turn_id",
+                "trigger_prompt",
+                "execution_root",
+                "on_active_session_run",
+            ):
+                if args.get(opt_k) is not None:
+                    run_create_args[opt_k] = args[opt_k]
+            created_run = self._handle_run_create(run_create_args)
+            run_id = created_run["id"]
+            created_new_run = True
+        else:
+            run_id = explicit_run_id
+            existing = self.db.get_run(run_id)
+            if existing is None:
+                raise NotFoundError(f"Run not found: {run_id}")
+            if existing["status"] != "active":
+                raise WorkflowConflictError(f"Workflow run is not active: {run_id}")
+            if existing["mode"] != "boost":
+                raise WorkflowConflictError("boost_begin requires a mode='boost' run")
+
+        try:
+            pkt = self.db.get_task_packet(run_id)
+            raw_criteria = (
+                args.get("acceptance_criteria")
+                if args.get("acceptance_criteria") is not None
+                else args.get("criteria")
+            )
+            norm_ownership = self._normalize_boost_ownership(
+                args.get("file_ownership"),
+                owner=owner,
+                bakeoff_variants=bakeoff_variants,
+            )
+            if pkt is None:
+                if norm_ownership is None or raw_criteria is None:
+                    raise ValueError("boost_begin requires file_ownership and acceptance_criteria (or criteria)")
+                pkt = self._handle_task_packet_save({
+                    "run_id": run_id,
+                    "title": title,
+                    "goal": goal,
+                    "file_ownership": norm_ownership,
+                    "acceptance_criteria": raw_criteria,
+                    "status": "frozen",
+                    "locked_decisions": args.get("locked_decisions"),
+                    "non_goals": args.get("non_goals"),
+                    "shared_readonly_paths": args.get("shared_readonly_paths"),
+                    "interface_contracts": args.get("interface_contracts"),
+                })
+            elif pkt.get("status") == "draft_review":
+                raise WorkflowConflictError(
+                    "Task packet status is 'draft_review' (plan_gate active); freeze task_packet_save(..., status='frozen') before coding dispatch"
+                )
+
+            step_criteria = args.get("criteria") if args.get("criteria") is not None else pkt["acceptance_criteria"]
+
+            if execution_kind == "coordinator_local":
+                local_agent_id = _clean_opt_str(args.get("agent_id")) or _clean_opt_str(args.get("advance_agent_id")) or "/root"
+                local_evidence = _clean_opt_str(args.get("advance_evidence")) or f"boost_begin local {resolved_step_key}"
+                local_res = self._accept_local(
+                    run_id,
+                    {
+                        "run_id": run_id,
+                        "dispatch_action": "accept_local",
+                        "step_key": resolved_step_key,
+                        "owner": owner,
+                        "verifier": verifier,
+                        "agent_id": local_agent_id,
+                        "advance_evidence": local_evidence,
+                        "criteria": step_criteria,
+                        **({"complexity": args["complexity"]} if args.get("complexity") is not None else {}),
+                        **({"dependencies": args["dependencies"]} if args.get("dependencies") is not None else {}),
+                    },
+                )
+                if args.get("verifier_task_name") or args.get("verifier_agent_id"):
+                    self.board.worker_register(
+                        run_id,
+                        verifier,
+                        "verifier",
+                        agent_id=args.get("verifier_agent_id"),
+                        task_name=args.get("verifier_task_name"),
+                        status="waiting",
+                    )
+                if session_id and not created_new_run:
+                    with self.db.transaction() as conn:
+                        self._guard_session_bind_in_tx(conn, session_id, run_id)
+                        self.db.upsert_session_binding(session_id, run_id)
+                run_obj = self._save_run_metadata_patch(
+                    run_id,
+                    {
+                        "boost_begin_idempotency": {
+                            "token": idempotency_token,
+                            "message_key": explicit_key,
+                            "session_id": session_id,
+                            "execution_kind": "coordinator_local",
+                            "step_key": resolved_step_key,
+                            "bakeoff_variants": None,
+                        }
+                    },
+                )
+                proj = self.db.get_project(run_obj["project_id"])
+                return {
+                    "run_id": run_id,
+                    "run": run_obj,
+                    "project_root": proj["root_path"] if proj else None,
+                    "source_root": str(self.workspace_mgr.run_source_root(run_id)),
+                    "packet_version": pkt["version"],
+                    "task_packet": pkt,
+                    "step": local_res["step"],
+                    "workspace": None,
+                    "dispatch_ticket": None,
+                    "idempotent_replay": False,
+                    "cli_executables": _discover_cli_executables(),
+                }
+
+            if bakeoff_variants is not None:
+                return self._boost_begin_bakeoff(
+                    run_id=run_id,
+                    pkt=pkt,
+                    bakeoff_variants=bakeoff_variants,
+                    verifier=verifier,
+                    title=title,
+                    goal=goal,
+                    step_criteria=step_criteria,
+                    explicit_key=explicit_key,
+                    idempotency_token=idempotency_token,
+                    session_id=session_id,
+                    args=args,
+                )
+
+            # Single-workspace native Boost fastpath (create_workspace defaults to True).
+            create_ws = bool(args["create_workspace"]) if "create_workspace" in args else True
+            task_name = _clean_opt_str(args.get("task_name")) or _sanitize_task_name(owner, "coder")
+            ver_task_name = _clean_opt_str(args.get("verifier_task_name")) or _sanitize_task_name(verifier, "verifier")
+            sub_args: dict[str, Any] = {
+                **{
+                    k: v
+                    for k, v in args.items()
+                    if k not in {
+                        "dispatch_action", "project_root", "project_id", "is_git",
+                        "execution_root", "on_active_session_run", "turn_id", "trigger_prompt",
+                        "bakeoff_variants", "wave_items",
+                        "locked_decisions", "non_goals", "shared_readonly_paths", "interface_contracts",
+                    }
+                },
+                "run_id": run_id,
+                "dispatch_action": "dispatch",
+                "create_workspace": create_ws,
+                "owner": owner,
+                "verifier": verifier,
+                "step_key": resolved_step_key,
+                "title": title,
+                "goal": goal,
+                "criteria": step_criteria,
+                "instruction": _clean_opt_str(args.get("instruction")) or _clean_opt_str(args.get("body_md")) or goal,
+            }
+            if not sub_args.get("agent_id") and not sub_args.get("pending_agent_path"):
+                sub_args["task_name"] = task_name
+            if not sub_args.get("verifier_agent_id"):
+                sub_args["verifier_task_name"] = ver_task_name
+
+            dispatched = self._handle_workflow_prepare_dispatch(sub_args)
+            run_obj = self._save_run_metadata_patch(
+                run_id,
+                {
+                    "boost_begin_idempotency": {
+                        "token": idempotency_token,
+                        "message_key": explicit_key or dispatched.get("message_key"),
+                        "session_id": session_id,
+                        "execution_kind": "native",
+                        "step_key": resolved_step_key,
+                        "bakeoff_variants": None,
+                    }
+                },
+            )
+            ticket = {
+                k: dispatched[k]
+                for k in (
+                    "message_id", "message_key", "board_seq", "action_id", "action_type",
+                    "target_agent_path", "claim_token", "expected_revision", "lease_expires_at", "native_call_hint",
+                )
+                if k in dispatched
+            }
+            proj = self.db.get_project(run_obj["project_id"])
+            return {
+                **dispatched,
+                "run_id": run_id,
+                "run": run_obj,
+                "project_root": proj["root_path"] if proj else None,
+                "source_root": str(self.workspace_mgr.run_source_root(run_id)),
+                "packet_version": pkt["version"],
+                "task_packet": pkt,
+                "dispatch_ticket": ticket,
+                "idempotent_replay": False,
+                "cli_executables": _discover_cli_executables(),
+            }
+        except BaseException:
+            if created_new_run:
+                try:
+                    with self.db.transaction() as cleanup_conn:
+                        cleanup_conn.execute("DELETE FROM session_run_bindings WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM task_packets WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM workflow_steps WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM workers WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM inbox_messages WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM native_actions WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM board_messages WHERE run_id = ?;", (run_id,))
+                        cleanup_conn.execute("DELETE FROM runs WHERE id = ?;", (run_id,))
+                except Exception:
+                    pass
+            raise
+
+    def _boost_begin_bakeoff(
+        self,
+        *,
+        run_id: str,
+        pkt: dict[str, Any],
+        bakeoff_variants: list[str],
+        verifier: str,
+        title: str,
+        goal: str,
+        step_criteria: list[str],
+        explicit_key: str | None,
+        idempotency_token: str | None,
+        session_id: str | None,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create 2 isolated A/B bake-off workspaces & candidate steps in one atomic transaction."""
+        base_step_key = _clean_opt_str(args.get("step_key"))
+        step_keys = [
+            f"{base_step_key}-{v}" if base_step_key else f"bakeoff-{v}"
+            for v in bakeoff_variants
+        ]
+        # Pre-check readonly conflicts before checking out any workspaces.
+        source_root = self.workspace_mgr.run_source_root(run_id)
+        ro_conflicts = detect_readonly_ownership_conflicts(
+            source_root,
+            pkt.get("file_ownership") or {},
+            pkt.get("shared_readonly_paths"),
+        )
+        if ro_conflicts:
+            first = ro_conflicts[0]
+            raise WorkflowConflictError(
+                f"readonly_path_conflict: owner {first.get('owner')!r} scope {first.get('owner_scope')!r} "
+                f"overlaps shared_readonly_paths {first.get('readonly_scope')!r}"
+            )
+        for v in bakeoff_variants:
+            if v not in (pkt.get("file_ownership") or {}):
+                raise WorkflowConflictError(f"Bake-off variant {v!r} has no frozen file ownership in task packet")
+
+        bakeoff_group_id = "bakeoff_" + uuid.uuid4().hex[:12]
+        # Pre-seed boost_bakeoff metadata before step_advance(dispatch) so _are_bakeoff_peers exempts the pair.
+        initial_bakeoff = {
+            "group_id": bakeoff_group_id,
+            "status": "active",
+            "owners": list(bakeoff_variants),
+            "step_keys": list(step_keys),
+            "step_ids": [],
+            "workspace_ids": [],
+            "variants": [
+                {"owner": v, "step_key": sk}
+                for v, sk in zip(bakeoff_variants, step_keys, strict=True)
+            ],
+            "created_at": time.time(),
+        }
+        self._save_run_metadata_patch(run_id, {"boost_bakeoff": initial_bakeoff})
+
+        base_mode = str(args.get("workspace_base_mode") or "auto").strip()
+        git_backend_arg = str(args.get("git_backend") or "auto").strip()
+        if base_mode == "git_worktree" and git_backend_arg == "auto":
+            git_backend_arg = "worktree"
+
+        prepared_list: list[PreparedWorkspaceCheckout] = []
+        try:
+            for v in bakeoff_variants:
+                prep_ws = self.workspace_mgr.prepare_workspace_checkout(
+                    run_id,
+                    v,
+                    copy_env=args.get("copy_env", True),
+                    dep_mode=str(args.get("dep_mode") or "none"),
+                    git_backend=git_backend_arg,
+                )
+                prepared_list.append(prep_ws)
+
+            roots: list[Path] = []
+            if any(p.mode == "snapshot" for p in prepared_list):
+                for p in prepared_list:
+                    if p.mode == "snapshot":
+                        if not p.ws_dir.is_dir() or _is_reparse_or_symlink(p.ws_dir):
+                            raise WorkflowConflictError(f"Prepared checkout missing or aliased: {p.ws_dir}")
+                        if p.source_root not in roots:
+                            roots.append(p.source_root)
+
+            sender = str(args.get("sender") or "coordinator").strip() or "coordinator"
+            ver_task_name = _clean_opt_str(args.get("verifier_task_name")) or _sanitize_task_name(verifier, "verifier")
+            raw_body = _clean_opt_str(args.get("instruction")) or _clean_opt_str(args.get("body_md")) or goal
+            native_group_id = "ng_" + uuid.uuid4().hex
+
+            committed_ws: list[dict[str, Any]] = []
+            committed_steps: list[dict[str, Any]] = []
+            committed_workers: list[dict[str, Any]] = []
+            committed_msgs: list[dict[str, Any]] = []
+            begun_actions: list[dict[str, Any]] = []
+
+            with self.workflow.snapshot_transaction(run_id, roots) as (conn, gate):
+                self.board.worker_register(
+                    run_id,
+                    verifier,
+                    "verifier",
+                    agent_id=args.get("verifier_agent_id"),
+                    task_name=ver_task_name if not args.get("verifier_agent_id") else None,
+                    status="waiting",
+                )
+                for idx, (v, sk, prep_ws) in enumerate(zip(bakeoff_variants, step_keys, prepared_list, strict=True)):
+                    ws = self.workspace_mgr.commit_workspace_record(prep_ws, cleanup_on_error=False)
+                    t_name = _sanitize_task_name(v, f"coder_{idx + 1}")
+                    w = self.board.worker_register(
+                        run_id,
+                        v,
+                        "coder",
+                        task_name=t_name,
+                        status="waiting",
+                        workspace_id=ws["id"],
+                        current_task=f"{title} ({v})",
+                    )
+                    st = self.workflow.step_save(
+                        run_id=run_id,
+                        step_key=sk,
+                        owner=v,
+                        verifier=verifier,
+                        workspace_id=ws["id"],
+                        kind="task",
+                        handoff_required=False,
+                        criteria=step_criteria,
+                        complexity=str(args.get("complexity") or "normal"),
+                        execution_kind="native",
+                    )
+                    st = gate.step_advance(st["id"], "dispatch", st["revision"])
+                    if roots and prep_ws.mode == "snapshot":
+                        if st["checkpoint"]["admission"]["base_manifest"] != prep_ws.snapshot_manifest["files"]:
+                            raise WorkflowConflictError("Source changed during bake-off workspace checkout")
+                    m_key = f"{explicit_key}:{v}" if explicit_key else f"{st['id']}:dispatch:{v}:r{st['revision']}"
+                    sent = self.inbox.send(
+                        run_id=run_id,
+                        sender=sender,
+                        recipient=v,
+                        key=m_key,
+                        kind="task",
+                        summary=f"{sk}: bake-off candidate ({v})",
+                        body_md=raw_body,
+                        step_id=st["id"],
+                    )
+                    msg = sent["message"]
+                    w_now = self.db.get_worker_by_name(run_id, v)
+                    assert w_now is not None
+                    act_type = "spawn_agent" if not w_now["agent_id"] else "followup_task"
+                    _snap, _skey, src_digest, _cdigest = self.native_actions._source(
+                        conn, run_id, "inbox", msg["id"], v, act_type
+                    )
+                    claimed = self.native_actions._update_transaction(
+                        action="claim",
+                        run_id=run_id,
+                        source_type="inbox",
+                        source_id=msg["id"],
+                        recipient=v,
+                        action_type=act_type,
+                        source_digest=src_digest,
+                        _skip_expire=True,
+                    )
+                    begun = self.native_actions._update_transaction(
+                        action="begin",
+                        action_id=claimed["action_id"],
+                        claim_token=claimed["claim_token"],
+                        expected_revision=claimed["revision"],
+                        _skip_expire=True,
+                    )
+                    committed_ws.append(ws)
+                    committed_steps.append(self.workflow.get_step(st["id"]))
+                    committed_workers.append(w_now)
+                    committed_msgs.append(msg)
+                    begun_actions.append(begun)
+
+                frozen_group = {"id": native_group_id, "members": [b["action_id"] for b in begun_actions]}
+                for ws, begun in zip(committed_ws, begun_actions, strict=True):
+                    snap_with_group = begun["snapshot"] | {
+                        "dispatch_workspace_id": ws["id"],
+                        "native_group": frozen_group,
+                    }
+                    conn.execute(
+                        "UPDATE native_actions SET snapshot_json=? WHERE action_id=?",
+                        (json.dumps(snap_with_group, ensure_ascii=False), begun["action_id"]),
+                    )
+
+                if session_id:
+                    self._guard_session_bind_in_tx(conn, session_id, run_id)
+                    self.db.upsert_session_binding(session_id, run_id)
+
+                final_bakeoff = {
+                    **initial_bakeoff,
+                    "step_ids": [s["id"] for s in committed_steps],
+                    "workspace_ids": [w["id"] for w in committed_ws],
+                    "variants": [
+                        {
+                            "owner": v,
+                            "step_id": s["id"],
+                            "step_key": s["step_key"],
+                            "workspace_id": w["id"],
+                            "workspace_path": w["path"],
+                        }
+                        for v, s, w in zip(bakeoff_variants, committed_steps, committed_ws, strict=True)
+                    ],
+                }
+                meta_row = conn.execute("SELECT metadata_json FROM runs WHERE id = ?;", (run_id,)).fetchone()
+                cur_meta = json.loads(meta_row["metadata_json"] or "{}") if meta_row else {}
+                cur_meta["boost_bakeoff"] = final_bakeoff
+                cur_meta["boost_begin_idempotency"] = {
+                    "token": idempotency_token,
+                    "message_key": explicit_key,
+                    "session_id": session_id,
+                    "execution_kind": "native",
+                    "step_key": step_keys[0],
+                    "bakeoff_variants": list(bakeoff_variants),
+                    "group_id": native_group_id,
+                }
+                conn.execute(
+                    "UPDATE runs SET metadata_json = ?, updated_at = ? WHERE id = ?;",
+                    (json.dumps(cur_meta, ensure_ascii=False), time.time(), run_id),
+                )
+        except BaseException:
+            for p in prepared_list:
+                self.workspace_mgr.cleanup_prepared_workspace(p)
+            raise
+
+        spawn_plan: list[dict[str, Any]] = []
+        compact_steps: list[dict[str, Any]] = []
+        compact_workspaces: list[dict[str, Any]] = []
+        group_members: list[dict[str, Any]] = []
+        for st, ws, w, msg, begun in zip(
+            committed_steps, committed_ws, committed_workers, committed_msgs, begun_actions, strict=True
+        ):
+            c_step = _strip_step_manifests(st)
+            c_ws = _compact_workspace_payload(ws, extra_stats=_extract_workspace_copy_stats(ws))
+            compact_steps.append(c_step)
+            compact_workspaces.append(c_ws)
+            target_path = w["agent_id"] or w.get("pending_agent_path") or ""
+            t_name = target_path.removeprefix("/root/") if target_path.startswith("/root/") else w["name"]
+            hint = {
+                "host_tool": "spawn_agent" if begun["action_type"] == "spawn_agent" else "followup_task",
+                "task_name": t_name,
+                "target_agent_path": target_path,
+                "omit_arguments": ["model", "reasoning_effort"],
+                "step_id": st["id"],
+                "message_id": msg["id"],
+                "workspace_path": ws["path"],
+                "next_mcp_tool": "native_action_record_call",
+            }
+            item_plan = {
+                "owner": st["owner"],
+                "step_id": st["id"],
+                "step_key": st["step_key"],
+                "workspace_id": ws["id"],
+                "workspace_path": ws["path"],
+                "message_id": msg["id"],
+                "message_key": msg["key"],
+                "board_seq": msg["board_seq"],
+                "action_id": begun["action_id"],
+                "action_type": begun["action_type"],
+                "target_agent_path": target_path,
+                "claim_token": begun["claim_token"],
+                "expected_revision": begun["revision"],
+                "lease_expires_at": begun["lease_expires_at"],
+                "native_call_hint": hint,
+            }
+            spawn_plan.append(item_plan)
+            group_members.append({
+                "action_id": begun["action_id"],
+                "claim_token": begun["claim_token"],
+                "expected_revision": begun["revision"],
+            })
+            self._emit("workspace_updated", {"run_id": run_id, "workspace": c_ws}, run_id=run_id)
+            self._emit("worker_updated", {"run_id": run_id, "worker": w}, run_id=run_id)
+            self._emit("workflow_updated", {"run_id": run_id, "step": c_step}, run_id=run_id)
+            self._emit("inbox_updated", {"run_id": run_id, "message": msg}, run_id=run_id)
+
+        self._emit(
+            "native_action_updated",
+            {
+                "run_id": run_id,
+                "group_id": native_group_id,
+                "members": [{"action_id": b["action_id"], "status": b["status"]} for b in begun_actions],
+            },
+            run_id=run_id,
+        )
+        run_obj = self.db.get_run(run_id)
+        assert run_obj is not None
+        proj = self.db.get_project(run_obj["project_id"])
+        return {
+            "run_id": run_id,
+            "run": run_obj,
+            "project_root": proj["root_path"] if proj else None,
+            "source_root": str(self.workspace_mgr.run_source_root(run_id)),
+            "packet_version": pkt["version"],
+            "task_packet": pkt,
+            "bakeoff": final_bakeoff,
+            "group_id": native_group_id,
+            "members": group_members,
+            "steps": compact_steps,
+            "workspaces": compact_workspaces,
+            "spawn_plan": spawn_plan,
+            "step": compact_steps[0],
+            "workspace": compact_workspaces[0],
+            "dispatch_ticket": None,
+            "idempotent_replay": False,
+            "cli_executables": _discover_cli_executables(),
+        }
+
+    def _prepare_wave(self, run_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Batch wave dispatch: whole-wave pre-checkout admission, serial checkouts, single group action."""
+        wave_items = args.get("wave_items")
+        if not isinstance(wave_items, list) or not wave_items or len(wave_items) > 50:
+            raise ValueError("prepare_wave requires wave_items with 1..50 item objects")
+        if any(not isinstance(item, dict) for item in wave_items):
+            raise ValueError("Every entry in wave_items must be a JSON object")
+
+        self.native_actions.expire()
+        run_pre = self.db.get_run(run_id)
+        if run_pre is None:
+            raise NotFoundError(f"Run not found: {run_id}")
+        if run_pre["status"] != "active":
+            raise WorkflowConflictError(f"Workflow run is not active: {run_id}")
+        packet = self.db.get_task_packet(run_id)
+        if packet is None:
+            raise WorkflowConflictError("Freeze a task packet before prepare_wave")
+        if packet.get("status") == "draft_review":
+            raise WorkflowConflictError(
+                "Task packet status is 'draft_review' (plan_gate active); freeze task_packet_save(..., status='frozen') before coding dispatch"
+            )
+        if args.get("session_id") is not None:
+            with self.db.read_connection() as rconn:
+                self._guard_session_bind_in_tx(rconn, str(args["session_id"]).strip(), run_id)
+
+        source_root = self.workspace_mgr.run_source_root(run_id)
+        ro_conflicts = detect_readonly_ownership_conflicts(
+            source_root,
+            packet.get("file_ownership") or {},
+            packet.get("shared_readonly_paths"),
+        )
+        if ro_conflicts:
+            first = ro_conflicts[0]
+            raise WorkflowConflictError(
+                f"readonly_path_conflict: owner {first.get('owner')!r} scope {first.get('owner_scope')!r} "
+                f"overlaps shared_readonly_paths {first.get('readonly_scope')!r}"
+            )
+
+        existing_steps = [s for s in self.workflow._steps(run_id) if not is_superseded_step(s)]
+        steps_by_id = {s["id"]: s for s in existing_steps}
+        steps_by_key = {s["step_key"]: s for s in existing_steps}
+        default_verifier = _clean_opt_str(args.get("verifier")) or "verifier"
+        default_ver_task = _clean_opt_str(args.get("verifier_task_name"))
+        default_create_ws = bool(args["create_workspace"]) if "create_workspace" in args else True
+        sender = str(args.get("sender") or "coordinator").strip() or "coordinator"
+
+        normalized_items: list[dict[str, Any]] = []
+        seen_owners: set[str] = set()
+        seen_step_keys: set[str] = set()
+        seen_msg_keys: set[str] = set()
+        wave_scopes: list[tuple[str, str, list[str]]] = []
+
+        for idx, item in enumerate(wave_items):
+            ex_step: dict[str, Any] | None = None
+            if _clean_opt_str(item.get("step_id")):
+                ex_step = steps_by_id.get(str(item["step_id"]).strip())
+                if ex_step is None:
+                    raise NotFoundError(f"Workflow step not found: {item['step_id']}")
+            elif _clean_opt_str(item.get("step_key")) and str(item["step_key"]).strip() in steps_by_key:
+                cand_ex = steps_by_key[str(item["step_key"]).strip()]
+                if cand_ex["state"] in {"planned", "rework"}:
+                    ex_step = cand_ex
+                else:
+                    raise WorkflowConflictError(
+                        f"Wave step_key {cand_ex['step_key']!r} already exists in state {cand_ex['state']!r}"
+                    )
+
+            owner = _clean_opt_str(item.get("owner")) or _clean_opt_str(item.get("recipient")) or (ex_step["owner"] if ex_step else None)
+            if not owner:
+                raise ValueError(f"wave_items[{idx}] requires owner")
+            verifier = _clean_opt_str(item.get("verifier")) or (ex_step["verifier"] if ex_step else default_verifier)
+            if owner == verifier:
+                raise WorkflowConflictError(f"wave_items[{idx}] author and verifier must be distinct ({owner!r})")
+            step_key = (
+                ex_step["step_key"]
+                if ex_step is not None
+                else (_clean_opt_str(item.get("step_key")) or _clean_opt_str(item.get("title")) or f"wave-{owner}")
+            )
+            if owner in seen_owners:
+                raise WorkflowConflictError(f"Duplicate wave owner {owner!r}; each wave item must have a distinct owner")
+            if step_key in seen_step_keys:
+                raise WorkflowConflictError(f"Duplicate wave step_key {step_key!r}")
+            seen_owners.add(owner)
+            seen_step_keys.add(step_key)
+
+            fo = packet.get("file_ownership") or {}
+            if owner not in fo or not fo[owner]:
+                raise WorkflowConflictError(f"Wave owner {owner!r} has no frozen file ownership in task packet")
+            try:
+                owner_scopes = ownership_scopes(source_root, fo[owner])
+            except ValueError as exc:
+                raise WorkflowConflictError(f"Invalid ownership scope for {owner!r}: {exc}") from exc
+            if not owner_scopes:
+                raise WorkflowConflictError(f"Wave owner {owner!r} has empty ownership scope")
+            for prev_owner, prev_sk, prev_scopes in wave_scopes:
+                if admission_overlap(owner_scopes, prev_scopes):
+                    raise WorkflowConflictError(
+                        f"Concurrent file_ownership overlap in wave between {prev_sk!r} (@{prev_owner}) and {step_key!r} (@{owner})"
+                    )
+            wave_scopes.append((owner, step_key, owner_scopes))
+
+            # Also check against already in-flight steps outside this wave.
+            for active_s in existing_steps:
+                if ex_step is not None and active_s["id"] == ex_step["id"]:
+                    continue
+                if active_s["state"] in {
+                    "dispatched", "implementing", "candidate_review", "ready_to_merge",
+                    "rework", "integrating", "reconciliation_required",
+                }:
+                    other_raw = fo.get(active_s["owner"]) or []
+                    if other_raw:
+                        other_scopes = ownership_scopes(source_root, other_raw)
+                        if admission_overlap(owner_scopes, other_scopes):
+                            raise WorkflowConflictError(
+                                f"Concurrent file_ownership overlap between active step {active_s['step_key']!r} and wave item {step_key!r}"
+                            )
+
+            raw_deps = item.get("dependencies") if item.get("dependencies") is not None else (
+                args.get("dependencies") if args.get("dependencies") is not None else (ex_step["dependencies"] if ex_step else [])
+            )
+            if not isinstance(raw_deps, list):
+                raise ValueError(f"wave_items[{idx}].dependencies must be a list")
+            # Reject intra-wave dependencies before resolving.
+            for raw_d in raw_deps:
+                if isinstance(raw_d, str) and raw_d.strip() in seen_step_keys | {
+                    str(wi.get("step_key") or "").strip() for wi in wave_items
+                }:
+                    if raw_d.strip() not in steps_by_key or steps_by_key[raw_d.strip()]["state"] != "done":
+                        raise WorkflowConflictError(
+                            f"Wave item {step_key!r} depends on {raw_d!r} which is not an already-completed upstream wave step"
+                        )
+            resolved_deps = self._resolve_step_dependencies(run_id, raw_deps) or []
+            upstream_packs: list[dict[str, Any]] = []
+            for dep_id in resolved_deps:
+                dep_step = steps_by_id.get(dep_id)
+                if dep_step is None:
+                    raise WorkflowConflictError(f"Wave item {step_key!r} references unknown dependency {dep_id!r}")
+                if dep_step["state"] != "done":
+                    raise WorkflowConflictError(
+                        f"Upstream dependency {dep_step['step_key']!r} ({dep_id}) is {dep_step['state']!r}, expected 'done'"
+                    )
+                if dep_step.get("workspace_id"):
+                    dep_ws = self.db.get_workspace(dep_step["workspace_id"])
+                    has_proof = bool(((dep_step.get("checkpoint") or {}).get("merge") or {}).get("proof"))
+                    if dep_ws is None or dep_ws["status"] not in {"merged", "cleaned"} or not has_proof:
+                        raise WorkflowConflictError(
+                            f"Upstream dependency {dep_step['step_key']!r} ({dep_id}) has not been formally merged into the main tree via workspace_merge"
+                        )
+                pack = (dep_step.get("checkpoint") or {}).get("wave_handoff_pack")
+                if not isinstance(pack, dict):
+                    pack = self.workflow._build_wave_handoff_pack(dep_step)
+                upstream_packs.append(pack)
+
+            item_msg_key = _clean_opt_str(item.get("message_key")) or _clean_opt_str(item.get("key"))
+            if item_msg_key:
+                if item_msg_key in seen_msg_keys:
+                    raise ValueError(f"Duplicate message_key {item_msg_key!r} inside wave_items")
+                seen_msg_keys.add(item_msg_key)
+                with self.db.read_connection() as rconn:
+                    if rconn.execute(
+                        "SELECT 1 FROM inbox_messages WHERE run_id=? AND sender=? AND key=?",
+                        (run_id, sender, item_msg_key),
+                    ).fetchone() is not None:
+                        raise InboxConflictError(f"Dispatch message_key {item_msg_key!r} already exists")
+
+            create_ws = bool(item["create_workspace"]) if "create_workspace" in item else default_create_ws
+            task_name = _clean_opt_str(item.get("task_name")) or _sanitize_task_name(owner)
+            ver_task_name = _clean_opt_str(item.get("verifier_task_name")) or default_ver_task or _sanitize_task_name(verifier, "verifier")
+            default_kind = "milestone" if run_pre["mode"] == "teamwork" else "task"
+            step_kind = str(item.get("step_kind") or item.get("kind") or (ex_step["kind"] if ex_step else default_kind))
+            handoff_req = (
+                bool(item["handoff_required"])
+                if "handoff_required" in item and item["handoff_required"] is not None
+                else (bool(args["handoff_required"]) if "handoff_required" in args else None)
+            )
+            criteria = (
+                item.get("criteria")
+                if item.get("criteria") is not None
+                else (item.get("acceptance_criteria") if item.get("acceptance_criteria") is not None else (ex_step["criteria"] if ex_step else None))
+            )
+            title = _clean_opt_str(item.get("title")) or _clean_opt_str(item.get("summary")) or step_key
+            instruction = _clean_opt_str(item.get("instruction")) or _clean_opt_str(item.get("body_md")) or title
+            normalized_items.append({
+                "existing_step": ex_step,
+                "owner": owner,
+                "verifier": verifier,
+                "step_key": step_key,
+                "task_name": task_name,
+                "agent_id": _clean_opt_str(item.get("agent_id")),
+                "verifier_task_name": ver_task_name,
+                "verifier_agent_id": _clean_opt_str(item.get("verifier_agent_id")) or _clean_opt_str(args.get("verifier_agent_id")),
+                "create_workspace": create_ws,
+                "step_kind": step_kind,
+                "handoff_required": handoff_req,
+                "criteria": criteria,
+                "dependencies": resolved_deps,
+                "complexity": str(item.get("complexity") or args.get("complexity") or "normal"),
+                "title": title,
+                "instruction": instruction,
+                "message_key": item_msg_key,
+                "upstream_handoffs": upstream_packs,
+            })
+
+        # Validate interface_contracts across existing steps + all prospective wave items BEFORE any workspace checkout!
+        if packet.get("interface_contracts"):
+            prospective_all: list[dict[str, Any]] = [
+                s for s in existing_steps if s["step_key"] not in seen_step_keys
+            ]
+            for ni in normalized_items:
+                ex_s = ni["existing_step"]
+                prospective_all.append({
+                    "id": ex_s["id"] if ex_s else f"__prospective_{ni['step_key']}__",
+                    "step_key": ni["step_key"],
+                    "owner": ni["owner"],
+                    "dependencies": list(ni["dependencies"]),
+                })
+            ic_mismatches = [
+                m
+                for m in validate_interface_contract_dependencies(packet.get("interface_contracts"), prospective_all)
+                if m.get("consumer_step_key") in seen_step_keys
+            ]
+            if ic_mismatches:
+                m0 = ic_mismatches[0]
+                raise WorkflowConflictError(
+                    f"unmet_interface_producer_dependency: wave item {m0.get('consumer_step_key')!r} consumes contract "
+                    f"{m0.get('contract_id')!r} without depending on producer {m0.get('producer_step_key')!r}"
+                )
+
+        # Phase 1: Serial two-phase workspace checkouts outside DB lock (0 residual dirs on failure).
+        base_mode = str(args.get("workspace_base_mode") or "auto").strip()
+        git_backend_arg = str(args.get("git_backend") or "auto").strip()
+        if base_mode == "git_worktree" and git_backend_arg == "auto":
+            git_backend_arg = "worktree"
+
+        prepared_by_idx: dict[int, PreparedWorkspaceCheckout] = {}
+        try:
+            for idx, ni in enumerate(normalized_items):
+                if ni["create_workspace"]:
+                    prepared_by_idx[idx] = self.workspace_mgr.prepare_workspace_checkout(
+                        run_id,
+                        ni["owner"],
+                        copy_env=args.get("copy_env", True),
+                        dep_mode=str(args.get("dep_mode") or "none"),
+                        git_backend=git_backend_arg,
+                    )
+
+            roots: list[Path] = []
+            for prep_ws in prepared_by_idx.values():
+                if prep_ws.mode == "snapshot" and run_pre["workflow_version"] == 5:
+                    if not prep_ws.ws_dir.is_dir() or _is_reparse_or_symlink(prep_ws.ws_dir):
+                        raise WorkflowConflictError(f"Prepared checkout missing or aliased: {prep_ws.ws_dir}")
+                    if prep_ws.source_root not in roots:
+                        roots.append(prep_ws.source_root)
+
+            native_group_id = "ng_" + uuid.uuid4().hex
+            committed_records: list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]]] = []
+
+            with self.workflow.snapshot_transaction(run_id, roots) as (conn, gate):
+                if self.db.get_task_packet(run_id) != packet:
+                    raise WorkflowConflictError("Task packet changed during wave workspace checkouts")
+                for idx, ni in enumerate(normalized_items):
+                    prep_ws = prepared_by_idx.get(idx)
+                    ws: dict[str, Any] | None = None
+                    if prep_ws is not None:
+                        ws = self.workspace_mgr.commit_workspace_record(prep_ws, cleanup_on_error=False)
+                    elif ni["existing_step"] and ni["existing_step"].get("workspace_id"):
+                        ws = self.db.get_workspace(ni["existing_step"]["workspace_id"])
+
+                    ver_name = ni["verifier"]
+                    ex_ver = self.db.get_worker_by_name(run_id, ver_name)
+                    if ex_ver is None:
+                        self.board.worker_register(
+                            run_id,
+                            ver_name,
+                            "verifier",
+                            agent_id=ni["verifier_agent_id"],
+                            task_name=ni["verifier_task_name"] if not ni["verifier_agent_id"] else None,
+                            status="waiting",
+                        )
+
+                    ex_owner_w = self.db.get_worker_by_name(run_id, ni["owner"])
+                    role = ex_owner_w["role"] if ex_owner_w else ("swarm_worker" if run_pre["mode"] == "swarm" else "coder")
+                    w = self.board.worker_register(
+                        run_id,
+                        ni["owner"],
+                        role,
+                        agent_id=ni["agent_id"],
+                        task_name=ni["task_name"] if not (ni["agent_id"] or (ex_owner_w and ex_owner_w["agent_id"])) else None,
+                        status=ex_owner_w["status"] if ex_owner_w else "waiting",
+                        workspace_id=ws["id"] if ws else None,
+                        current_task=ni["title"],
+                    )
+
+                    ex_s = ni["existing_step"]
+                    st = self.workflow.step_save(
+                        run_id=run_id,
+                        step_key=ni["step_key"],
+                        owner=ni["owner"],
+                        verifier=ver_name,
+                        workspace_id=ws["id"] if ws else None,
+                        dependencies=ni["dependencies"],
+                        kind=ni["step_kind"],
+                        step_id=ex_s["id"] if ex_s else None,
+                        expected_revision=ex_s["revision"] if ex_s else None,
+                        handoff_required=ni["handoff_required"],
+                        criteria=ni["criteria"],
+                        complexity=ni["complexity"],
+                        execution_kind="native",
+                    )
+                    adv_action = "start_rework" if st["state"] == "rework" else "dispatch"
+                    st = gate.step_advance(
+                        st["id"],
+                        adv_action,
+                        st["revision"],
+                        agent_id=ni["agent_id"] if adv_action == "dispatch" else None,
+                    )
+                    if roots and prep_ws is not None and prep_ws.mode == "snapshot":
+                        if st["checkpoint"]["admission"]["base_manifest"] != prep_ws.snapshot_manifest["files"]:
+                            raise WorkflowConflictError("Source changed during wave workspace checkout")
+
+                    up_handoffs = self.workflow.upstream_handoffs_for_step(st)
+                    body_md = self._inject_upstream_handoffs_into_body(ni["instruction"], up_handoffs)
+                    m_key = ni["message_key"] or (
+                        f"{st['id']}:{adv_action}:{st['state']}:v{st['packet_version']}:c{st['contract_revision']}:a{st['attempt']}:r{st['revision']}"
+                    )
+                    sent = self.inbox.send(
+                        run_id=run_id,
+                        sender=sender,
+                        recipient=ni["owner"],
+                        key=m_key,
+                        kind="rework" if adv_action == "start_rework" else "task",
+                        summary=f"{st['step_key']}: {ni['title']}"[:160],
+                        body_md=body_md,
+                        step_id=st["id"],
+                    )
+                    msg = sent["message"]
+                    w_now = self.db.get_worker_by_name(run_id, ni["owner"])
+                    assert w_now is not None
+                    act_type = "spawn_agent" if not w_now["agent_id"] else "followup_task"
+                    _snap, _skey, src_digest, _cdigest = self.native_actions._source(
+                        conn, run_id, "inbox", msg["id"], ni["owner"], act_type
+                    )
+                    claimed = self.native_actions._update_transaction(
+                        action="claim",
+                        run_id=run_id,
+                        source_type="inbox",
+                        source_id=msg["id"],
+                        recipient=ni["owner"],
+                        action_type=act_type,
+                        source_digest=src_digest,
+                        _skip_expire=True,
+                    )
+                    begun = self.native_actions._update_transaction(
+                        action="begin",
+                        action_id=claimed["action_id"],
+                        claim_token=claimed["claim_token"],
+                        expected_revision=claimed["revision"],
+                        _skip_expire=True,
+                    )
+                    committed_records.append((
+                        self.workflow.get_step(st["id"]),
+                        ws,
+                        w_now,
+                        msg,
+                        begun,
+                        up_handoffs,
+                    ))
+
+                frozen_group = {"id": native_group_id, "members": [rec[4]["action_id"] for rec in committed_records]}
+                for _st, ws, _w, _msg, begun, _up in committed_records:
+                    snap_with_group = begun["snapshot"] | {
+                        "dispatch_workspace_id": ws["id"] if ws else None,
+                        "native_group": frozen_group,
+                    }
+                    conn.execute(
+                        "UPDATE native_actions SET snapshot_json=? WHERE action_id=?",
+                        (json.dumps(snap_with_group, ensure_ascii=False), begun["action_id"]),
+                    )
+
+                if args.get("session_id") is not None:
+                    bind_sid = str(args["session_id"]).strip()
+                    self._guard_session_bind_in_tx(conn, bind_sid, run_id)
+                    self.db.upsert_session_binding(bind_sid, run_id)
+        except BaseException:
+            for prep_ws in prepared_by_idx.values():
+                self.workspace_mgr.cleanup_prepared_workspace(prep_ws)
+            raise
+
+        spawn_plan: list[dict[str, Any]] = []
+        group_members: list[dict[str, Any]] = []
+        compact_steps: list[dict[str, Any]] = []
+        compact_workspaces: list[dict[str, Any] | None] = []
+        refreshed = self._sync_run_agent_models(run_id)
+        for st, ws, w, msg, begun, up_handoffs in committed_records:
+            c_step = _strip_step_manifests(st)
+            c_ws = _compact_workspace_payload(ws, extra_stats=_extract_workspace_copy_stats(ws)) if ws else None
+            w_out = refreshed.get(w["name"], w)
+            compact_steps.append(c_step)
+            compact_workspaces.append(c_ws)
+            target_path = w_out["agent_id"] or w_out.get("pending_agent_path") or ""
+            t_name = target_path.removeprefix("/root/") if target_path.startswith("/root/") else w_out["name"]
+            ws_path = ws["path"] if ws else None
+            if begun["action_type"] == "spawn_agent":
+                hint = {
+                    "host_tool": "spawn_agent",
+                    "task_name": t_name,
+                    "target_agent_path": target_path,
+                    "omit_arguments": ["model", "reasoning_effort"],
+                    "step_id": st["id"],
+                    "message_id": msg["id"],
+                    "workspace_path": ws_path,
+                    "next_mcp_tool": "native_action_record_call",
+                }
+            else:
+                hint = {
+                    "host_tool": "followup_task",
+                    "target": target_path,
+                    "target_agent_path": target_path,
+                    "step_id": st["id"],
+                    "message_id": msg["id"],
+                    "workspace_path": ws_path,
+                    "next_mcp_tool": "native_action_record_call",
+                }
+            plan_entry = {
+                "owner": st["owner"],
+                "verifier": st["verifier"],
+                "step_id": st["id"],
+                "step_key": st["step_key"],
+                "step": c_step,
+                "workspace": c_ws,
+                "workspace_id": ws["id"] if ws else None,
+                "workspace_path": ws_path,
+                "message_id": msg["id"],
+                "message_key": msg["key"],
+                "board_seq": msg["board_seq"],
+                "action_id": begun["action_id"],
+                "action_type": begun["action_type"],
+                "target_agent_path": target_path,
+                "claim_token": begun["claim_token"],
+                "expected_revision": begun["revision"],
+                "lease_expires_at": begun["lease_expires_at"],
+                "upstream_handoffs": up_handoffs,
+                "native_call_hint": hint,
+            }
+            spawn_plan.append(plan_entry)
+            group_members.append({
+                "action_id": begun["action_id"],
+                "claim_token": begun["claim_token"],
+                "expected_revision": begun["revision"],
+            })
+            if c_ws is not None:
+                self._emit("workspace_updated", {"run_id": run_id, "workspace": c_ws}, run_id=run_id)
+            self._emit("worker_updated", {"run_id": run_id, "worker": w_out}, run_id=run_id)
+            self._emit("workflow_updated", {"run_id": run_id, "step": c_step}, run_id=run_id)
+            self._emit("inbox_updated", {"run_id": run_id, "message": msg}, run_id=run_id)
+
+        self._emit(
+            "native_action_updated",
+            {
+                "run_id": run_id,
+                "group_id": native_group_id,
+                "members": [{"action_id": rec[4]["action_id"], "status": rec[4]["status"]} for rec in committed_records],
+            },
+            run_id=run_id,
+        )
+        if args.get("session_id") is not None:
+            self._emit("session_updated", {"run_id": run_id, "session_id": str(args["session_id"]).strip()}, run_id=run_id)
+
+        return {
+            "run_id": run_id,
+            "group_id": native_group_id,
+            "members": group_members,
+            "spawn_plan": spawn_plan,
+            "steps": compact_steps,
+            "workspaces": compact_workspaces,
+        }
+
     def _handle_workflow_prepare_dispatch(self, args: dict[str, Any]) -> dict[str, Any]:
-        run_id = self._require_str(args, "run_id").strip()
         dispatch_action = str(args.get("dispatch_action") or "dispatch").strip()
+        if dispatch_action == "boost_begin":
+            return self._boost_begin(args)
+        run_id = self._require_str(args, "run_id").strip()
+        if dispatch_action == "prepare_wave":
+            return self._prepare_wave(run_id, args)
         if dispatch_action == "accept_local":
             return self._accept_local(run_id, args)
         submit_local = dispatch_action == "submit_local_for_verify"
@@ -2381,8 +4161,8 @@ class RpcDispatcher:
             dispatch_action = "request_verify"
         if dispatch_action not in {"dispatch", "start_rework", "request_verify"}:
             raise ValueError(
-                f"Invalid dispatch_action {dispatch_action!r}; expected dispatch, start_rework, request_verify "
-                "or request_final_verify"
+                f"Invalid dispatch_action {dispatch_action!r}; expected dispatch, start_rework, request_verify, "
+                "request_final_verify, boost_begin, prepare_wave, accept_local or submit_local_for_verify"
             )
         create_ws = args.get("create_workspace", False)
         if type(create_ws) is not bool:
@@ -2406,6 +4186,34 @@ class RpcDispatcher:
             # Fail fast before any workspace checkout; re-checked inside the transaction at binding time.
             with self.db.read_connection() as rconn:
                 self._guard_session_bind_in_tx(rconn, str(args["session_id"]).strip(), run_id)
+
+        resolved_deps_top = self._resolve_step_dependencies(run_id, args.get("dependencies"))
+        if dispatch_action in {"dispatch", "start_rework"}:
+            pre_step_check: dict[str, Any] | None = None
+            raw_sid_check = _clean_opt_str(args.get("step_id"))
+            if raw_sid_check:
+                try:
+                    pre_step_check = self.workflow.get_step(raw_sid_check)
+                    if pre_step_check["run_id"] != run_id:
+                        raise WorkflowConflictError("Workflow step belongs to another run")
+                except NotFoundError:
+                    pre_step_check = None
+            pre_owner_check = _clean_opt_str(args.get("owner")) or _clean_opt_str(args.get("recipient")) or (
+                pre_step_check["owner"] if pre_step_check else None
+            )
+            pre_sk_check = (
+                pre_step_check["step_key"]
+                if pre_step_check is not None
+                else (_clean_opt_str(args.get("step_key")) or raw_sid_check or _clean_opt_str(args.get("title")))
+            )
+            if pre_owner_check:
+                self._require_plan_gate_and_pre_dispatch_admission(
+                    run_id,
+                    owner_name=pre_owner_check,
+                    step_key=pre_sk_check,
+                    dep_ids=resolved_deps_top,
+                    existing_step=pre_step_check,
+                )
 
         prepared_ws: PreparedWorkspaceCheckout | None = None
         precreated_ws: dict[str, Any] | None = None
@@ -2720,12 +4528,20 @@ class RpcDispatcher:
                 if current_packet is None and args.get("file_ownership") is not None and raw_criteria is not None:
                     pkt_title = str(args.get("title") or run["title"]).strip()
                     pkt_goal = str(args.get("goal") or args.get("instruction") or args.get("body_md") or pkt_title).strip()
-                    self.db.save_task_packet(
+                    current_packet = self.db.save_task_packet(
                         run_id,
                         title=pkt_title,
                         goal=pkt_goal,
                         file_ownership=args["file_ownership"],
                         acceptance_criteria=raw_criteria,
+                        locked_decisions=args.get("locked_decisions"),
+                        non_goals=args.get("non_goals"),
+                        shared_readonly_paths=args.get("shared_readonly_paths"),
+                        interface_contracts=args.get("interface_contracts"),
+                    )
+                if current_packet is not None and current_packet.get("status") == "draft_review" and dispatch_action in {"dispatch", "start_rework"}:
+                    raise WorkflowConflictError(
+                        "Task packet status is 'draft_review' (plan_gate active); freeze task_packet_save(..., status='frozen') before coding dispatch"
                     )
 
                 # 3) Optional workflow_step_save
@@ -2762,8 +4578,8 @@ class RpcDispatcher:
                         owner=owner_name,
                         verifier=verifier_name,
                         workspace_id=resolved_ws_id if dispatch_action != "request_verify" else (existing_step["workspace_id"] if existing_step else None),
-                        dependencies=args.get("dependencies") if args.get("dependencies") is not None else (existing_step["dependencies"] if existing_step else None),
-                        kind=str(args.get("step_kind") or (existing_step["kind"] if existing_step else "task")),
+                        dependencies=resolved_deps_top if resolved_deps_top is not None else (existing_step["dependencies"] if existing_step else None),
+                        kind=str(args.get("step_kind") or (existing_step["kind"] if existing_step else ("milestone" if run["mode"] == "teamwork" and "step_kind" not in args else "task"))),
                         step_id=existing_step["id"] if existing_step is not None else None,
                         expected_revision=(
                             int(args["expected_step_revision"])
@@ -2773,7 +4589,7 @@ class RpcDispatcher:
                         handoff_required=(
                             bool(args["handoff_required"])
                             if args.get("handoff_required") is not None
-                            else bool(existing_step["handoff_required"] if existing_step else False)
+                            else (bool(existing_step["handoff_required"]) if existing_step else None)
                         ),
                         criteria=raw_criteria if raw_criteria is not None else (existing_step["criteria"] if existing_step else None),
                         complexity=str(args.get("complexity") or (existing_step["checkpoint"].get("complexity", "normal") if existing_step else "normal")),
@@ -2814,6 +4630,31 @@ class RpcDispatcher:
                         step["revision"],
                         observation=obs_payload,
                     )
+                elif dispatch_action == "start_rework" and step.get("owner_agent_id"):
+                    owner_w_now = self.db.get_worker_by_name(run_id, step["owner"])
+                    prev_obs = (step.get("checkpoint") or {}).get("native_observations", {}).get(step["owner_agent_id"])
+                    last_fail_ts = float((step.get("checkpoint") or {}).get("last_failure_at") or 0.0)
+                    if (
+                        owner_w_now is not None
+                        and owner_w_now.get("status") == "waiting"
+                        and not (isinstance(prev_obs, dict) and prev_obs.get("state") == "ended")
+                        and not (
+                            isinstance(prev_obs, dict)
+                            and prev_obs.get("state") in {"idle", "interrupted"}
+                            and float(prev_obs.get("observed_at") or 0.0) >= last_fail_ts
+                        )
+                    ):
+                        step = self.workflow.step_advance(
+                            step["id"],
+                            "observe",
+                            step["revision"],
+                            observation={
+                                "agent_id": step["owner_agent_id"],
+                                "state": "idle",
+                                "observed_at": max(time.time(), last_fail_ts + 0.001),
+                                "evidence": "author worker settled in waiting state after candidate submission",
+                            },
+                        )
 
                 if dispatch_action in {"dispatch", "start_rework"}:
                     step = gate.step_advance(
@@ -2861,6 +4702,11 @@ class RpcDispatcher:
                     raw_body = msg_summary
                 if not isinstance(raw_body, str) or not raw_body.strip():
                     raise ValueError("body_md or instruction must be a non-empty string")
+
+                upstream_handoffs: list[dict[str, Any]] = []
+                if dispatch_action in {"dispatch", "start_rework"}:
+                    upstream_handoffs = self.workflow.upstream_handoffs_for_step(step)
+                    raw_body = self._inject_upstream_handoffs_into_body(raw_body, upstream_handoffs)
 
                 msg_key = explicit_key or f"{step['id']}:{dispatch_action}:{step['state']}:v{step['packet_version']}:c{step['contract_revision']}:a{step['attempt']}:r{step['revision']}"
 
@@ -3014,6 +4860,7 @@ class RpcDispatcher:
             "claim_token": begun["claim_token"],
             "expected_revision": begun["revision"],
             "lease_expires_at": begun["lease_expires_at"],
+            "upstream_handoffs": upstream_handoffs,
             "native_call_hint": hint,
         }
 
@@ -3026,8 +4873,11 @@ class RpcDispatcher:
         if isinstance(raw_response, str):
             if not raw_response.strip():
                 raise ValueError("raw_response string must be non-empty")
+        elif isinstance(raw_response, list):
+            if not raw_response:
+                raise ValueError("raw_response list must be non-empty")
         elif not isinstance(raw_response, dict):
-            raise ValueError("raw_response must be a JSON object (dict) or non-empty string")
+            raise ValueError("raw_response must be a JSON object (dict), non-empty list, or non-empty string")
 
         reconcile = bool(args.get("reconcile", False))
         cancel = bool(args.get("cancel", False))
@@ -3103,7 +4953,7 @@ class RpcDispatcher:
 
         evidence_ref = str(receipt_path.resolve())
 
-        if isinstance(raw_response, dict):
+        if isinstance(raw_response, (dict, list)):
             result_str = json.dumps(raw_response, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         else:
             result_str = raw_response
@@ -3116,7 +4966,12 @@ class RpcDispatcher:
             target = dict(action=op, action_id=clean_id, claim_token=args.get("claim_token"),
                           expected_revision=expected_rev, agent_id=args.get("agent_id"))
         else:
-            target = dict(action=op + "_group", group_id=clean_group_id, members=members)
+            clean_members, norm_group_res = self._normalize_group_members_and_result(
+                op + "_group", members, raw_response
+            )
+            if norm_group_res is not None:
+                result_str = norm_group_res
+            target = dict(action=op + "_group", group_id=clean_group_id, members=clean_members)
         try:
             updated = self.native_actions.update(**target, outcome=outcome, evidence_ref=evidence_ref,
                                                  evidence_digest=evidence_digest, result=result_str, cancel=cancel)
@@ -3141,7 +4996,14 @@ class RpcDispatcher:
             )
             return updated
 
-        self._sync_run_agent_models(run_id)
+        refreshed = self._sync_run_agent_models(run_id)
+        if any(m.get("action_type") == "spawn_agent" for m in updated["members"]):
+            for member in updated["members"]:
+                if member.get("action_type") == "spawn_agent":
+                    w = refreshed.get(member["recipient"]) or self.db.get_worker_by_name(run_id, member["recipient"])
+                    if w is not None:
+                        self._emit("worker_updated", {"run_id": run_id, "worker": w}, run_id=run_id)
+            self._emit("workflow_updated", {"run_id": run_id}, run_id=run_id)
         self._emit(
             "native_action_updated",
             {
@@ -3170,6 +5032,38 @@ class RpcDispatcher:
         post_note = args.get("post_board_note", False)
         if type(post_note) is not bool:
             raise ValueError("post_board_note must be a boolean")
+
+        if phase == "submit":
+            # In git_clone workspaces, authors may edit files without committing before submit;
+            # auto-commit dirty tracked/untracked workspace files (excluding copied root env files)
+            # inside the isolated workspace branch so candidate artifact capture & merge see a clean HEAD.
+            pre_submit_step = self.workflow.get_step(step_id)
+            if pre_submit_step["run_id"] == run_id and pre_submit_step.get("workspace_id"):
+                ws_submit = self.db.get_workspace(pre_submit_step["workspace_id"])
+                if ws_submit is not None and ws_submit["mode"] == "git_clone":
+                    ws_dir = Path(ws_submit["path"])
+                    if ws_dir.is_dir() and (ws_dir / ".git").exists():
+                        st_proc = _run_git(ws_dir, "status", "--porcelain")
+                        if st_proc.returncode == 0 and st_proc.stdout.strip():
+                            tracked_env: set[str] = set()
+                            ls_env = _run_git(ws_dir, "ls-files", "--", *sorted(ENV_FILENAMES))
+                            if ls_env.returncode == 0:
+                                tracked_env = {ln.strip() for ln in ls_env.stdout.splitlines() if ln.strip()}
+                            _run_git(ws_dir, "add", "-A", check=True)
+                            for env_name in sorted(set(ENV_FILENAMES) - tracked_env):
+                                if (ws_dir / env_name).exists():
+                                    _run_git(ws_dir, "reset", "-q", "HEAD", "--", env_name)
+                            staged_proc = _run_git(ws_dir, "diff", "--cached", "--quiet")
+                            if staged_proc.returncode != 0:
+                                commit_msg = str(args.get("summary") or f"Submit {pre_submit_step['step_key']}").strip()
+                                _run_git(
+                                    ws_dir,
+                                    *self.workspace_mgr._git_identity_args(ws_dir),
+                                    "commit",
+                                    "-m",
+                                    commit_msg,
+                                    check=True,
+                                )
 
         board_pointer: dict[str, Any] | None = None
         with self.db.transaction() as conn:
@@ -3287,11 +5181,14 @@ class RpcDispatcher:
             full_msg = self.board.get_message(int(board_pointer["seq"]))
             if full_msg is not None:
                 self._emit("board_message", {"run_id": run_id, "message": full_msg}, run_id=run_id)
-        return {
+        author_out: dict[str, Any] = {
             "step": compact_step,
             "message": ack_msg,
             "board_pointer": board_pointer,
         }
+        if phase == "accept":
+            author_out["upstream_handoffs"] = self.workflow.upstream_handoffs_for_step(step)
+        return author_out
 
     def _handle_workflow_verifier_turn(self, args: dict[str, Any]) -> dict[str, Any]:
         """Atomic verifier macro: prepare or record phase (zero gate weakening)."""
@@ -3313,15 +5210,25 @@ class RpcDispatcher:
             if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
                 raise ValueError("max_parallel must be a positive integer")
             resolved_commands: list[dict[str, Any]] | None = None
+            is_repro_only = False
             if verification_commands is not None:
-                if not isinstance(verification_commands, list):
-                    raise ValueError("commands must be nonempty")
+                if not isinstance(verification_commands, list) or not verification_commands:
+                    raise ValueError(
+                        "Invalid verification_commands in prepare stage: expected a non-empty list of command objects"
+                    )
                 profile_keys = ENV_PROFILES[env_profile]
                 resolved_commands = []
-                for cmd in verification_commands:
+                for idx_cmd, cmd in enumerate(verification_commands):
                     if not isinstance(cmd, dict):
-                        resolved_commands.append(cmd)
-                        continue
+                        raise ValueError(
+                            f"Invalid verification_commands[{idx_cmd}] in prepare stage: expected a command object"
+                        )
+                    raw_cwd = cmd.get("cwd")
+                    if not isinstance(raw_cwd, str) or not raw_cwd.strip() or not Path(raw_cwd).is_absolute():
+                        raise ValueError(
+                            f"Invalid verification_commands[{idx_cmd}].cwd in prepare stage: "
+                            f"got {raw_cwd!r}, expected an absolute directory path"
+                        )
                     cmd_copy = dict(cmd)
                     if profile_keys:
                         raw_keys = cmd_copy.get("env_keys")
@@ -3330,6 +5237,9 @@ class RpcDispatcher:
                         if isinstance(raw_keys, list):
                             cmd_copy["env_keys"] = list(dict.fromkeys([*raw_keys, *profile_keys]))
                     resolved_commands.append(cmd_copy)
+                is_repro_only = bool(resolved_commands) and all(
+                    c.get("expectation") == "fail_before_fix" for c in resolved_commands
+                )
 
             # Phase 1: read-only precheck + off-lock content capture/hash + manifest write.
             step_snap = self.workflow.get_step(step_id)
@@ -3345,10 +5255,15 @@ class RpcDispatcher:
             )
             if verifier != step_snap["verifier"]:
                 raise WorkflowConflictError("Only the bound independent verifier may execute workflow_verifier_turn")
-            if scope not in {"candidate", "integrated"} or step_snap["state"] != f"{scope}_review":
+            allowed_prepare_states = (
+                {"dispatched", "implementing", "candidate_review", "rework"}
+                if (is_repro_only and scope == "candidate")
+                else {f"{scope}_review"}
+            )
+            if scope not in {"candidate", "integrated"} or step_snap["state"] not in allowed_prepare_states:
                 raise WorkflowConflictError(f"Cannot prepare {scope} verification from {step_snap['state']}")
             self.workflow._packet(step_snap)
-            self.workflow._bindings(step_snap)
+            self.workflow._bindings(step_snap, allow_lazy_verifier=is_repro_only)
             paths_arg = self.workflow.default_capture_paths(step_snap, scope, paths_arg)
 
             explicit_mid = args.get("message_id")
@@ -3411,7 +5326,12 @@ class RpcDispatcher:
                     if max_parallel is not None:
                         manifest["max_parallel"] = max_parallel
                     validate_manifest(manifest)
-                    if {criterion for cmd in resolved_commands for criterion in cmd["criteria"]} != set(step_snap["criteria"]):
+                    covered_criteria = {criterion for cmd in resolved_commands for criterion in cmd["criteria"]}
+                    if is_repro_only:
+                        if not covered_criteria <= set(step_snap["criteria"]):
+                            raise ValueError("verification_commands criteria must belong to the step criteria")
+                        descriptor["repro_baseline_only"] = True
+                    elif covered_criteria != set(step_snap["criteria"]):
                         raise ValueError("verification_commands must cover exactly the step criteria")
                     manifest_path.parent.mkdir(parents=True, exist_ok=True)
                     with manifest_path.open("x", encoding="utf-8") as stream:
@@ -3449,33 +5369,34 @@ class RpcDispatcher:
                     ):
                         raise WorkflowConflictError("Workflow step changed during artifact capture; retry prepare")
                     self.workflow._packet(step)
-                    self.workflow._bindings(step)
+                    self.workflow._bindings(step, allow_lazy_verifier=is_repro_only)
 
-                    message_id = explicit_mid
-                    if not message_id:
-                        rows = conn.execute(
-                            "SELECT id FROM inbox_messages WHERE run_id=? AND step_id=? AND recipient=? AND kind='review' AND status IN ('pending','accepted') ORDER BY board_seq DESC LIMIT 1",
-                            (run_id, step_id, verifier),
-                        ).fetchall()
-                        if rows:
-                            message_id = rows[0]["id"]
-                    if message_id:
-                        clean_mid = str(message_id).strip()
-                        msg = self.inbox.get(clean_mid)
-                        if msg["run_id"] != run_id or (msg["step_id"] is not None and msg["step_id"] != step_id):
-                            raise WorkflowConflictError("Inbox message does not match run_id/step_id")
-                        if msg["status"] == "pending":
-                            ack_msg_out = self.inbox.ack(clean_mid, verifier, "accepted", f"verifier_turn prepare {step['step_key']}")
-                        else:
-                            ack_msg_out = msg
-                        resolved_message_id = clean_mid
+                    if step["state"] == f"{scope}_review":
+                        message_id = explicit_mid
+                        if not message_id:
+                            rows = conn.execute(
+                                "SELECT id FROM inbox_messages WHERE run_id=? AND step_id=? AND recipient=? AND kind='review' AND status IN ('pending','accepted') ORDER BY board_seq DESC LIMIT 1",
+                                (run_id, step_id, verifier),
+                            ).fetchall()
+                            if rows:
+                                message_id = rows[0]["id"]
+                        if message_id:
+                            clean_mid = str(message_id).strip()
+                            msg = self.inbox.get(clean_mid)
+                            if msg["run_id"] != run_id or (msg["step_id"] is not None and msg["step_id"] != step_id):
+                                raise WorkflowConflictError("Inbox message does not match run_id/step_id")
+                            if msg["status"] == "pending":
+                                ack_msg_out = self.inbox.ack(clean_mid, verifier, "accepted", f"verifier_turn prepare {step['step_key']}")
+                            else:
+                                ack_msg_out = msg
+                            resolved_message_id = clean_mid
 
-                    worker = self.db.get_worker_by_name(run_id, verifier)
-                    if worker is not None:
-                        self.db.update_worker_heartbeat(
-                            run_id=run_id, worker_name=verifier,
-                            status="working", heartbeat_at=time.time(),
-                        )
+                        worker = self.db.get_worker_by_name(run_id, verifier)
+                        if worker is not None:
+                            self.db.update_worker_heartbeat(
+                                run_id=run_id, worker_name=verifier,
+                                status="working", heartbeat_at=time.time(),
+                            )
 
                     self.workflow._insert_artifact(conn, identity, step, scope, descriptor)
                     raw_artifact = self.workflow._artifact(identity)
@@ -3494,7 +5415,7 @@ class RpcDispatcher:
             verify_argv_template: list[str] | None = None
             verify_hint: str | None = None
             if manifest_path:
-                suggested_out = str((self.db.db_path.parent / "verification-receipts" / artifact["id"]).resolve())
+                suggested_out = str((self.db.settings.data_dir / "verification-receipts" / artifact["id"]).resolve())
                 exe_or_name = verify_exe or "tri-orchestrator-verify"
                 hb_url = (
                     f"{self.db.settings.base_url}/api/runs/"
@@ -3513,6 +5434,33 @@ class RpcDispatcher:
             artifact["verify_command_hint"] = verify_hint
             artifact["cli_executables"] = cli_exes
 
+            challenge_prep: dict[str, Any] | None = None
+            if not is_repro_only and scope == "candidate":
+                from orchestrator.challenge_runner import prepare_challenge_turn, should_prepare_challenge
+                step_complexity = step_snap["checkpoint"].get("complexity", "normal")
+                if should_prepare_challenge(run_snap["mode"], step_complexity):
+                    challenge_prep = prepare_challenge_turn(
+                        state_dir=self.db.settings.data_dir,
+                        target_dir=root,
+                        artifact_id=artifact["id"],
+                        criteria=step_snap["criteria"],
+                        run_id=run_id,
+                        step_id=step_id,
+                        packet_version=step_snap["packet_version"],
+                        attempt=step_snap["attempt"],
+                        contract_revision=step_snap["contract_revision"],
+                        mode=run_snap["mode"],
+                        complexity=step_complexity,
+                        scoped_paths=raw_artifact["descriptor"].get("paths"),
+                        artifact_descriptor=raw_artifact["descriptor"],
+                        challenge_executable=cli_exes.get("challenge"),
+                    )
+            if challenge_prep is not None:
+                artifact["challenge_manifest_path"] = challenge_prep["challenge_manifest_path"]
+                artifact["challenge_report_file"] = challenge_prep["challenge_report_path"]
+                artifact["challenge_argv_template"] = challenge_prep["challenge_argv_template"]
+                artifact["challenge_command_hint"] = challenge_prep["challenge_command_hint"]
+
             refreshed = self._sync_run_agent_models(run_id)
             updated_worker = refreshed.get(verifier) or self.db.get_worker_by_name(run_id, verifier)
             if updated_worker is not None:
@@ -3521,7 +5469,7 @@ class RpcDispatcher:
                 self._emit("inbox_updated", {"run_id": run_id, "message": ack_msg_out}, run_id=run_id)
             self._emit("workflow_updated", {"run_id": run_id, "artifact": artifact}, run_id=run_id)
 
-            return {
+            prep_out: dict[str, Any] = {
                 "artifact": artifact,
                 "verify_executable": verify_exe,
                 "verify_argv_template": verify_argv_template,
@@ -3529,12 +5477,45 @@ class RpcDispatcher:
                 "cli_executables": cli_exes,
                 "message_id": resolved_message_id,
             }
+            if challenge_prep is not None:
+                prep_out.update({
+                    "challenge_executable": challenge_prep["challenge_executable"],
+                    "challenge_manifest_path": challenge_prep["challenge_manifest_path"],
+                    "challenge_report_file": challenge_prep["challenge_report_path"],
+                    "challenge_report_path": challenge_prep["challenge_report_path"],
+                    "challenge_argv_template": challenge_prep["challenge_argv_template"],
+                    "challenge_command_hint": challenge_prep["challenge_command_hint"],
+                })
+            return prep_out
 
         # phase == "record"
+        repro_receipt_arg = _clean_opt_str(args.get("repro_baseline_receipt"))
+        raw_verdict = _clean_opt_str(args.get("verdict"))
+        raw_artifact_id = _clean_opt_str(args.get("artifact_id"))
+        receipt_files = args.get("receipt_files")
+
+        # Standalone Red-to-Green repro baseline recording (when verdict is omitted).
+        if raw_verdict is None:
+            if repro_receipt_arg is not None:
+                baseline = self.workflow.record_repro_baseline(
+                    step_id, repro_receipt_arg, artifact_id=raw_artifact_id
+                )
+                step_out = _strip_step_manifests(self.workflow.get_step(step_id))
+                self._emit("workflow_updated", {"run_id": run_id, "step": step_out}, run_id=run_id)
+                return {"repro_baseline": baseline, "step": step_out}
+            if raw_artifact_id and isinstance(receipt_files, list) and receipt_files:
+                cand_art = self.workflow._artifact(raw_artifact_id)
+                if cand_art["descriptor"].get("repro_baseline_only"):
+                    baseline = self.workflow.record_repro_baseline(
+                        step_id, str(receipt_files[0]), artifact_id=raw_artifact_id
+                    )
+                    step_out = _strip_step_manifests(self.workflow.get_step(step_id))
+                    self._emit("workflow_updated", {"run_id": run_id, "step": step_out}, run_id=run_id)
+                    return {"repro_baseline": baseline, "step": step_out}
+
         artifact_id = self._require_str(args, "artifact_id").strip()
         verdict = self._require_str(args, "verdict").strip()
-        evidence_files = args.get("evidence_files", [])
-        receipt_files = args.get("receipt_files")
+        evidence_files = list(args.get("evidence_files") or [])
         key = args.get("key")
 
         board_pointer: dict[str, Any] | None = None
@@ -3543,9 +5524,43 @@ class RpcDispatcher:
         step_snap = self.workflow.get_step(step_id)
         if step_snap["run_id"] != run_id:
             raise WorkflowConflictError("Step does not belong to run_id")
+        # Strict P1-1 pre-write check on criteria_results before touching inbox/challenge/DB state.
+        if args.get("criteria_results") is not None:
+            self.workflow.validate_criteria_results_payload(args["criteria_results"], step_snap["criteria"])
+
         artifact_snap = self.workflow._artifact(artifact_id)
         if artifact_snap["step_id"] != step_id:
             raise WorkflowConflictError("Verification artifact belongs to another delivery")
+
+        recorded_repro: dict[str, Any] | None = None
+        if repro_receipt_arg is not None:
+            recorded_repro = self.workflow.record_repro_baseline(step_id, repro_receipt_arg)
+            step_snap = self.workflow.get_step(step_id)
+        elif isinstance(receipt_files, list) and receipt_files:
+            from orchestrator.verify_runner import has_fail_before_fix_commands
+            vm_snap = artifact_snap["descriptor"].get("verification_manifest")
+            if artifact_snap["descriptor"].get("repro_baseline_only") or (
+                isinstance(vm_snap, dict) and has_fail_before_fix_commands(vm_snap)
+            ):
+                recorded_repro = self.workflow.record_repro_baseline(
+                    step_id, str(receipt_files[0]), artifact_id=artifact_id
+                )
+                step_snap = self.workflow.get_step(step_id)
+
+        challenge_report_arg = _clean_opt_str(args.get("challenge_report_file"))
+        validated_challenge: dict[str, Any] | None = None
+        if challenge_report_arg is not None:
+            validated_challenge = self.workflow.ingest_challenge_report(
+                step_id,
+                artifact_id,
+                challenge_report_arg,
+                challenge_evidence=args.get("challenge_evidence"),
+            )
+            for ev_p in validated_challenge["evidence_files"]:
+                if ev_p not in evidence_files:
+                    evidence_files.append(ev_p)
+            step_snap = self.workflow.get_step(step_id)
+
         descriptor = artifact_snap["descriptor"]
         roots = []
         if (descriptor["mode"] == "snapshot" and descriptor["paths"] is None
@@ -3586,13 +5601,16 @@ class RpcDispatcher:
                     self.inbox.ack(clean_mid, verifier_name, "accepted", f"verifier_turn record {step['step_key']}")
                 resolved_message_id = clean_mid
 
-            # Auto-record Boost candidate challenge for this exact attempt/artifact if missing or stale.
+            # Auto-record Boost candidate challenge for legacy callers when challenge_report_file was not used.
             existing_ch = step["checkpoint"].get("challenge")
             needs_challenge = (
-                not isinstance(existing_ch, dict)
-                or existing_ch.get("agent_id") != step["verifier_agent_id"]
-                or existing_ch.get("artifact_id") != artifact_id
-                or any(existing_ch.get(k) != step[k] for k in ("packet_version", "attempt", "contract_revision"))
+                validated_challenge is None
+                and (
+                    not isinstance(existing_ch, dict)
+                    or existing_ch.get("agent_id") != step["verifier_agent_id"]
+                    or existing_ch.get("artifact_id") != artifact_id
+                    or any(existing_ch.get(k) != step[k] for k in ("packet_version", "attempt", "contract_revision"))
+                )
             )
             if run["mode"] == "boost" and artifact["scope"] == "candidate" and needs_challenge:
                 challenge_evidence = str(
@@ -3616,6 +5634,14 @@ class RpcDispatcher:
             if not key or not str(key).strip():
                 key = f"{step_id}:{artifact_id}:{step['attempt']}:{verdict}:{step['contract_revision']}"
 
+            dismissal_reasons = args.get("dismissal_reasons")
+            if dismissal_reasons is None and args.get("dismissed_finding_ids"):
+                dismissal_reasons = (
+                    _clean_opt_str(args.get("challenge_evidence"))
+                    or _clean_opt_str(args.get("body_md"))
+                    or _clean_opt_str(args.get("summary"))
+                )
+
             record = gate.record(
                 step_id=step_id,
                 artifact_id=artifact_id,
@@ -3628,6 +5654,7 @@ class RpcDispatcher:
                 review_dimensions=args.get("review_dimensions"),
                 resolved_finding_ids=args.get("resolved_finding_ids"),
                 dismissed_finding_ids=args.get("dismissed_finding_ids"),
+                dismissal_reasons=dismissal_reasons,
             )
 
             if resolved_message_id:
@@ -3680,13 +5707,22 @@ class RpcDispatcher:
             if full_msg is not None:
                 self._emit("board_message", {"run_id": run_id, "message": full_msg}, run_id=run_id)
         self._emit("workflow_updated", {"run_id": run_id, "step": compact_step, "verification": record}, run_id=run_id)
-        return {
+        rec_out: dict[str, Any] = {
             "verification": record,
             "step": compact_step,
             "message": ack_msg_final,
             "message_id": resolved_message_id,
             "board_pointer": board_pointer,
         }
+        if recorded_repro is not None:
+            rec_out["repro_baseline"] = recorded_repro
+        if validated_challenge is not None:
+            rec_out["challenge_summary"] = {
+                "report_sha256": validated_challenge["report_sha256"],
+                "blocking_count": len(validated_challenge["blocking_findings"]),
+                "advisory_count": len(validated_challenge["advisory_findings"]),
+            }
+        return rec_out
 
     @snapshot_readers()
     def _handle_workflow_closeout_run(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -3726,8 +5762,10 @@ class RpcDispatcher:
                 stale_steps.append(step)
 
         for step in steps_by_id.values():
+            if is_superseded_step(step):
+                continue
             if step["state"] == "done":
-                if final_required and not is_integration_step(step):
+                if final_required and not is_integration_step(step) and not step["checkpoint"].get("stale") and not self.workflow._upstream_contract_drift(step):
                     continue
                 _integrated_gate(step)
             elif (step["state"] == "integrated_review" or
@@ -3761,8 +5799,12 @@ class RpcDispatcher:
             # Read-only precheck (no write transaction): name every stale step, its drift and the exact recovery.
             raise StaleVerificationEvidence(stale_evidence_message(entries))
 
-        covered = {criterion for step in steps_by_id.values() if not is_integration_step(step)
-                   for criterion in step["criteria"]}
+        covered = {
+            criterion
+            for step in steps_by_id.values()
+            if not is_integration_step(step) and not is_superseded_step(step)
+            for criterion in step["criteria"]
+        }
         if covered != set(packet["acceptance_criteria"]):
             raise WorkflowConflictError("Workflow steps do not cover all frozen acceptance criteria")
 
@@ -4319,9 +6361,10 @@ class RpcDispatcher:
         pkt = status_compact.get("latest_task_packet")
         pkt_ver = pkt["version"] if pkt else 0
         wf = status_compact["workflow"]
+        active_wf_steps = [s for s in wf["steps"] if not is_superseded_step(s)]
         unfinished = [
             f"{s['step_key']}:{s['state']}(a{s['attempt']})"
-            for s in wf["steps"]
+            for s in active_wf_steps
             if s["state"] != "done"
         ]
         native = status_compact["native_actions"]
@@ -4336,12 +6379,12 @@ class RpcDispatcher:
 
         readiness = status_compact.get("plan_readiness") or {}
         uncovered_criteria = list(readiness.get("uncovered_criteria") or [])
-        all_steps_done = bool(wf["steps"]) and all(s["state"] == "done" for s in wf["steps"])
+        all_steps_done = bool(active_wf_steps) and all(s["state"] == "done" for s in active_wf_steps)
         native_failures = [item for item in progress["blockers"] if item["kind"] == "native_failure"]
         closeout_due = all_steps_done and not uncovered_criteria and not native_failures and run["status"] == "active"
         # run_final: once every step is accepted, one independent whole-tree review must be requested.
         final_required = final_integration_required(run, wf["steps"])
-        member_steps = [s for s in wf["steps"] if not is_integration_step(s)]
+        member_steps = [s for s in active_wf_steps if not is_integration_step(s)]
         # Rehash once every step is done or only awaits completion: a later merge can leave a recorded
         # integrated PASS stale (closeout would 409 even though the step still reads "PASS, awaiting complete").
         # The monitor bounds the rehash by the hook budget; "pending" keeps the closeout reminder, whose
@@ -4537,7 +6580,7 @@ class RpcDispatcher:
                     "verifier_task_name=...)，由其 workflow_verifier_turn(scope=\"integrated\") 覆盖全部验收标准，"
                     "PASS 后 workflow_closeout_run"
                 )
-            for step_info in wf["steps"]:
+            for step_info in active_wf_steps:
                 st_id = step_info["id"]
                 state = step_info["state"]
                 if st_id in stale_ids:
@@ -4729,9 +6772,10 @@ class RpcDispatcher:
     @staticmethod
     def _closeout_ready(steps: list[dict[str, Any]], uncovered: list[Any], run: dict[str, Any]) -> bool:
         """Every step done or only awaiting completion, every criterion covered, run active (stale-scan gate)."""
+        active_steps = [s for s in steps if not is_superseded_step(s)]
         return (
-            bool(steps)
-            and all(s["state"] in {"done", "integrated_review"} for s in steps)
+            bool(active_steps)
+            and all(s["state"] in {"done", "integrated_review"} for s in active_steps)
             and not uncovered
             and run["status"] == "active"
         )
@@ -4760,11 +6804,15 @@ class RpcDispatcher:
         steps = []
         for s in status["workflow"]["steps"]:
             cp = s.get("checkpoint")
+            if isinstance(cp, dict):
+                cp_view = {k: cp[k] for k in hook_keys if k in cp}
+                if "findings" in cp_view and isinstance(cp_view["findings"], list):
+                    cp_view["findings"] = [_compact_finding_item(f) for f in cp_view["findings"]]
+            else:
+                cp_view = cp
             steps.append({
                 **{k: s.get(k) for k in step_fields},
-                "checkpoint": (
-                    {k: cp[k] for k in hook_keys if k in cp} if isinstance(cp, dict) else cp
-                ),
+                "checkpoint": cp_view,
             })
         native = status["native_actions"]
         progress = dict(status["progress_status"])

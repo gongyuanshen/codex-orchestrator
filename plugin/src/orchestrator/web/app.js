@@ -71,6 +71,16 @@
     }
   }
 
+  function effectiveRunMode(runObj = state.run) {
+    return String(runObj?.mode || PAGE_MODE || 'swarm').toLowerCase();
+  }
+
+  function defaultGraphViewForMode(mode) {
+    const key = String(mode || PAGE_MODE || 'swarm').toLowerCase();
+    if (key === 'teamwork' || key === 'boost') return 'tasks';
+    return 'hive';
+  }
+
   const RUN_STATUS_LABELS = {
     active: '进行中',
     completed: '已完成',
@@ -129,6 +139,8 @@
 
   const TP_STATUS_LABELS = {
     active: '已冻结',
+    frozen: '已冻结',
+    draft_review: '待确认（规划门）',
     archived: '已归档',
     superseded: '已更新',
     draft: '草稿',
@@ -200,6 +212,9 @@
     selectedRunId: null,
     run: null,
     taskPacket: null,
+    boostEvidence: null,
+    packetContracts: null,
+    waveHandoffs: null,
     workflow: null,
     inbox: null,
     nativeActions: null,
@@ -232,6 +247,7 @@
     autoScroll: true,
 
     selectedWorkerId: null,
+    selectedWorkspaceId: null,
     diffByWorkspace: new Map(),
     diffRequests: new Map(),
     diffOpenFilesByWorkspace: new Map(),
@@ -261,7 +277,8 @@
     graphShowHelpers: !(PAGE_MODE === 'boost' || PAGE_MODE === 'teamwork' || PAGE_MODE === 'swarm'),
     graphSelectedNode: null,
     graphHoverNode: null,
-    swarmGraphView: 'hive',
+    swarmGraphView: defaultGraphViewForMode(PAGE_MODE),
+    swarmGraphViewUserSet: false,
     swarmStepId: null,
 
     storageModalOpen: false,
@@ -1956,6 +1973,9 @@
     }
     state.run = null;
     state.taskPacket = null;
+    state.boostEvidence = null;
+    state.packetContracts = null;
+    state.waveHandoffs = null;
     state.workflow = null;
     state.inbox = null;
     state.nativeActions = null;
@@ -1986,9 +2006,11 @@
     state.sessionTurns = [];
     state.channels = new Set(['main', 'human']);
     state.selectedWorkerId = null;
+    state.selectedWorkspaceId = null;
     state.graphStep = null;
     state.graphSelectedNode = null;
-    state.swarmGraphView = 'hive';
+    state.swarmGraphView = defaultGraphViewForMode(PAGE_MODE);
+    state.swarmGraphViewUserSet = false;
     state.swarmStepId = null;
     if (isSwarmDashboard()) {
       state.activeChannel = 'all';
@@ -2142,16 +2164,32 @@
         };
       }
     }
+    const wasReady = state.loadState === 'ready';
+    const prevMode = state.run?.mode;
     state.run = run;
     if (run?.id && state.humanDraftRunId === null) {
       state.humanDraftRunId = String(run.id);
     }
-    if (isSwarmDashboard() && state.loadState !== 'ready') state.graphExpandAll = false;
+    if (isSwarmDashboard() && !wasReady) state.graphExpandAll = false;
+    const prevBaseMode = String(prevMode || PAGE_MODE || 'swarm').toLowerCase();
+    if (
+      run?.mode &&
+      !state.swarmGraphViewUserSet &&
+      state.swarmGraphView === defaultGraphViewForMode(prevBaseMode)
+    ) {
+      state.swarmGraphView = defaultGraphViewForMode(run.mode);
+    }
+    if (String(run?.mode || PAGE_MODE || '').toLowerCase() === 'boost') {
+      state.activeChannel = 'all';
+    }
     if (run?.session_id) {
       state.selectedSessionId = run.session_id;
     }
     state.sessionTurns = snap.session_turns ?? [];
     state.workflow = snap.workflow ?? null;
+    state.boostEvidence = snap.boost_evidence && typeof snap.boost_evidence === 'object' ? snap.boost_evidence : null;
+    state.packetContracts = snap.packet_contracts && typeof snap.packet_contracts === 'object' ? snap.packet_contracts : null;
+    state.waveHandoffs = snap.wave_handoffs && typeof snap.wave_handoffs === 'object' ? snap.wave_handoffs : null;
     state.inbox = snap.inbox ?? null;
     state.nativeActions = snap.native_actions ?? null;
     state.humanMessageStates = snap.human_message_states && typeof snap.human_message_states === 'object'
@@ -4403,7 +4441,11 @@
 
     const version = tp.version ? `v${tp.version}` : 'v1';
     const status = String(tp.status || 'active').toLowerCase();
-    const statusTone = status === 'active' ? 'tint-success' : 'tint-muted';
+    const statusTone = (status === 'active' || status === 'frozen')
+      ? 'tint-success'
+      : status === 'draft_review'
+        ? 'tint-warning'
+        : 'tint-muted';
 
     el.taskPacketHeading.textContent = tp.title ? `任务包 · ${tp.title}` : '任务包';
     el.taskPacketMeta.innerHTML = `
@@ -4421,6 +4463,7 @@
 
     const ownershipHtml = renderFileOwnershipMatrix(ownership);
     const criteriaHtml = renderAcceptanceCriteria(criteria);
+    const tpContractsHtml = renderTaskPacketStructuredContracts(tp);
 
     el.taskPacketBody.innerHTML = `
       <div class="tp-two-col">
@@ -4436,6 +4479,193 @@
       <div>
         <div class="tp-field-label">文件所有权矩阵</div>
         ${ownershipHtml}
+      </div>
+      ${tpContractsHtml}
+    `;
+  }
+
+  function normalizeStringList(raw) {
+    const parsed = safeJsonParse(raw, raw);
+    if (!parsed) return [];
+    if (Array.isArray(parsed)) {
+      return parsed
+        .map((item) => {
+          if (typeof item === 'string') return item.trim();
+          if (item && typeof item === 'object') {
+            return String(item.text || item.decision || item.title || item.path || item.summary || JSON.stringify(item)).trim();
+          }
+          return String(item || '').trim();
+        })
+        .filter(Boolean);
+    }
+    if (typeof parsed === 'string') {
+      const s = parsed.trim();
+      return s ? [s] : [];
+    }
+    return [];
+  }
+
+  function normalizeInterfaceContractsList(raw) {
+    const parsed = safeJsonParse(raw, raw);
+    const items = [];
+    if (Array.isArray(parsed)) {
+      parsed.forEach((entry, idx) => {
+        if (typeof entry === 'string' && entry.trim()) {
+          items.push({
+            name: `contract_${idx + 1}`,
+            signature: entry.trim(),
+            producerStep: '',
+            consumerSteps: [],
+            contractPaths: [],
+            upstreamMergeReady: false,
+            contractDigests: [],
+          });
+        } else if (entry && typeof entry === 'object') {
+          const producer = String(
+            entry.producer_step_key || entry.producer_step || entry.provider_step || entry.from_step || entry.owner_step || entry.producer || entry.provider || ''
+          ).trim();
+          const consumersRaw = entry.consumer_step_keys ?? entry.consumer_steps ?? entry.consumers ?? entry.to_steps ?? entry.target_steps ?? entry.consumer_step_key ?? entry.consumer_step ?? entry.consumer;
+          const consumerSteps = Array.isArray(consumersRaw)
+            ? consumersRaw.map((c) => String(c || '').trim()).filter(Boolean)
+            : (typeof consumersRaw === 'string' && consumersRaw.trim() ? [consumersRaw.trim()] : []);
+          const pathsRaw = entry.contract_files ?? entry.contract_paths ?? entry.paths ?? entry.files ?? entry.contract_file ?? entry.path ?? entry.file;
+          const contractPaths = Array.isArray(pathsRaw)
+            ? pathsRaw.map((p) => String(p || '').trim()).filter(Boolean)
+            : (typeof pathsRaw === 'string' && pathsRaw.trim() ? [pathsRaw.trim()] : []);
+          let digests = [];
+          if (Array.isArray(entry.contract_digests) && entry.contract_digests.length > 0) {
+            digests = entry.contract_digests;
+          } else if (entry.contract_file_digests && typeof entry.contract_file_digests === 'object') {
+            digests = Object.entries(entry.contract_file_digests).map(([p, s]) => ({ path: String(p), sha256: String(s || '') }));
+          } else if (entry.sha256 || entry.digest) {
+            digests = [{ path: contractPaths[0] || '', sha256: String(entry.sha256 || entry.digest) }];
+          }
+          const explicitMergeReady = typeof entry.upstream_merged_ready === 'boolean'
+            ? entry.upstream_merged_ready
+            : (typeof entry.upstream_merge_ready === 'boolean'
+                ? entry.upstream_merge_ready
+                : (typeof entry.merge_ready === 'boolean' ? entry.merge_ready : null));
+          items.push({
+            name: String(entry.title || entry.name || entry.interface || entry.id || entry.contract_id || entry.symbol || `contract_${idx + 1}`).trim(),
+            signature: String(entry.signature || entry.schema || entry.spec || entry.summary || entry.description || entry.title || entry.name || '').trim(),
+            producerStep: producer,
+            consumerSteps,
+            contractPaths,
+            upstreamMergeReady: explicitMergeReady,
+            upstreamStepState: String(entry.producer_state || entry.upstream_step_state || ''),
+            contractDigests: digests,
+          });
+        }
+      });
+    } else if (parsed && typeof parsed === 'object') {
+      for (const [k, val] of Object.entries(parsed)) {
+        if (typeof val === 'string') {
+          items.push({
+            name: String(k),
+            signature: val.trim(),
+            producerStep: '',
+            consumerSteps: [],
+            contractPaths: [],
+            upstreamMergeReady: false,
+            contractDigests: [],
+          });
+        } else if (val && typeof val === 'object') {
+          items.push(...normalizeInterfaceContractsList([{ name: k, ...val }]));
+        }
+      }
+    }
+    return items;
+  }
+
+  function renderTaskPacketStructuredContracts(tp) {
+    if (!tp) return '';
+    const verKey = tp.version != null ? String(tp.version) : '';
+    const snapEntry = (verKey && state.packetContracts?.by_version?.[verKey]) || state.packetContracts || null;
+    const runMeta = safeJsonParse(state.run?.metadata ?? state.run?.metadata_json, {}) || {};
+    const rawMetaContracts = runMeta.packet_contracts && typeof runMeta.packet_contracts === 'object'
+      ? (verKey && runMeta.packet_contracts.by_version?.[verKey] ? runMeta.packet_contracts.by_version[verKey] : runMeta.packet_contracts)
+      : null;
+
+    const lockedDecisions = normalizeStringList(
+      snapEntry?.locked_decisions ?? tp.locked_decisions ?? tp.locked_decisions_json ?? rawMetaContracts?.locked_decisions
+    );
+    const nonGoals = normalizeStringList(
+      snapEntry?.non_goals ?? tp.non_goals ?? tp.non_goals_json ?? rawMetaContracts?.non_goals
+    );
+    const sharedReadonlyPaths = normalizeStringList(
+      snapEntry?.shared_readonly_paths ?? tp.shared_readonly_paths ?? tp.shared_readonly_paths_json ?? rawMetaContracts?.shared_readonly_paths
+    );
+    const interfaceContracts = normalizeInterfaceContractsList(
+      snapEntry?.interface_contracts ?? tp.interface_contracts ?? tp.interface_contracts_json ?? rawMetaContracts?.interface_contracts
+    );
+
+    if (!lockedDecisions.length && !nonGoals.length && !sharedReadonlyPaths.length && !interfaceContracts.length) {
+      return '';
+    }
+
+    const violations = Array.isArray(snapEntry?.readonly_violations) ? snapEntry.readonly_violations : [];
+    const roBadge = sharedReadonlyPaths.length
+      ? (violations.length > 0
+          ? `<span class="pill-badge tint-danger tabular">只读越界 ${violations.length}</span>`
+          : '<span class="pill-badge tint-success">零越界保护中</span>')
+      : '';
+
+    return `
+      <div class="tp-structured-contracts">
+        ${(lockedDecisions.length || nonGoals.length) ? `
+          <div class="tp-two-col">
+            <div>
+              <div class="tp-field-label">锁定架构决策（locked_decisions）</div>
+              ${lockedDecisions.length
+                ? `<ul class="criteria-list">${lockedDecisions.map((d) => `<li class="criteria-item"><span class="criteria-mark">✓</span><span>${escapeHtml(d)}</span></li>`).join('')}</ul>`
+                : '<div class="muted-caption">未登记锁定决策。</div>'}
+            </div>
+            <div>
+              <div class="tp-field-label">明确不做边界（non_goals）</div>
+              ${nonGoals.length
+                ? `<ul class="criteria-list">${nonGoals.map((n) => `<li class="criteria-item"><span class="criteria-mark criteria-mark-pending">⊘</span><span>${escapeHtml(n)}</span></li>`).join('')}</ul>`
+                : '<div class="muted-caption">未登记排除项。</div>'}
+            </div>
+          </div>
+        ` : ''}
+        ${sharedReadonlyPaths.length ? `
+          <div>
+            <div class="tp-field-label">共享只读保护路径（shared_readonly_paths） ${roBadge}</div>
+            <div class="ownership-paths">
+              ${sharedReadonlyPaths.map((p) => `<span class="path-chip">${escapeHtml(p)}</span>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+        ${interfaceContracts.length ? `
+          <div>
+            <div class="tp-field-label">跨模块接口契约（interface_contracts · ${interfaceContracts.length}）</div>
+            <div class="ag-table-scroll">
+              <table class="ag-focal-table">
+                <thead>
+                  <tr>
+                    <th>接口 / 契约签名</th>
+                    <th>提供方 → 消费方</th>
+                    <th>契约路径</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${interfaceContracts.map((ic) => {
+                    const route = [
+                      ic.producerStep || '上游',
+                      '→',
+                      ic.consumerSteps.length ? ic.consumerSteps.join(', ') : '下游消费方',
+                    ].join(' ');
+                    return `<tr>
+                      <td><strong class="mono">${escapeHtml(ic.name)}</strong>${ic.signature && ic.signature !== ic.name ? `<div class="muted-caption mono">${escapeHtml(ic.signature)}</div>` : ''}</td>
+                      <td class="mono">${escapeHtml(route)}</td>
+                      <td>${ic.contractPaths.length ? `<div class="ownership-paths">${ic.contractPaths.map((p) => `<span class="path-chip">${escapeHtml(p)}</span>`).join('')}</div>` : '<span class="muted-caption">—</span>'}</td>
+                    </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ` : ''}
       </div>
     `;
   }
@@ -5295,7 +5525,12 @@
   }
 
   function renderChannelTabsOnly() {
-    const focusedChannel = el.channelTabs.contains(document.activeElement) ? document.activeElement.getAttribute('data-channel') : null;
+    const isBoost = effectiveRunMode() === 'boost';
+    if (isBoost) {
+      state.activeChannel = 'all';
+    }
+    el.channelTabs?.classList?.toggle?.('hidden', isBoost);
+    const focusedChannel = !isBoost && el.channelTabs.contains(document.activeElement) ? document.activeElement.getAttribute('data-channel') : null;
     const ordered = getOrderedChannels();
     if (!ordered.includes(state.activeChannel)) {
       state.activeChannel = 'all';
@@ -5495,7 +5730,7 @@
       candidate_review: '候选验收', ready_to_merge: '候选通过，待合入',
       integrating: '合入中', integrated_review: '集成验收', rework: '待原作者返工',
       needs_decision: '待用户决策', reconciliation_required: '需要核对',
-      handoff: '等待交接确认', done: '已完成',
+      handoff: '等待交接确认', superseded: '已择优淘汰', done: '已完成',
     };
     return labels[value] || `未识别阶段：${value}`;
   }
@@ -5781,7 +6016,7 @@
       planned: '等待协调者派发', dispatched: '等待原作者开始', implementing: '等待原作者提交',
       candidate_review: '由验收者核对候选产物', ready_to_merge: '等待协调者合入', integrating: '等待合入',
       integrated_review: '候选通过不等于集成通过；等待集成门禁完成',
-      handoff: '等待交接确认', done: '已记录完成',
+      handoff: '等待交接确认', superseded: '竞速落选，已归档代码差异', done: '已记录完成',
     };
     return { label: labelWorkflowState(step.state), tone: step.state === 'done' ? 'tint-success' : 'tint-muted', next: next[step.state] };
   }
@@ -5910,6 +6145,21 @@
           groups.coordinator.push(`<li><strong>文件归属冲突</strong> · ${conflicts.length} 处
             <p class="swarm-step-next">任务包文件所有权存在重叠，请在派发前调整所有权范围。</p></li>`);
         }
+        const mismatches = Array.isArray(state.planReadiness?.contract_mismatches) ? state.planReadiness.contract_mismatches : [];
+        const roMismatches = mismatches.filter((m) => String(m?.reason || '').includes('readonly'));
+        if (roMismatches.length > 0) {
+          groups.coordinator.push(`<li><strong>只读公共路径冲突</strong> · ${roMismatches.length} 处
+            <p class="swarm-step-next">作者归属路径与 shared_readonly_paths 存在重叠，请移除越界写入归属后再派发。</p></li>`);
+        }
+        const depMismatches = mismatches.filter((m) => m?.reason === 'unmet_interface_producer_dependency');
+        if (depMismatches.length > 0) {
+          groups.coordinator.push(`<li><strong>接口契约依赖未闭合</strong> · ${depMismatches.length} 处
+            <p class="swarm-step-next">消费方步骤未声明对接口提供方步骤的拓扑依赖，请补齐 dependencies 防止跨波次踩踏。</p></li>`);
+        }
+        if (String(state.taskPacket?.status || '').toLowerCase() === 'draft_review') {
+          groups.decision.push(`<li><strong>规划确认门待拍板（draft_review）</strong>
+            <p class="swarm-step-next">请审阅架构契约与文件归属矩阵，确认后由协调者冻结任务包（status="frozen"）放行波次派发。</p></li>`);
+        }
       }
     }
     if (ended && leftover.length > 2) {
@@ -5959,6 +6209,14 @@
     if (gate) return gate.state === 'done' ? '已通过' : labelWorkflowState(gate.state);
     if (run.workflow_version === 5 && run.metadata?.integration_gate === 'run_final') {
       if (!business.length) return '未建立计划';
+      if (
+        String(run.mode || '').toLowerCase() === 'boost' &&
+        business.length === 1 &&
+        business[0]?.workspace_id &&
+        business[0]?.checkpoint?.merge_equivalence?.single_workspace_equivalence_proof === true
+      ) {
+        return '单仓等树免终验';
+      }
       return business.length >= 2 || business.some((step) => step.workspace_id) ? '未启动' : '沿用单步门禁';
     }
     return run.workflow_version > 0 ? '按步骤验收（无独立最终集成）' : '未启用结构化门禁';
@@ -6080,7 +6338,9 @@
       pills.push(`<span class="ag-solo-badge tabular">本地修订边界 ${revCount}</span>`);
     }
     if (effectiveMode === 'boost' && step.kind !== 'integration') {
-      const hasChallenge = Boolean(step.checkpoint?.challenge);
+      const hasFanoutFindings = Array.isArray(step.checkpoint?.findings) &&
+        step.checkpoint.findings.some((f) => f && f.source === 'challenge_fanout_v1');
+      const hasChallenge = Boolean(step.checkpoint?.challenge) || hasFanoutFindings;
       const showPending = !hasChallenge && ['implementing', 'candidate_review', 'rework'].includes(step.state);
       if (hasChallenge) {
         pills.push('<span class="ag-challenge-pill is-pass">独立质询 · 已记录</span>');
@@ -6138,12 +6398,1035 @@
     </div>`;
   }
 
+  function formatDurationMs(rawMs) {
+    if (rawMs === null || rawMs === undefined || rawMs === '') return '—';
+    const ms = Number(rawMs);
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const sec = ms / 1000;
+    if (sec < 60) return `${sec.toFixed(sec < 10 ? 2 : 1)} s`;
+    const mins = Math.floor(sec / 60);
+    const rem = Math.round(sec % 60);
+    return `${mins}m ${rem}s`;
+  }
+
+  function resolveBoostEvidenceModel(run, steps) {
+    const snap = state.boostEvidence && typeof state.boostEvidence === 'object' ? state.boostEvidence : null;
+    const verifications = Array.isArray(state.workflow?.verifications) ? state.workflow.verifications : [];
+    const stepList = Array.isArray(steps) ? steps : [];
+
+    let reproBaselines = Array.isArray(snap?.repro_baselines)
+      ? snap.repro_baselines.map((item) => ({
+          ...item,
+          red_command_id: item.red_command_id || item.command_id || '',
+          red_receipt_ref: item.red_receipt_ref || item.red_receipt_file || item.red_sha256 || '',
+          green_passed: item.green_passed !== undefined ? Boolean(item.green_passed) : (item.status === 'green' || item.green_exit_code === 0),
+          green_verification_id: item.green_verification_id || item.green_receipt_file || '',
+        }))
+      : null;
+    const snapFindingsRaw = Array.isArray(snap?.findings)
+      ? snap.findings
+      : (Array.isArray(snap?.challenge_findings) ? snap.challenge_findings : null);
+    let findings = snapFindingsRaw
+      ? snapFindingsRaw.map((f) => ({
+          ...f,
+          slice: String(f.slice || f.slice_id || f.category || ''),
+          dismiss_reason: String(f.dismiss_reason || f.dismissal_reason || ''),
+        }))
+      : null;
+    let mergeEquivalence = Array.isArray(snap?.merge_equivalence)
+      ? snap.merge_equivalence
+      : (snap?.merge_equivalence && typeof snap.merge_equivalence === 'object' ? [snap.merge_equivalence] : null);
+
+    if (!reproBaselines) {
+      reproBaselines = [];
+      for (const step of stepList) {
+        const repro = step.checkpoint?.repro_baseline;
+        if (!repro || typeof repro !== 'object') continue;
+        const stepVers = verifications.filter((v) => String(v.step_id) === String(step.id));
+        const greenVer = [...stepVers].reverse().find((v) => Boolean(v.passed)) || stepVers.at(-1) || null;
+        const redExit = repro.red_exit_code ?? repro.exit_code ?? repro.before_exit_code ?? null;
+        const greenExit = repro.green_exit_code ?? repro.after_exit_code ?? (greenVer?.passed ? 0 : null);
+        reproBaselines.push({
+          step_id: step.id,
+          step_key: step.step_key || step.id,
+          step_state: step.state,
+          command: repro.command || repro.cmd || '',
+          red_command_id: repro.command_id || repro.red_command_id || '',
+          red_exit_code: redExit,
+          red_summary: repro.summary || repro.failure_summary || repro.red_summary || repro.stderr_excerpt || '',
+          red_receipt_ref: repro.receipt_ref || repro.red_receipt_ref || repro.verification_id || '',
+          green_passed: repro.green_passed !== undefined ? Boolean(repro.green_passed) : (Boolean(greenVer?.passed) || (greenExit === 0 && step.state === 'done')),
+          green_exit_code: greenExit,
+          green_command_id: repro.green_command_id || greenVer?.command_id || '',
+          green_verification_id: repro.green_verification_id || repro.green_receipt_ref || greenVer?.id || '',
+          green_summary: repro.green_summary || greenVer?.summary || '',
+        });
+      }
+    }
+
+    if (!findings) {
+      findings = [];
+      const sevRank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+      for (const step of stepList) {
+        const rawFindings = Array.isArray(step.checkpoint?.findings) ? step.checkpoint.findings : [];
+        const hasFanoutMeta = Boolean(
+          step.checkpoint?.challenge_fanout ||
+          step.checkpoint?.challenge?.source === 'challenge_fanout_v1' ||
+          rawFindings.some((f) => f && typeof f === 'object' && f.source === 'challenge_fanout_v1')
+        );
+        if (!hasFanoutMeta) continue;
+        rawFindings.forEach((f, idx) => {
+          if (!f || typeof f !== 'object') return;
+          const sev = String(f.severity || f.level || 'info').toLowerCase();
+          const normSev = Object.prototype.hasOwnProperty.call(sevRank, sev) ? sev : 'info';
+          let st = String(f.status || f.resolution_status || '').toLowerCase();
+          if (['resolved', 'fixed', 'closed'].includes(st) || f.resolved === true) st = 'resolved';
+          else if (['dismissed', 'rejected', 'wontfix', 'false_positive'].includes(st) || f.dismissed === true) st = 'dismissed';
+          else st = 'open';
+          findings.push({
+            id: String(f.id || f.finding_id || `${step.id}-f${idx + 1}`),
+            step_id: step.id,
+            step_key: step.step_key || step.id,
+            source: String(f.source || 'challenge_fanout_v1'),
+            slice: String(f.slice || f.category || f.dimension || ''),
+            severity: normSev,
+            status: st,
+            file: String(f.file || f.path || f.file_path || ''),
+            line: f.line ?? f.line_number ?? f.line_start ?? null,
+            line_end: f.line_end ?? null,
+            title: String(f.title || f.summary || f.message || f.description || ''),
+            counterexample: String(f.counterexample || f.counterexample_input || f.repro_input || f.input || ''),
+            dismiss_reason: String(f.dismiss_reason || f.resolution_note || f.note || ''),
+          });
+        });
+      }
+      findings.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+    }
+
+    if (!mergeEquivalence) {
+      mergeEquivalence = [];
+      for (const step of stepList) {
+        const eq = step.checkpoint?.merge_equivalence;
+        if (!eq || typeof eq !== 'object') continue;
+        const verified = eq.single_workspace_equivalence_proof !== undefined
+          ? Boolean(eq.single_workspace_equivalence_proof)
+          : (eq.eligible !== undefined ? Boolean(eq.eligible) : (eq.verified !== undefined ? Boolean(eq.verified) : true));
+        mergeEquivalence.push({
+          ...eq,
+          step_id: step.id,
+          step_key: step.step_key || step.id,
+          proof_kind: String(eq.kind || eq.proof_kind || eq.mode || 'single_workspace_equivalence_proof'),
+          verified,
+          single_workspace_equivalence_proof: verified,
+          baseline_sha: String(eq.baseline_sha || eq.base_commit || ''),
+          head_sha: String(eq.head_sha || eq.target_commit || eq.final_sha || eq.head_commit || ''),
+          tree_sha: String(eq.tree_sha || eq.merged_tree_sha256 || eq.merged_tree_sha || ''),
+          clean_worktree: eq.clean_worktree !== undefined ? Boolean(eq.clean_worktree) : true,
+          summary: String(eq.summary || eq.basis || eq.reason || ''),
+        });
+      }
+    }
+
+    let bakeoff = snap?.bakeoff && typeof snap.bakeoff === 'object'
+      ? {
+          ...snap.bakeoff,
+          candidates: (Array.isArray(snap.bakeoff.candidates) ? snap.bakeoff.candidates : []).map((c, idx) => ({
+            ...c,
+            label: String(c.label || c.variant || c.owner || `候选 ${idx === 0 ? 'A' : 'B'}`),
+            worker_name: String(c.worker_name || c.owner || ''),
+            step_state: String(c.step_state || c.state || ''),
+            is_winner: Boolean(c.is_winner ?? (c.outcome === 'winner')),
+            open_high_findings: Number(c.open_high_findings ?? c.high_findings_count ?? 0),
+            all_criteria_passed: Boolean(c.all_criteria_passed ?? (Number(c.total_criteria || 0) > 0 && Number(c.passed_criteria || 0) >= Number(c.total_criteria || 0))),
+            archive_source: String(c.archive_source || c.diff_archive?.source || ''),
+            diff_stats: c.diff_stats || (c.diff_archive ? {
+              total_files: c.diff_archive.total_files,
+              added_lines: c.diff_archive.added_lines,
+              deleted_lines: c.diff_archive.deleted_lines,
+            } : null),
+          })),
+        }
+      : null;
+    if (!bakeoff) {
+      const runMeta = safeJsonParse(run?.metadata ?? run?.metadata_json, {}) || {};
+      const rawBo = runMeta.boost_bakeoff && typeof runMeta.boost_bakeoff === 'object' ? runMeta.boost_bakeoff : null;
+      const runnerUpWs = state.workspaces.filter((ws) => {
+        const manifest = safeJsonParse(ws.snapshot_manifest ?? ws.snapshot_manifest_json, {});
+        const src = String(ws.diff_archive_source || manifest?.diff_archive?.source || '').toLowerCase();
+        return src === 'bakeoff_runner_up';
+      });
+      if (rawBo || runnerUpWs.length > 0) {
+        const rawCandidates = Array.isArray(rawBo?.candidates)
+          ? rawBo.candidates
+          : (rawBo?.candidates && typeof rawBo.candidates === 'object' ? Object.values(rawBo.candidates) : []);
+        const winnerStepId = String(rawBo?.winner_step_id || '');
+        const winnerCandidateId = String(rawBo?.winner_candidate_id || rawBo?.winner || '');
+        const winnerWsId = String(rawBo?.winner_workspace_id || '');
+        const candidates = rawCandidates.map((cand, idx) => {
+          const cObj = cand && typeof cand === 'object' ? cand : { label: String(cand) };
+          const cId = String(cObj.candidate_id || cObj.id || cObj.slot || `candidate_${idx === 0 ? 'a' : 'b'}`);
+          const cStepId = String(cObj.step_id || '');
+          const matchedStep = stepList.find((s) => String(s.id) === cStepId || (cObj.step_key && s.step_key === cObj.step_key)) || null;
+          const wsId = String(cObj.workspace_id || '');
+          const matchedWs = state.workspaces.find((w) => String(w.id) === wsId) || null;
+          const isWinner = Boolean(
+            cObj.winner === true ||
+            cObj.selected === true ||
+            (winnerCandidateId && cId === winnerCandidateId) ||
+            (winnerStepId && cStepId && cStepId === winnerStepId) ||
+            (winnerWsId && wsId && wsId === winnerWsId)
+          );
+          const stepVers = matchedStep ? verifications.filter((v) => String(v.step_id) === String(matchedStep.id)) : [];
+          const latestVer = stepVers.at(-1) || null;
+          const cResults = Array.isArray(latestVer?.criteria_results) ? latestVer.criteria_results : [];
+          const passedCrit = cObj.passed_criteria ?? (cResults.length ? cResults.filter((r) => String(r.status || '').toUpperCase() === 'PASS').length : (matchedStep?.state === 'done' ? (matchedStep.criteria?.length || 1) : 0));
+          const totalCrit = cObj.total_criteria ?? (cResults.length || matchedStep?.criteria?.length || 0);
+          return {
+            candidate_id: cId,
+            label: String(cObj.label || cObj.title || `候选 ${idx === 0 ? 'A' : 'B'}`),
+            step_id: cStepId || matchedStep?.id || '',
+            step_key: String(cObj.step_key || matchedStep?.step_key || ''),
+            step_state: String(cObj.step_state || matchedStep?.state || ''),
+            worker_name: String(cObj.worker_name || cObj.owner || matchedStep?.owner || ''),
+            worker_id: String(cObj.worker_id || ''),
+            workspace_id: wsId,
+            passed_criteria: Number(passedCrit || 0),
+            total_criteria: Number(totalCrit || 0),
+            all_criteria_passed: Boolean(cObj.all_criteria_passed ?? (totalCrit > 0 && passedCrit >= totalCrit)),
+            open_high_findings: Number(cObj.open_high_findings ?? 0),
+            duration_ms: cObj.duration_ms ?? cObj.verify_duration_ms ?? null,
+            is_winner: isWinner,
+            merged: Boolean(cObj.merged || isWinner || matchedWs?.status === 'merged'),
+            has_archived_diff: Boolean(cObj.has_archived_diff || wsId),
+            archive_source: String(cObj.archive_source || (!isWinner ? 'bakeoff_runner_up' : '')),
+            diff_stats: cObj.diff_stats || null,
+          };
+        });
+        if (!candidates.length && runnerUpWs.length > 0) {
+          runnerUpWs.forEach((ws, idx) => {
+            candidates.push({
+              candidate_id: `runner_up_${idx + 1}`,
+              label: `落选候选 #${idx + 1}`,
+              step_id: '',
+              step_key: ws.branch_name || ws.id,
+              step_state: 'superseded',
+              worker_name: '',
+              worker_id: String(ws.worker_id || ''),
+              workspace_id: String(ws.id),
+              passed_criteria: 0,
+              total_criteria: 0,
+              all_criteria_passed: false,
+              open_high_findings: 0,
+              duration_ms: null,
+              is_winner: false,
+              merged: false,
+              has_archived_diff: true,
+              archive_source: 'bakeoff_runner_up',
+              diff_stats: null,
+            });
+          });
+        }
+        bakeoff = {
+          enabled: Boolean(rawBo?.enabled ?? true),
+          status: String(rawBo?.status || (winnerCandidateId || winnerStepId ? 'decided' : 'running')),
+          tie_break_reason: String(rawBo?.tie_break_reason || rawBo?.decision_reason || ''),
+          candidates,
+        };
+      } else {
+        bakeoff = { enabled: false, status: 'disabled', candidates: [] };
+      }
+    }
+
+    const findingCounts = snap?.finding_counts || (() => {
+      const counts = { critical: 0, high: 0, medium: 0, low: 0, info: 0, open: 0, resolved: 0, dismissed: 0, total: findings.length };
+      for (const f of findings) {
+        if (counts[f.severity] !== undefined) counts[f.severity] += 1;
+        if (counts[f.status] !== undefined) counts[f.status] += 1;
+      }
+      return counts;
+    })();
+
+    const hasEvidence = Boolean(
+      snap?.has_evidence ||
+      reproBaselines.length > 0 ||
+      findings.length > 0 ||
+      mergeEquivalence.length > 0 ||
+      (bakeoff?.enabled && Array.isArray(bakeoff.candidates) && bakeoff.candidates.length > 0)
+    );
+
+    return {
+      hasEvidence,
+      reproBaselines,
+      findings,
+      findingCounts,
+      mergeEquivalence,
+      bakeoff: bakeoff || { enabled: false, candidates: [] },
+    };
+  }
+
+  function renderBoostEvidenceCard(run, steps) {
+    const model = resolveBoostEvidenceModel(run, steps);
+    if (!model.hasEvidence) return '';
+
+    const eq = model.mergeEquivalence[0] || null;
+    const eqVerified = eq
+      ? (eq.single_workspace_equivalence_proof !== undefined
+          ? Boolean(eq.single_workspace_equivalence_proof)
+          : (eq.eligible !== undefined ? Boolean(eq.eligible) : eq.verified !== false))
+      : false;
+    const eqBaseSha = eq?.baseline_sha || eq?.base_commit || '';
+    const eqHeadSha = eq?.head_sha || eq?.target_commit || eq?.merged_tree_sha256 || eq?.merged_tree_sha || '';
+    const eqTitle = eq
+      ? [
+          eq.proof_kind || eq.mode || 'single_workspace_equivalence_proof',
+          eqBaseSha ? `基线 ${shortId(eqBaseSha)}` : '',
+          eqHeadSha ? `终态 ${shortId(eqHeadSha)}` : '',
+          eq.summary || eq.basis || '',
+        ].filter(Boolean).join(' · ')
+      : '';
+    const eqBadgeHtml = eq
+      ? `<span class="pill-badge ${eqVerified ? 'tint-success' : 'tint-warning'} mono" title="${escapeHtml(eqTitle)}">${eqVerified ? '单仓等树证明 · 已核验' : '单仓等树证明 · 已回退整树终验'}</span>`
+      : '';
+
+    const fc = model.findingCounts;
+    const findingHeadBadge = fc.total > 0
+      ? `<span class="pill-badge ${fc.open > 0 ? 'tint-warning' : 'tint-success'} tabular">反例 ${fc.total}（已修复 ${fc.resolved} · 已驳回 ${fc.dismissed}${fc.open > 0 ? ` · 待消项 ${fc.open}` : ''}）</span>`
+      : '';
+
+    const reproHtml = model.reproBaselines.length > 0
+      ? `<div class="ag-focal-subsection" data-boost-section="repro">
+          <div class="ag-focal-subhead">
+            <span class="ag-focal-subtitle">Red → Green 复现对照</span>
+            <span class="muted-caption">先失败复现锁定根因，再以客观回执确认修复闭环</span>
+          </div>
+          <div class="ag-repro-list">
+            ${model.reproBaselines.map((item) => {
+              const redCode = item.red_exit_code !== null && item.red_exit_code !== undefined ? `exit ${item.red_exit_code}` : '失败基线';
+              const greenOk = Boolean(item.green_passed);
+              const greenCode = item.green_exit_code !== null && item.green_exit_code !== undefined
+                ? `exit ${item.green_exit_code}`
+                : (greenOk ? 'exit 0' : '待复测');
+              const receiptRef = item.green_verification_id || item.red_receipt_ref || '';
+              return `<div class="ag-repro-row">
+                <div class="ag-repro-step mono">${escapeHtml(item.step_key || item.step_id || 'Step')}</div>
+                <div class="ag-repro-stage is-red">
+                  <span class="ag-repro-tag is-red">RED 复现</span>
+                  <code class="mono tabular">${escapeHtml(redCode)}</code>
+                  ${item.red_command_id ? `<span class="muted-caption mono">#${escapeHtml(shortId(item.red_command_id))}</span>` : ''}
+                  ${item.red_summary ? `<span class="ag-repro-summary" title="${escapeHtml(item.red_summary)}">${escapeHtml(item.red_summary)}</span>` : ''}
+                </div>
+                <span class="ag-repro-arrow" aria-hidden="true">→</span>
+                <div class="ag-repro-stage ${greenOk ? 'is-green' : 'is-pending'}">
+                  <span class="ag-repro-tag ${greenOk ? 'is-green' : 'is-pending'}">${greenOk ? 'GREEN 通过' : 'GREEN 待核验'}</span>
+                  <code class="mono tabular">${escapeHtml(greenCode)}</code>
+                  ${receiptRef ? `<span class="ag-receipt-chip mono" title="验证回执 ${escapeHtml(receiptRef)}">回执 ${escapeHtml(shortId(receiptRef))}</span>` : ''}
+                  ${item.green_summary ? `<span class="ag-repro-summary" title="${escapeHtml(item.green_summary)}">${escapeHtml(item.green_summary)}</span>` : ''}
+                </div>
+              </div>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+
+    const sliceLabels = {
+      spec_and_edge_cases: '规格与边界反例',
+      regression_and_resource_safety: '回归与资源安全',
+      boundary_null: '边界与空值',
+      concurrency_state: '并发与状态序',
+      caller_regression: '调用方回归',
+      security_resource: '安全与资源释放',
+    };
+    const statusSpecs = {
+      resolved: { label: '已修复', tone: 'tint-success' },
+      dismissed: { label: '已驳回', tone: 'tint-muted' },
+      open: { label: '待消项', tone: 'tint-warning' },
+    };
+    const findingsHtml = model.findings.length > 0
+      ? `<div class="ag-focal-subsection" data-boost-section="findings">
+          <div class="ag-focal-subhead">
+            <span class="ag-focal-subtitle">Challenge Findings 多切片反例面板</span>
+            <div class="ag-focal-badges">
+              ${fc.critical > 0 ? `<span class="ag-sev-pill is-critical tabular">CRITICAL ${fc.critical}</span>` : ''}
+              ${fc.high > 0 ? `<span class="ag-sev-pill is-high tabular">HIGH ${fc.high}</span>` : ''}
+              ${fc.medium > 0 ? `<span class="ag-sev-pill is-medium tabular">MEDIUM ${fc.medium}</span>` : ''}
+              ${(fc.low + fc.info) > 0 ? `<span class="ag-sev-pill is-low tabular">LOW/INFO ${fc.low + fc.info}</span>` : ''}
+            </div>
+          </div>
+          <div class="ag-findings-list" role="list">
+            ${model.findings.map((f) => {
+              const sev = String(f.severity || 'info').toLowerCase();
+              const stSpec = statusSpecs[f.status] || statusSpecs.open;
+              const openDanger = f.status === 'open' && (sev === 'critical' || sev === 'high');
+              const badgeTone = openDanger ? 'tint-danger' : stSpec.tone;
+              const loc = f.file
+                ? `${f.file}${f.line !== null && f.line !== undefined && f.line !== '' ? `:${f.line}${f.line_end && f.line_end !== f.line ? `-${f.line_end}` : ''}` : ''}`
+                : '';
+              const sliceText = f.slice ? (sliceLabels[f.slice] || f.slice) : '';
+              return `<div class="ag-finding-item is-${escapeHtml(sev)}" role="listitem" data-finding-severity="${escapeHtml(sev)}" data-finding-status="${escapeHtml(f.status)}">
+                <div class="ag-finding-top">
+                  <span class="ag-sev-pill is-${escapeHtml(sev)} mono">${escapeHtml(sev.toUpperCase())}</span>
+                  ${sliceText ? `<span class="chip-tag tint-muted">${escapeHtml(sliceText)}</span>` : ''}
+                  ${loc ? `<code class="ag-finding-loc mono" title="${escapeHtml(loc)}">${escapeHtml(loc)}</code>` : ''}
+                  <span class="pill-badge ${badgeTone} ag-finding-status"${f.dismiss_reason ? ` title="${escapeHtml(f.dismiss_reason)}"` : ''}>${escapeHtml(stSpec.label)}</span>
+                </div>
+                ${f.title ? `<div class="ag-finding-title">${escapeHtml(f.title)}</div>` : ''}
+                ${f.counterexample ? `<div class="ag-finding-ce"><span class="ag-finding-ce-k">反例输入</span><code class="mono">${escapeHtml(f.counterexample)}</code></div>` : ''}
+                ${f.status === 'dismissed' && f.dismiss_reason ? `<div class="muted-caption">驳回依据：${escapeHtml(f.dismiss_reason)}</div>` : ''}
+              </div>`;
+            }).join('')}
+          </div>
+        </div>`
+      : '';
+
+    const bakeoff = model.bakeoff;
+    const bakeoffHtml = (bakeoff?.enabled && Array.isArray(bakeoff.candidates) && bakeoff.candidates.length > 0)
+      ? `<div class="ag-focal-subsection" data-boost-section="bakeoff">
+          <div class="ag-focal-subhead">
+            <span class="ag-focal-subtitle">A/B 双候选竞速评测（Bake-off）</span>
+            <span class="muted-caption">${escapeHtml(bakeoff.tie_break_reason || '裁决序：验收全通过 → 零未决高危反例 → 核心验证耗时更短')}</span>
+          </div>
+          <div class="ag-table-scroll">
+            <table class="ag-focal-table ag-bakeoff-table" aria-label="Bake-off 双候选对比表">
+              <thead>
+                <tr>
+                  <th>候选方案</th>
+                  <th>通过验收项</th>
+                  <th>实测耗时</th>
+                  <th>裁决状态与归档 Diff</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${bakeoff.candidates.map((cand, idx) => {
+                  const label = cand.label || `候选 ${idx === 0 ? 'A' : 'B'}`;
+                  const critText = cand.total_criteria > 0
+                    ? `${cand.passed_criteria} / ${cand.total_criteria} 通过`
+                    : (cand.all_criteria_passed ? '全部通过' : '评测中');
+                  const highNote = cand.open_high_findings > 0 ? ` · 未决高危 ${cand.open_high_findings}` : '';
+                  const diffStats = cand.diff_stats;
+                  const statText = diffStats && (diffStats.added_lines != null || diffStats.deleted_lines != null)
+                    ? ` (+${diffStats.added_lines ?? 0}/-${diffStats.deleted_lines ?? 0})`
+                    : '';
+                  let actionHtml = '';
+                  if (cand.is_winner) {
+                    actionHtml = `<span class="pill-badge tint-success">胜出已合入</span>${
+                      cand.workspace_id
+                        ? ` <button type="button" class="btn btn-ghost btn-xs" data-bakeoff-diff-ws="${escapeHtml(cand.workspace_id)}" data-bakeoff-worker="${escapeHtml(cand.worker_id || '')}">查看合入 Diff</button>`
+                        : ''
+                    }`;
+                  } else {
+                    const statusBadge = cand.step_state === 'superseded' || bakeoff.status === 'decided' || cand.archive_source === 'bakeoff_runner_up'
+                      ? '<span class="pill-badge tint-muted">落选已归档</span>'
+                      : '<span class="pill-badge tint-warning">候选评测中</span>';
+                    const diffBtn = cand.workspace_id
+                      ? ` <button type="button" class="btn btn-secondary btn-xs" data-bakeoff-diff-ws="${escapeHtml(cand.workspace_id)}" data-bakeoff-worker="${escapeHtml(cand.worker_id || '')}">查看落选归档 Diff${escapeHtml(statText)}</button>`
+                      : (cand.worker_id ? ` <button type="button" class="btn btn-secondary btn-xs" data-worker-id="${escapeHtml(cand.worker_id)}">打开候选工作区</button>` : '');
+                    actionHtml = `${statusBadge}${diffBtn}`;
+                  }
+                  return `<tr class="${cand.is_winner ? 'is-winner-row' : 'is-runnerup-row'}">
+                    <td>
+                      <div class="ag-bakeoff-cand-cell">
+                        <strong>${escapeHtml(label)}</strong>
+                        ${cand.step_key ? `<span class="mono muted-caption">${escapeHtml(cand.step_key)}</span>` : ''}
+                        ${cand.worker_name ? renderSwarmOverviewChip(cand.worker_name, 'coder') : ''}
+                      </div>
+                    </td>
+                    <td class="tabular"><span class="${cand.all_criteria_passed ? 'ag-text-ok' : ''}">${escapeHtml(critText)}</span>${highNote ? `<span class="ag-text-warn">${escapeHtml(highNote)}</span>` : ''}</td>
+                    <td class="mono tabular">${escapeHtml(formatDurationMs(cand.duration_ms))}</td>
+                    <td><div class="ag-bakeoff-actions">${actionHtml}</div></td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : '';
+
+    return `<section class="ag-card ag-mode-focal-card ag-boost-evidence-card" aria-label="攻坚与反证证据卡" data-overview-region="boost-evidence">
+      <div class="ag-focal-head">
+        <div class="ag-focal-title-wrap">
+          <span class="ag-focal-kicker tint-boost">BOOST EVIDENCE</span>
+          <h2 class="ag-focal-title">攻坚与反证证据卡</h2>
+        </div>
+        <div class="ag-focal-badges">
+          ${findingHeadBadge}
+          ${eqBadgeHtml}
+        </div>
+      </div>
+      ${reproHtml}
+      ${findingsHtml}
+      ${bakeoffHtml}
+    </section>`;
+  }
+
+  function computeFallbackWaves(steps, interfaceContracts) {
+    const stepList = Array.isArray(steps) ? steps : [];
+    const business = stepList.filter((s) => s.kind !== 'integration' && s.state !== 'superseded');
+    const integration = stepList.find((s) => s.kind === 'integration') || null;
+    if (!business.length && !integration) {
+      return { waves: [], integrationGate: null, handoffPacks: {}, blockingStepIds: new Set(), hasMultiWave: false };
+    }
+    const byId = new Map(business.map((s) => [String(s.id), s]));
+    const byKey = new Map(business.map((s) => [String(s.step_key || s.id), s]));
+    const outgoing = new Map(business.map((s) => [String(s.id), []]));
+    const indegree = new Map(business.map((s) => [String(s.id), 0]));
+
+    for (const s of business) {
+      const sid = String(s.id);
+      const deps = Array.isArray(s.dependencies) ? s.dependencies : [];
+      for (const rawDep of deps) {
+        const depStep = byId.get(String(rawDep)) || byKey.get(String(rawDep));
+        if (!depStep || String(depStep.id) === sid) continue;
+        outgoing.get(String(depStep.id)).push(sid);
+        indegree.set(sid, (indegree.get(sid) || 0) + 1);
+      }
+    }
+
+    const queue = business.filter((s) => (indegree.get(String(s.id)) || 0) === 0).map((s) => String(s.id));
+    const levelMap = new Map(queue.map((id) => [id, 0]));
+    const pending = new Map(indegree);
+    for (let i = 0; i < queue.length; i += 1) {
+      const cur = queue[i];
+      const curLvl = levelMap.get(cur) || 0;
+      for (const nxt of outgoing.get(cur) || []) {
+        const rem = (pending.get(nxt) || 0) - 1;
+        pending.set(nxt, rem);
+        levelMap.set(nxt, Math.max(levelMap.get(nxt) || 0, curLvl + 1));
+        if (rem === 0) queue.push(nxt);
+      }
+    }
+    for (const s of business) {
+      const sid = String(s.id);
+      if (!levelMap.has(sid)) levelMap.set(sid, 0);
+    }
+
+    const maxLvl = Math.max(0, ...Array.from(levelMap.values()));
+    const waves = [];
+    for (let lvl = 0; lvl <= maxLvl; lvl += 1) {
+      const wSteps = business.filter((s) => (levelMap.get(String(s.id)) || 0) === lvl);
+      if (!wSteps.length) continue;
+      const doneCnt = wSteps.filter((s) => s.state === 'done').length;
+      const activeCnt = wSteps.filter((s) => SWARM_ACTIVE_STEP_STATES.has(s.state)).length;
+      const st = doneCnt === wSteps.length ? 'done' : (activeCnt > 0 || doneCnt > 0 ? 'active' : 'pending');
+      waves.push({
+        wave_index: waves.length + 1,
+        label: `Wave ${waves.length + 1}`,
+        status: st,
+        done_count: doneCnt,
+        total_count: wSteps.length,
+        steps: wSteps.map((s) => ({
+          step_id: s.id,
+          step_key: s.step_key || s.id,
+          state: s.state,
+          owner: s.owner || '',
+        })),
+      });
+    }
+
+    const handoffPacks = {};
+    for (const s of stepList) {
+      const pack = s.checkpoint?.wave_handoff_pack;
+      if (!pack || typeof pack !== 'object') continue;
+      const digests = [];
+      const rawFiles = pack.contract_files ?? pack.contracts ?? pack.file_digests ?? pack.digests;
+      if (Array.isArray(rawFiles)) {
+        for (const item of rawFiles) {
+          if (item && typeof item === 'object') {
+            digests.push({
+              path: String(item.path || item.file || ''),
+              sha256: String(item.sha256 || item.digest || item.hash || ''),
+            });
+          }
+        }
+      } else if (rawFiles && typeof rawFiles === 'object') {
+        for (const [p, d] of Object.entries(rawFiles)) {
+          digests.push({ path: String(p), sha256: String(typeof d === 'object' ? (d?.sha256 || d?.digest || '') : d) });
+        }
+      } else if (pack.digest || pack.sha256) {
+        digests.push({ path: '', sha256: String(pack.digest || pack.sha256) });
+      }
+      const mergeReady = typeof pack.merge_ready === 'boolean'
+        ? pack.merge_ready
+        : (typeof pack.merged_ready === 'boolean'
+            ? pack.merged_ready
+            : String(s.state || '') === 'done');
+      const entry = {
+        step_id: s.id,
+        step_key: s.step_key || s.id,
+        merge_ready: mergeReady,
+        merged_commit: String(pack.merged_commit || pack.commit_sha || ''),
+        contract_digests: digests,
+      };
+      handoffPacks[String(s.id)] = entry;
+      if (s.step_key) handoffPacks[String(s.step_key)] = entry;
+    }
+
+    const blockingStepIds = new Set();
+    for (const s of business) {
+      const sid = String(s.id);
+      const downIds = outgoing.get(sid) || [];
+      if (downIds.length > 0 && s.state !== 'done') {
+        blockingStepIds.add(sid);
+      }
+    }
+    for (const ic of Array.isArray(interfaceContracts) ? interfaceContracts : []) {
+      if (!ic.producerStep) continue;
+      const prod = byId.get(ic.producerStep) || byKey.get(ic.producerStep);
+      if (prod && prod.state !== 'done') {
+        blockingStepIds.add(String(prod.id));
+      }
+    }
+
+    const integrationGate = integration
+      ? {
+          step_id: integration.id,
+          step_key: integration.step_key || '整树终验',
+          label: '整树终验',
+          state: integration.state,
+          done: integration.state === 'done',
+        }
+      : {
+          step_id: null,
+          step_key: '整树终验',
+          label: '整树终验',
+          state: business.length > 0 && business.every((s) => s.state === 'done') && runStatusIsDone(state.run) ? 'done' : 'pending',
+          done: business.length > 0 && business.every((s) => s.state === 'done') && runStatusIsDone(state.run),
+        };
+
+    return {
+      waves,
+      integrationGate,
+      handoffPacks,
+      blockingStepIds,
+      hasMultiWave: waves.length >= 2 || Object.keys(handoffPacks).length > 0,
+    };
+  }
+
+  function runStatusIsDone(run) {
+    return String(run?.status || '').toLowerCase() === 'completed';
+  }
+
+  function resolveTeamworkContractsModel(run, steps) {
+    const tp = state.taskPacket;
+    const pc = state.packetContracts && typeof state.packetContracts === 'object' ? state.packetContracts : null;
+    const wh = state.waveHandoffs && typeof state.waveHandoffs === 'object' ? state.waveHandoffs : null;
+    const runMeta = safeJsonParse(run?.metadata ?? run?.metadata_json, {}) || {};
+    const rawMetaPc = runMeta.packet_contracts && typeof runMeta.packet_contracts === 'object' ? runMeta.packet_contracts : null;
+
+    const status = String(pc?.status || tp?.status || rawMetaPc?.status || '').toLowerCase();
+    const version = pc?.version ?? tp?.version ?? rawMetaPc?.version ?? null;
+    const planGate = pc?.plan_gate && typeof pc.plan_gate === 'object'
+      ? pc.plan_gate
+      : {
+          status: status === 'draft_review' ? 'awaiting_confirmation' : (['active', 'frozen'].includes(status) ? 'confirmed' : (status || 'none')),
+          required: status === 'draft_review' || Boolean(rawMetaPc?.plan_gate_required),
+        };
+
+    const lockedDecisions = normalizeStringList(
+      pc?.locked_decisions ?? tp?.locked_decisions ?? tp?.locked_decisions_json ?? rawMetaPc?.locked_decisions
+    );
+    const nonGoals = normalizeStringList(
+      pc?.non_goals ?? tp?.non_goals ?? tp?.non_goals_json ?? rawMetaPc?.non_goals
+    );
+    const sharedReadonlyPaths = normalizeStringList(
+      pc?.shared_readonly_paths ?? tp?.shared_readonly_paths ?? tp?.shared_readonly_paths_json ?? rawMetaPc?.shared_readonly_paths
+    );
+    const interfaceContracts = normalizeInterfaceContractsList(
+      pc?.interface_contracts ?? tp?.interface_contracts ?? tp?.interface_contracts_json ?? rawMetaPc?.interface_contracts
+    );
+
+    const readonlyViolations = Array.isArray(pc?.readonly_violations)
+      ? pc.readonly_violations
+      : (() => {
+          const list = [];
+          for (const v of Array.isArray(rawMetaPc?.readonly_violations) ? rawMetaPc.readonly_violations : []) {
+            list.push(typeof v === 'object' ? v : { path: String(v) });
+          }
+          for (const ws of state.workspaces) {
+            const manifest = safeJsonParse(ws.snapshot_manifest ?? ws.snapshot_manifest_json, {});
+            for (const rv of Array.isArray(manifest?.readonly_violations) ? manifest.readonly_violations : []) {
+              list.push(typeof rv === 'object' ? rv : { workspace_id: ws.id, path: String(rv) });
+            }
+          }
+          return list;
+        })();
+
+    const fallbackWaveData = computeFallbackWaves(steps, interfaceContracts);
+    const waves = Array.isArray(wh?.waves) && wh.waves.length > 0
+      ? wh.waves.map((w, idx) => ({ ...w, wave_index: w.wave_index ?? w.wave ?? (idx + 1) }))
+      : fallbackWaveData.waves;
+    const packsFromList = {};
+    if (Array.isArray(wh?.packs)) {
+      for (const pk of wh.packs) {
+        if (!pk || typeof pk !== 'object') continue;
+        const cDigests = Array.isArray(pk.contract_digests)
+          ? pk.contract_digests
+          : (pk.contract_file_digests && typeof pk.contract_file_digests === 'object'
+              ? Object.entries(pk.contract_file_digests).map(([p, s]) => ({ path: String(p), sha256: String(s || '') }))
+              : []);
+        const normPk = {
+          ...pk,
+          merge_ready: Boolean(pk.merge_ready ?? pk.merged_ready),
+          contract_digests: cDigests,
+        };
+        if (pk.step_id) packsFromList[String(pk.step_id)] = normPk;
+        if (pk.step_key) packsFromList[String(pk.step_key)] = normPk;
+      }
+    }
+    const handoffPacks = {
+      ...fallbackWaveData.handoffPacks,
+      ...packsFromList,
+      ...(wh?.handoff_packs && typeof wh.handoff_packs === 'object' ? wh.handoff_packs : {}),
+    };
+    const pipelineFinal = Array.isArray(wh?.pipeline) ? wh.pipeline.find((item) => item?.kind === 'final_verify') : null;
+    const integrationGate = (wh?.integration_gate && typeof wh.integration_gate === 'object')
+      ? wh.integration_gate
+      : (pipelineFinal || fallbackWaveData.integrationGate);
+
+    const blockingStepIds = new Set(fallbackWaveData.blockingStepIds);
+    for (const rawList of [wh?.blocking_contract_nodes, wh?.blocking_contract_step_ids]) {
+      if (Array.isArray(rawList)) {
+        for (const item of rawList) {
+          const id = typeof item === 'object' ? (item?.step_id || item?.id) : item;
+          if (id) blockingStepIds.add(String(id));
+        }
+      }
+    }
+
+    const stepList = Array.isArray(steps) ? steps : [];
+    const stepByKeyOrId = new Map();
+    for (const s of stepList) {
+      stepByKeyOrId.set(String(s.id), s);
+      if (s.step_key) stepByKeyOrId.set(String(s.step_key), s);
+    }
+
+    const stepMergedReadyFallback = (stepObj) => {
+      if (!stepObj || String(stepObj.state || '') !== 'done') return false;
+      if (stepObj.checkpoint?.wave_handoff_pack || stepObj.checkpoint?.merge) return true;
+      const wsId = stepObj.workspace_id;
+      if (!wsId) return true;
+      const ws = state.workspaces.find((w) => String(w.id) === String(wsId));
+      if (!ws) return true;
+      return ['merged', 'cleaned'].includes(String(ws.status || '').toLowerCase()) || Boolean(ws.merged_commit);
+    };
+
+    const enrichedContracts = interfaceContracts.map((ic) => {
+      const prodIsFrozenPacket = !ic.producerStep || ic.producerStep === 'frozen_packet';
+      const prodStep = !prodIsFrozenPacket ? stepByKeyOrId.get(ic.producerStep) : null;
+      const pack = (prodStep && (handoffPacks[String(prodStep.id)] || handoffPacks[String(prodStep.step_key)])) ||
+        (ic.producerStep ? handoffPacks[ic.producerStep] : null) || null;
+      const mergeReady = typeof ic.upstreamMergeReady === 'boolean'
+        ? ic.upstreamMergeReady
+        : (prodIsFrozenPacket
+            ? status !== 'draft_review'
+            : Boolean(pack?.merge_ready ?? stepMergedReadyFallback(prodStep)));
+      let digests = Array.isArray(ic.contractDigests) && ic.contractDigests.length > 0 ? ic.contractDigests : [];
+      if (!digests.length && Array.isArray(pack?.contract_digests) && pack.contract_digests.length > 0) {
+        if (ic.contractPaths.length > 0) {
+          const matched = pack.contract_digests.filter((d) => ic.contractPaths.some((cp) => d.path === cp || String(d.path || '').endsWith(cp)));
+          digests = matched.length > 0 ? matched : pack.contract_digests;
+        } else {
+          digests = pack.contract_digests;
+        }
+      }
+      return {
+        ...ic,
+        producerStepObj: prodStep || null,
+        upstreamMergeReady: mergeReady,
+        upstreamStepState: ic.upstreamStepState || prodStep?.state || '',
+        contractDigests: digests,
+      };
+    });
+
+    const hasStructuredContracts = Boolean(
+      status === 'draft_review' ||
+      planGate?.required ||
+      lockedDecisions.length > 0 ||
+      nonGoals.length > 0 ||
+      sharedReadonlyPaths.length > 0 ||
+      enrichedContracts.length > 0 ||
+      readonlyViolations.length > 0
+    );
+    const hasWaveMetadata = Boolean(
+      Object.keys(handoffPacks).length > 0 ||
+      (Array.isArray(wh?.waves) && wh.waves.length >= 2) ||
+      fallbackWaveData.hasMultiWave
+    );
+
+    return {
+      status,
+      version,
+      planGate,
+      lockedDecisions,
+      nonGoals,
+      sharedReadonlyPaths,
+      readonlyViolations,
+      readonlyClean: readonlyViolations.length === 0,
+      interfaceContracts: enrichedContracts,
+      waves,
+      integrationGate,
+      handoffPacks,
+      blockingStepIds,
+      hasStructuredContracts,
+      hasWaveMetadata,
+      hasFocalData: hasStructuredContracts || hasWaveMetadata,
+    };
+  }
+
+  function renderTeamworkPlanGateBanner(run, twModel) {
+    const isDraftReview = twModel.status === 'draft_review' || Boolean(twModel.planGate?.required && twModel.planGate?.status === 'awaiting_confirmation');
+    if (!isDraftReview) return '';
+    const ownSummary = getOwnershipSummary();
+    const verLabel = twModel.version ? `v${twModel.version}` : 'v1';
+    const ownershipRaw = state.taskPacket?.file_ownership ?? state.taskPacket?.file_ownership_json;
+    const ownershipRows = parseFileOwnershipRows(safeJsonParse(ownershipRaw, null));
+    const previewRows = ownershipRows.slice(0, 4);
+
+    return `<section class="ag-card ag-plan-gate-card" role="region" aria-label="待确认架构契约与文件归属矩阵" data-overview-region="plan-gate">
+      <div class="ag-plan-gate-head">
+        <div class="ag-plan-gate-title-wrap">
+          <span class="pill-badge tint-warning mono">PLAN GATE · ${escapeHtml(verLabel)}</span>
+          <h2 class="ag-plan-gate-title">待确认架构契约与文件归属矩阵</h2>
+        </div>
+        <button type="button" class="btn btn-accent btn-xs" data-view="members" data-packet>核对完整任务包与归属矩阵 ›</button>
+      </div>
+      <p class="ag-plan-gate-desc">当前任务包处于 <code>draft_review</code> 待确认门禁：需确认架构边界、跨模块接口契约与独占文件归属并冻结为 <code>frozen</code> 后，方可派发 Wave 1 并行实现。</p>
+      <div class="ag-plan-gate-metrics">
+        <span class="ag-readiness-pill is-warn tabular">独占归属 ${ownSummary.ownerCount} 人 · ${ownSummary.pathCount} 处路径</span>
+        <span class="pill-badge tint-teamwork tabular">接口契约 ${twModel.interfaceContracts.length} 项</span>
+        <span class="pill-badge tint-muted tabular">只读保护路径 ${twModel.sharedReadonlyPaths.length} 处</span>
+        <span class="pill-badge tint-muted tabular">锁定决策 ${twModel.lockedDecisions.length} 项 · 排除项 ${twModel.nonGoals.length} 项</span>
+      </div>
+      ${previewRows.length > 0 ? `
+        <div class="ag-plan-gate-matrix">
+          ${previewRows.map((row) => {
+            const cleanOwner = normalizeHandle(row.owner);
+            const files = (row.files || []).filter(Boolean);
+            return `<div class="ag-plan-gate-owner-row">
+              <span class="mono ag-plan-gate-owner">@${escapeHtml(cleanOwner || 'unassigned')}</span>
+              <div class="ownership-paths">
+                ${files.slice(0, 4).map((f) => `<span class="path-chip">${escapeHtml(typeof f === 'object' ? JSON.stringify(f) : f)}</span>`).join('')}
+                ${files.length > 4 ? `<span class="muted-caption">+${files.length - 4}</span>` : ''}
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+      ` : ''}
+    </section>`;
+  }
+
+  function renderTeamworkContractsCard(run, twModel) {
+    if (!twModel.hasFocalData) return '';
+
+    const decisionsDetailKey = 'tw-locked-decisions';
+    const decisionsOpen = state.overviewExpanded.has(decisionsDetailKey);
+    const hasDecisionsOrNonGoals = twModel.lockedDecisions.length > 0 || twModel.nonGoals.length > 0;
+    const firstDecisionPreview = twModel.lockedDecisions[0] || twModel.nonGoals[0] || '';
+
+    const decisionsHtml = hasDecisionsOrNonGoals
+      ? `<details class="ag-tw-decisions-strip" data-overview-detail="${decisionsDetailKey}" ${decisionsOpen ? 'open' : ''}>
+          <summary class="ag-tw-decisions-summary">
+            <span class="ag-tw-decisions-left">
+              <span class="pill-badge tint-teamwork tabular">锁定决策 ${twModel.lockedDecisions.length}</span>
+              <span class="pill-badge tint-muted tabular">Non-goals ${twModel.nonGoals.length}</span>
+              ${firstDecisionPreview ? `<span class="ag-tw-decisions-preview">${escapeHtml(firstDecisionPreview)}</span>` : ''}
+            </span>
+            <span class="ag-tw-decisions-toggle">展开契约边界 ${AG_CHEVRON_DOWN_SVG}</span>
+          </summary>
+          <div class="ag-tw-decisions-grid">
+            <div>
+              <div class="ag-focal-mini-label">锁定架构决策（locked_decisions）</div>
+              ${twModel.lockedDecisions.length
+                ? `<ul class="ag-tw-bullet-list">${twModel.lockedDecisions.map((d) => `<li><span class="ag-tw-bullet is-lock" aria-hidden="true">◆</span><span>${escapeHtml(d)}</span></li>`).join('')}</ul>`
+                : '<p class="muted-caption" style="margin:0;">未登记锁定决策</p>'}
+            </div>
+            <div>
+              <div class="ag-focal-mini-label">非目标排除边界（non_goals）</div>
+              ${twModel.nonGoals.length
+                ? `<ul class="ag-tw-bullet-list">${twModel.nonGoals.map((n) => `<li><span class="ag-tw-bullet is-nongoal" aria-hidden="true">⊘</span><span>${escapeHtml(n)}</span></li>`).join('')}</ul>`
+                : '<p class="muted-caption" style="margin:0;">未登记排除边界</p>'}
+            </div>
+          </div>
+        </details>`
+      : '';
+
+    const packRowsFallback = !twModel.interfaceContracts.length
+      ? Object.values(twModel.handoffPacks).filter((p, idx, arr) => p?.step_id && arr.findIndex((x) => x?.step_id === p.step_id) === idx)
+      : [];
+
+    const contractsTableHtml = twModel.interfaceContracts.length > 0
+      ? `<div class="ag-focal-subsection" data-teamwork-section="interface-contracts">
+          <div class="ag-focal-subhead">
+            <span class="ag-focal-subtitle">跨模块接口契约表</span>
+            <span class="muted-caption tabular">共 ${twModel.interfaceContracts.length} 项契约映射</span>
+          </div>
+          <div class="ag-table-scroll">
+            <table class="ag-focal-table ag-contracts-table" aria-label="跨模块接口契约表">
+              <thead>
+                <tr>
+                  <th>接口签名 / 契约项</th>
+                  <th>提供方步骤 → 消费方步骤</th>
+                  <th>契约文件 SHA-256 指纹</th>
+                  <th>上游合入状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${twModel.interfaceContracts.map((ic) => {
+                  const prodLabel = ic.producerStepObj?.step_key || ic.producerStep || '上游步骤';
+                  const consLabel = ic.consumerSteps.length ? ic.consumerSteps.join(', ') : '下游消费方';
+                  const prodBtn = ic.producerStepObj
+                    ? `<button type="button" class="swarm-link mono" data-swarm-step="${escapeHtml(ic.producerStepObj.id)}">${escapeHtml(prodLabel)}</button>`
+                    : `<span class="mono">${escapeHtml(prodLabel)}</span>`;
+                  const digestChips = Array.isArray(ic.contractDigests) && ic.contractDigests.length > 0
+                    ? ic.contractDigests.map((d) => {
+                        const sha = String(d.sha256 || d.digest || '');
+                        const shortSha = sha ? sha.slice(0, 12) : '待生成';
+                        const label = d.path ? `${d.path.split('/').pop()}:${shortSha}` : shortSha;
+                        return `<code class="ag-digest-chip mono" title="${escapeHtml([d.path, sha].filter(Boolean).join(' · '))}">${escapeHtml(label)}</code>`;
+                      }).join(' ')
+                    : (ic.contractPaths.length > 0
+                        ? ic.contractPaths.map((p) => `<span class="path-chip" title="${escapeHtml(p)}">${escapeHtml(p)} · 指纹待采集</span>`).join(' ')
+                        : '<span class="muted-caption">待上游提交采集</span>');
+                  const readyBadge = ic.upstreamMergeReady
+                    ? '<span class="pill-badge tint-success">上游合入就绪</span>'
+                    : '<span class="pill-badge tint-warning">等待上游合入</span>';
+                  return `<tr>
+                    <td>
+                      <strong class="mono">${escapeHtml(ic.name)}</strong>
+                      ${ic.signature && ic.signature !== ic.name ? `<div class="muted-caption mono ag-contract-sig">${escapeHtml(ic.signature)}</div>` : ''}
+                    </td>
+                    <td>
+                      <div class="ag-contract-route">${prodBtn} <span class="ag-repro-arrow" aria-hidden="true">→</span> <span class="mono">${escapeHtml(consLabel)}</span></div>
+                    </td>
+                    <td><div class="ag-digest-list">${digestChips}</div></td>
+                    <td>${readyBadge}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+      : (packRowsFallback.length > 0
+          ? `<div class="ag-focal-subsection" data-teamwork-section="handoff-packs">
+              <div class="ag-focal-subhead">
+                <span class="ag-focal-subtitle">上游波次交接指纹包（Wave Handoff Packs）</span>
+              </div>
+              <div class="ag-table-scroll">
+                <table class="ag-focal-table ag-contracts-table">
+                  <thead>
+                    <tr>
+                      <th>上游步骤</th>
+                      <th>契约文件 SHA-256 指纹</th>
+                      <th>上游合入状态</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${packRowsFallback.map((pack) => {
+                      const digests = Array.isArray(pack.contract_digests) && pack.contract_digests.length > 0
+                        ? pack.contract_digests.map((d) => `<code class="ag-digest-chip mono" title="${escapeHtml([d.path, d.sha256].filter(Boolean).join(' · '))}">${escapeHtml((d.path ? `${d.path.split('/').pop()}:` : '') + String(d.sha256 || '').slice(0, 12))}</code>`).join(' ')
+                        : '<span class="muted-caption">—</span>';
+                      return `<tr>
+                        <td class="mono"><button type="button" class="swarm-link mono" data-swarm-step="${escapeHtml(pack.step_id)}">${escapeHtml(pack.step_key || pack.step_id)}</button></td>
+                        <td><div class="ag-digest-list">${digests}</div></td>
+                        <td>${pack.merge_ready ? '<span class="pill-badge tint-success">上游合入就绪</span>' : '<span class="pill-badge tint-warning">等待上游合入</span>'}</td>
+                      </tr>`;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>`
+          : '');
+
+    const roViolationsCount = twModel.readonlyViolations.length;
+    const readonlyBadgeHtml = roViolationsCount > 0
+      ? `<span class="pill-badge tint-danger tabular" title="${escapeHtml(twModel.readonlyViolations.map((v) => v.path || JSON.stringify(v)).join(', '))}">只读保护越界 ${roViolationsCount} 处</span>`
+      : `<span class="pill-badge tint-success tabular">shared_readonly_paths · 零越界（${twModel.sharedReadonlyPaths.length} 处受保护）</span>`;
+
+    const displayWaves = twModel.waves.length >= 2
+      ? twModel.waves
+      : (twModel.waves.length === 1
+          ? [
+              twModel.waves[0],
+              { wave_index: 2, label: 'Wave 2', status: 'pending', done_count: 0, total_count: 0, steps: [], placeholder: true },
+            ]
+          : [
+              { wave_index: 1, label: 'Wave 1', status: 'pending', done_count: 0, total_count: 0, steps: [], placeholder: true },
+              { wave_index: 2, label: 'Wave 2', status: 'pending', done_count: 0, total_count: 0, steps: [], placeholder: true },
+            ]);
+    const gateDone = Boolean(twModel.integrationGate?.done || twModel.integrationGate?.state === 'done');
+    const gateActive = !gateDone && twModel.integrationGate?.state && !['pending', 'queued', 'draft'].includes(String(twModel.integrationGate.state));
+
+    const waveNodesHtml = displayWaves.map((w) => {
+      const st = String(w.status || 'pending').toLowerCase();
+      const cls = st === 'done' ? 'is-done' : st === 'active' ? 'is-active' : 'is-pending';
+      const countTxt = w.total_count > 0 ? `${w.done_count ?? 0}/${w.total_count}` : (w.placeholder ? '按需派发' : '0/0');
+      const stepNames = Array.isArray(w.steps) && w.steps.length > 0
+        ? w.steps.map((s) => s.step_key || s.step_id).slice(0, 3).join(' · ') + (w.steps.length > 3 ? ` +${w.steps.length - 3}` : '')
+        : (w.placeholder ? '无下游依赖波次' : '待拆解');
+      return `<div class="ag-wave-stage ${cls}" data-wave-index="${escapeHtml(w.wave_index)}">
+        <div class="ag-wave-stage-top">
+          <span class="ag-wave-stage-name">${escapeHtml(w.label || `Wave ${w.wave_index}`)}</span>
+          <span class="ag-wave-stage-ratio mono tabular">${escapeHtml(countTxt)}</span>
+        </div>
+        <div class="ag-wave-stage-sub" title="${escapeHtml(stepNames)}">${escapeHtml(stepNames)}</div>
+      </div>`;
+    }).join('<span class="ag-wave-arrow" aria-hidden="true">→</span>');
+
+    const finalStageCls = gateDone ? 'is-done' : gateActive ? 'is-active' : 'is-pending';
+    const finalStageSub = gateDone ? '整树集成已通过' : (gateActive ? '整树终验进行中' : '等待前序波次收口');
+    const finalStageInner = `
+      <div class="ag-wave-stage-top">
+        <span class="ag-wave-stage-name">整树终验</span>
+        <span class="ag-wave-stage-ratio mono">${gateDone ? 'PASS' : (gateActive ? 'RUNNING' : 'GATE')}</span>
+      </div>
+      <div class="ag-wave-stage-sub">${escapeHtml(finalStageSub)}</div>
+    `;
+    const finalStageHtml = twModel.integrationGate?.step_id
+      ? `<button type="button" class="ag-wave-stage ag-wave-stage-btn ${finalStageCls}" data-swarm-step="${escapeHtml(twModel.integrationGate.step_id)}">${finalStageInner}</button>`
+      : `<div class="ag-wave-stage ${finalStageCls}">${finalStageInner}</div>`;
+
+    const statusBadge = twModel.status === 'frozen' || twModel.status === 'active'
+      ? '<span class="pill-badge tint-success">契约已冻结</span>'
+      : (twModel.status === 'draft_review'
+          ? '<span class="pill-badge tint-warning">待确认规划门</span>'
+          : '');
+
+    return `<section class="ag-card ag-mode-focal-card ag-teamwork-contracts-card" aria-label="架构契约与波次门禁卡" data-overview-region="teamwork-contracts">
+      <div class="ag-focal-head">
+        <div class="ag-focal-title-wrap">
+          <span class="ag-focal-kicker tint-teamwork">ARCHITECTURE &amp; WAVE GATES</span>
+          <h2 class="ag-focal-title">架构契约与波次门禁卡</h2>
+        </div>
+        <div class="ag-focal-badges">
+          ${statusBadge}
+          ${readonlyBadgeHtml}
+        </div>
+      </div>
+      ${decisionsHtml}
+      ${contractsTableHtml}
+      <div class="ag-focal-subsection" data-teamwork-section="wave-ribbon">
+        <div class="ag-focal-subhead">
+          <span class="ag-focal-subtitle">波次推进与只读边界门禁</span>
+          ${twModel.sharedReadonlyPaths.length > 0
+            ? `<div class="ownership-paths">${twModel.sharedReadonlyPaths.slice(0, 4).map((p) => `<span class="path-chip">${escapeHtml(p)}</span>`).join('')}${twModel.sharedReadonlyPaths.length > 4 ? `<span class="muted-caption">+${twModel.sharedReadonlyPaths.length - 4}</span>` : ''}</div>`
+            : '<span class="muted-caption">上游波次合入主线并校验契约指纹后解锁下游波次</span>'}
+        </div>
+        <div class="ag-wave-ribbon" role="group" aria-label="Wave 1 到 Wave 2 到 整树终验 波次进度带">
+          ${waveNodesHtml}
+          <span class="ag-wave-arrow" aria-hidden="true">→</span>
+          ${finalStageHtml}
+        </div>
+      </div>
+    </section>`;
+  }
+
   function renderSwarmOverview(run, recent, advanced) {
     const effectiveMode = String(run.mode || PAGE_MODE || 'swarm').toLowerCase();
     const profile = getModeUiProfile(effectiveMode);
     const steps = [...new Map((state.workflow?.steps ?? []).map((step) => [step.id, step])).values()];
     const byId = new Map(steps.map((step) => [step.id, step]));
-    const business = steps.filter((step) => step.kind !== 'integration');
+    const business = steps.filter((step) => step.kind !== 'integration' && step.state !== 'superseded');
+    const allBusiness = steps.filter((step) => step.kind !== 'integration');
     const done = business.filter((step) => step.state === 'done').length;
     const gate = steps.find((step) => step.kind === 'integration');
     const gateLabel = swarmIntegrationLabel(run, business, gate);
@@ -6152,13 +7435,15 @@
     const integration = gate?.state === 'done' ? '集成通过' : `本轮集成：${gateLabel}`;
     const goal = state.taskPacket?.goal || '';
     const goalTitle = state.taskPacket?.title || run.title || '运行目标';
-    const packetStatus = state.taskPacket?.status;
+    const packetStatus = state.taskPacket?.status || state.packetContracts?.status;
     const goalNote = packetStatus === 'draft' ? '目标未冻结' :
+      packetStatus === 'draft_review' ? '待确认架构契约（规划门）' :
       packetStatus && !['active', 'frozen'].includes(packetStatus) ? `任务包：${labelTaskPacketStatus(packetStatus)}` : '';
-    const ordered = [...business].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'));
+    const stepSortRank = (s) => (s.state === 'superseded' ? 2 : s.state === 'done' ? 1 : 0);
+    const ordered = [...allBusiness].sort((a, b) => stepSortRank(a) - stepSortRank(b));
     const activeSteps = steps.filter((step) => SWARM_ACTIVE_STEP_STATES.has(step.state));
     const doneSteps = steps.filter((step) => step.state === 'done');
-    const upcomingSteps = steps.filter((step) => step.state !== 'done');
+    const upcomingSteps = steps.filter((step) => step.state !== 'done' && step.state !== 'superseded');
     const goalKey = 'swarm-goal';
     const goalExpanded = state.overviewExpanded.has(goalKey);
     const attention = renderSwarmAttention(steps, state.workers.filter(needsEndedStopConfirm), effectiveMode);
@@ -6218,7 +7503,7 @@
     const stepCriteriaProgress = (step) => {
       const criteria = Array.isArray(step.criteria) ? step.criteria : [];
       const total = Math.max(1, criteria.length || 1);
-      if (step.state === 'done') return { done: total, total, pct: 100 };
+      if (step.state === 'done' || step.state === 'superseded') return { done: total, total, pct: 100 };
       const records = (state.workflow?.verifications ?? []).filter((v) => v.step_id === step.id && v.attempt === step.attempt);
       const latest = records.at(-1);
       if (latest && Array.isArray(latest.criteria_results) && latest.criteria_results.length > 0) {
@@ -6448,7 +7733,13 @@
       </li>`;
     };
 
+    const boostFocalHtml = effectiveMode === 'boost' ? renderBoostEvidenceCard(run, steps) : '';
+    const twModel = effectiveMode === 'teamwork' ? resolveTeamworkContractsModel(run, steps) : null;
+    const planGateBannerHtml = twModel ? renderTeamworkPlanGateBanner(run, twModel) : '';
+    const teamworkFocalHtml = twModel ? renderTeamworkContractsCard(run, twModel) : '';
+
     return `<div class="ag-overview swarm-overview">
+      ${planGateBannerHtml}
       <section class="ag-card ag-goal-card" aria-label="目标" data-overview-region="goal">
         <div class="ag-card-kicker">
           <span>目标</span>
@@ -6468,6 +7759,8 @@
         </div>` : ''}
       </section>
 
+      ${boostFocalHtml}
+      ${teamworkFocalHtml}
       ${activeCardHtml}
 
       <section class="ag-card ag-progress-card" aria-label="运行进度" data-overview-region="progress">
@@ -8323,19 +9616,48 @@
     const p = preview.preview || preview.result || preview;
     const hasConflicts = Boolean(p.has_conflicts || (Array.isArray(p.conflict_files) && p.conflict_files.length > 0));
     const conflictFiles = Array.isArray(p.conflict_files) ? p.conflict_files : [];
+    const roViolations = Array.isArray(p.readonly_violations) ? p.readonly_violations : [];
+    const dirtyMain = Boolean(p.dirty_main_repo);
+    const blockedNoConflict = !hasConflicts && (p.can_merge === false || dirtyMain || roViolations.length > 0);
     const filesChanged = Array.isArray(p.files_changed) ? p.files_changed : [];
-    const summary = p.summary || (hasConflicts ? '干跑合并预检发现文件冲突，请先人工核对。' : '干跑合并预检通过，无冲突。');
+    const defaultSummary = hasConflicts
+      ? '干跑合并预检发现文件冲突，请先人工核对。'
+      : blockedNoConflict
+        ? (dirtyMain
+            ? '工作区与目标分支无文件冲突，但主仓存在未提交脏改动，暂不可直接合入。'
+            : roViolations.length > 0
+              ? '发现修改了任务包锁定的只读保护路径（shared_readonly_paths），暂不可合入。'
+              : '无文件冲突，但当前前置门禁未满足，暂不可合入。')
+        : '干跑合并预检通过，无冲突。';
+    const summary = p.summary || defaultSummary;
+    const bannerClass = hasConflicts ? 'banner-danger' : blockedNoConflict ? 'banner-warning' : 'banner-success';
+    const badgeTone = hasConflicts ? 'tint-danger' : blockedNoConflict ? 'tint-warning' : 'tint-success';
+    const badgeLabel = hasConflicts
+      ? `${conflictFiles.length} 个冲突`
+      : blockedNoConflict
+        ? '无文件冲突 · 暂不可合入'
+        : '可合入';
+    const titleLabel = hasConflicts
+      ? '合并冲突预检：发现冲突'
+      : blockedNoConflict
+        ? '合并冲突预检：无文件冲突'
+        : '合并冲突预检：无冲突';
 
     return `
-      <div class="banner ${hasConflicts ? 'banner-danger' : 'banner-success'}">
+      <div class="banner ${bannerClass}">
         <div class="banner-header">
-          <span>${hasConflicts ? '合并冲突预检：发现冲突' : '合并冲突预检：无冲突'}</span>
-          <span class="pill-badge ${hasConflicts ? 'tint-danger' : 'tint-success'} tabular">${hasConflicts ? `${conflictFiles.length} 个冲突` : '可合入'}</span>
+          <span>${titleLabel}</span>
+          <span class="pill-badge ${badgeTone} tabular">${badgeLabel}</span>
         </div>
         <div>${escapeHtml(summary)}</div>
         ${
           conflictFiles.length > 0
             ? `<div class="ownership-paths">${conflictFiles.map((f) => `<span class="path-chip">${escapeHtml(f)}</span>`).join('')}</div>`
+            : ''
+        }
+        ${
+          roViolations.length > 0
+            ? `<div class="ownership-paths">${roViolations.map((f) => `<span class="path-chip">${escapeHtml(typeof f === 'object' ? (f.path || JSON.stringify(f)) : f)}</span>`).join('')}</div>`
             : ''
         }
         ${
@@ -8440,7 +9762,7 @@
   }
 
   function canControlWorker(worker) {
-    if (!worker) return false;
+    if (!worker || worker._synthetic) return false;
     const workerStatus = String(worker.status || '').toLowerCase();
     return state.run?.status === 'active' &&
       Boolean(worker.agent_id) &&
@@ -8483,7 +9805,7 @@
 
   // 已结束任务的残留成员：无协调者可回执控制请求，只能由人工核实后把登记改为已停止。
   function renderLeftoverControl(worker) {
-    if (!needsEndedStopConfirm(worker)) return '';
+    if (worker?._synthetic || !needsEndedStopConfirm(worker)) return '';
     const postClose = !isLeftoverWorker(worker);
     const situation = postClose
       ? `任务${escapeHtml(labelRunStatus(state.run?.status))}后，该成员的派生（spawn）才被确认，宿主子代理可能仍在其工作区内运行；在人工确认其已停止前，该工作区的清理/作废会被安全守卫拒绝。`
@@ -8601,12 +9923,40 @@ ${situation}
     `;
   }
 
+  function resolveInspectedContext() {
+    if (state.selectedWorkspaceId) {
+      const wsId = String(state.selectedWorkspaceId);
+      const ws = state.workspaces.find((item) => String(item.id) === wsId) || {
+        id: wsId,
+        mode: 'git_clone',
+        status: 'cleaned',
+        branch_name: 'bakeoff-runner-up',
+      };
+      const matchedWorker = state.workers.find(
+        (w) => String(w.workspace_id || '') === wsId || (ws.worker_id && String(w.id) === String(ws.worker_id))
+      );
+      const worker = matchedWorker || {
+        id: ws.worker_id || `ws:${wsId}`,
+        name: ws.worker_name || ws.owner || 'bakeoff-candidate',
+        role: 'coder',
+        status: 'stopped',
+        workspace_id: wsId,
+        current_task: 'Bake-off 落选候选归档快照',
+        _synthetic: true,
+      };
+      return { worker, ws };
+    }
+    const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId)) || null;
+    const ws = worker ? getWorkerWorkspace(worker) : null;
+    return { worker, ws };
+  }
+
   function renderInspector() {
     const focused = el.inspectorDrawer.contains(document.activeElement) ? document.activeElement : null;
     const focusedId = focused?.getAttribute('id');
     const focusedAction = focused?.getAttribute('data-action');
     const focusedSelector = focusedId ? `#${CSS.escape(focusedId)}` : focusedAction ? `[data-action="${CSS.escape(focusedAction)}"]` : null;
-    const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
+    const { worker, ws } = resolveInspectedContext();
     if (!worker) {
       el.inspectorTitle.textContent = '工作区检查器';
       el.inspectorSubtitle.textContent = '请选择成员以检查工作区';
@@ -8618,7 +9968,6 @@ ${situation}
       return;
     }
 
-    const ws = getWorkerWorkspace(worker);
     const workerStatus = String(worker.status || 'waiting').toLowerCase();
     const workerHandle = `@${normalizeHandle(worker.name)}`;
     const roleLabel = labelRole(worker.role);
@@ -8722,7 +10071,12 @@ ${situation}
         summaryStatsParts.push(`<span class="inspector-stat-chip tint-cyan mono tabular">领先 ${escapeHtml(String(aheadCommits))} 个提交</span>`);
       }
       if (isArchived) {
-        summaryStatsParts.push('<span class="pill-badge tint-muted">归档快照</span>');
+        const archSrc = String(diffPayload.archive_source || diffPayload.source || '').toLowerCase();
+        if (archSrc === 'bakeoff_runner_up') {
+          summaryStatsParts.push('<span class="pill-badge tint-boost">落选方案归档</span>');
+        } else {
+          summaryStatsParts.push('<span class="pill-badge tint-muted">归档快照</span>');
+        }
       }
     } else if (diffError) {
       summaryStatsParts.push('<span class="muted-caption">变更检查失败</span>');
@@ -8813,7 +10167,9 @@ ${situation}
         const capturedText = formatDateTimeMinute(diffPayload.captured_at);
         const archiveSource = String(diffPayload.archive_source || diffPayload.source || 'merge').toLowerCase();
         let archiveLabel = '';
-        if (archiveSource === 'discarded_clean') {
+        if (archiveSource === 'bakeoff_runner_up') {
+          archiveLabel = `已归档的 Bake-off 落选方案变更快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
+        } else if (archiveSource === 'discarded_clean') {
           archiveLabel = `已归档的干净作废快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
         } else if (archiveSource === 'pre_cleanup') {
           archiveLabel = `已归档的清理前变更快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
@@ -8996,14 +10352,46 @@ ${situation}
   }
 
   function renderSwarmTaskGraph() {
-    const root = `<div class="overview-section-heading"><h2>任务依赖</h2><button type="button" class="btn btn-ghost btn-xs" data-swarm-overview>主协调者 · 运行概览</button></div>`;
+    const effectiveMode = effectiveRunMode();
+    const graphHeading = effectiveMode === 'teamwork'
+      ? '依赖与波次图（Dependency DAG）'
+      : effectiveMode === 'boost'
+        ? '执行与反证链路'
+        : '任务依赖';
+    const root = `<div class="overview-section-heading"><h2>${escapeHtml(graphHeading)}</h2><button type="button" class="btn btn-ghost btn-xs" data-swarm-overview>主协调者 · 运行概览</button></div>`;
     const steps = state.workflow?.steps ?? [];
     if (!steps.length) {
       return `<section class="swarm-task-map">${root}${renderMascotEmptyState('当前没有结构化步骤，暂无任务图。可切到「Mentions」查看已加载消息。')}</section>`;
     }
     const model = buildTaskGraphModel(steps, state.progressStatus?.dependency_waits ?? []);
     const { ordered, byId, business, integration, edges, outgoing, incoming, layers, missing, unordered } = model;
+    const twModel = effectiveMode === 'teamwork' ? resolveTeamworkContractsModel(state.run, steps) : null;
+    const boostModel = effectiveMode === 'boost' ? resolveBoostEvidenceModel(state.run, steps) : null;
+    const blockingUpstreamIds = new Set();
+    if (effectiveMode === 'teamwork') {
+      for (const edge of edges) {
+        if (edge.blocked && edge.previous.kind !== 'integration') {
+          blockingUpstreamIds.add(String(edge.previous.id));
+        }
+      }
+      for (const step of business) {
+        const downEdges = (outgoing.get(step.id) || []).filter((e) => e.next.kind !== 'integration');
+        if (downEdges.length > 0 && step.state !== 'done' && step.state !== 'superseded') {
+          blockingUpstreamIds.add(String(step.id));
+        }
+      }
+      if (twModel?.blockingStepIds) {
+        for (const bid of twModel.blockingStepIds) {
+          const stObj = byId.get(bid) || ordered.find((s) => String(s.id) === String(bid));
+          if (stObj && stObj.state !== 'done' && stObj.state !== 'superseded') {
+            blockingUpstreamIds.add(String(stObj.id));
+          }
+        }
+      }
+    }
+
     const selected = byId.get(state.swarmStepId)
+      ?? (effectiveMode === 'teamwork' ? ordered.find((s) => blockingUpstreamIds.has(String(s.id))) : null)
       ?? edges.find((edge) => edge.blocked)?.next
       ?? ordered.find((step) => step.state !== 'done')
       ?? ordered[0];
@@ -9050,7 +10438,7 @@ ${situation}
       const ports = adjacent.filter((item) => plotted.has(item));
       return box.top + nodeHeight * (0.25 + 0.5 * (ports.indexOf(edge) + 1) / (ports.length + 1));
     };
-    const anyBlocked = plotEdges.some((edge) => edge.blocked);
+    const anyBlocked = plotEdges.some((edge) => edge.blocked) || blockingUpstreamIds.size > 0;
     const longEdges = plotEdges.filter(({ previous, next }) => plotColumns.get(next.id) - plotColumns.get(previous.id) > 1);
     const longLanes = new Map(longEdges.map((edge, index) => [edge, index]));
     const width = 2 * padding + plotLayers.length * nodeWidth + Math.max(0, plotLayers.length - 1) * xGap;
@@ -9063,8 +10451,13 @@ ${situation}
       const top = lanePadding + padding + (maxRows - column.length) * (nodeHeight + yGap) / 2 + y * (nodeHeight + yGap);
       positions.set(step.id, {left, top});
       const label = escapeHtml(step.step_key);
+      const isBlocker = blockingUpstreamIds.has(String(step.id));
+      const waveHint = effectiveMode === 'teamwork'
+        ? (step.kind === 'integration' ? ' · 整树终验' : ` · Wave ${x + 1}`)
+        : '';
+      const blockerHint = isBlocker ? ' · 当前阻塞下游开工的上游契约节点' : '';
       const ownerChip = step.owner ? renderSwarmOverviewChip(step.owner) : '<span class="swarm-task-owner">未登记</span>';
-      return `<button type="button" class="swarm-task-node" data-swarm-step="${escapeHtml(step.id)}" aria-pressed="${step === selected}" title="${label}" style="left:${left}px;top:${top}px;width:${nodeWidth}px;height:${nodeHeight}px"><strong>${label}</strong><span class="swarm-task-node-meta">${status(step)}${ownerChip}</span></button>`;
+      return `<button type="button" class="swarm-task-node${isBlocker ? ' is-contract-blocker' : ''}" data-swarm-step="${escapeHtml(step.id)}"${isBlocker ? ' data-contract-blocker="true"' : ''} aria-pressed="${step === selected}" title="${label}${escapeHtml(waveHint + blockerHint)}" style="left:${left}px;top:${top}px;width:${nodeWidth}px;height:${nodeHeight}px"><strong>${label}${isBlocker ? ' <span class="ag-dag-blocker-tag">阻塞下游</span>' : ''}</strong><span class="swarm-task-node-meta">${status(step)}${ownerChip}</span></button>`;
     })).join('');
     const paths = plotEdges.map((edge) => {
       const {previous, next} = edge;
@@ -9079,12 +10472,47 @@ ${situation}
         const laneY = padding + (lane % 8) * 8;
         path = `M${x1} ${y1} C${x1 + 15} ${y1} ${x1 + 20} ${laneY} ${x1 + 28} ${laneY} H${x2 - 28} C${x2 - 20} ${laneY} ${x2 - 15} ${y2} ${x2} ${y2}`;
       }
-      const emphasized = selectedChain.size ? selectedChain.has(edge) : edge.blocked;
+      const blockerEdge = effectiveMode === 'teamwork' && blockingUpstreamIds.has(String(previous.id)) && next.kind !== 'integration';
+      const emphasized = selectedChain.size ? selectedChain.has(edge) : (edge.blocked || blockerEdge);
       const muted = anyBlocked && !emphasized;
-      const label = `${previous.step_key} → ${next.step_key}${edge.blocked ? '（等待）' : ''}`;
+      const waitSuffix = effectiveMode === 'teamwork' ? '（等待上游契约）' : '（等待）';
+      const label = `${previous.step_key} → ${next.step_key}${edge.blocked || blockerEdge ? waitSuffix : ''}`;
       return `<g class="swarm-task-connection" role="button" tabindex="0" data-swarm-step="${escapeHtml(next.id)}" data-swarm-edge-from="${escapeHtml(previous.id)}" aria-label="${escapeHtml(label)}"><title>${escapeHtml(label)}</title><path class="swarm-task-edge-hit" d="${path}" fill="none" stroke="transparent" stroke-width="15" pointer-events="stroke"></path><path class="swarm-task-edge ${emphasized ? 'is-blocking' : muted ? 'is-muted' : ''}" d="${path}" fill="none" marker-end="url(#swarmTaskArrow${emphasized ? 'Blocking' : ''})"></path></g>`;
     }).join('');
     const plot = nodes ? `<div class="swarm-task-viewport"><div class="swarm-task-stage" style="min-width:${width}px;height:${height}px"><svg class="swarm-task-edges" width="${width}" height="${height}" aria-label="步骤方向：前序指向后续"><defs><marker id="swarmTaskArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow" d="M0 0L10 5L0 10z"></path></marker><marker id="swarmTaskArrowBlocking" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow is-blocking" d="M0 0L10 5L0 10z"></path></marker></defs>${paths}</svg>${nodes}</div></div>` : '';
+
+    let modeGraphBannerHtml = '';
+    if (effectiveMode === 'teamwork') {
+      const blockingSteps = ordered.filter((s) => blockingUpstreamIds.has(String(s.id)));
+      const waveLabels = plotLayers.map((col, idx) => {
+        const isInt = col.length === 1 && col[0].kind === 'integration';
+        const doneC = col.filter((s) => s.state === 'done').length;
+        return `<span class="pill-badge ${doneC === col.length ? 'tint-success' : 'tint-teamwork'} tabular">${isInt ? '整树终验' : `Wave ${idx + 1} (${doneC}/${col.length})`}</span>`;
+      }).join(' <span class="muted-caption" aria-hidden="true">→</span> ');
+      modeGraphBannerHtml = `<div class="ag-dag-mode-banner is-teamwork" role="status">
+        <div class="ag-dag-mode-waves">${waveLabels}</div>
+        ${blockingSteps.length > 0
+          ? `<div class="ag-dag-blocker-strip"><span class="pill-badge tint-warning">当前阻塞下游契约节点 · ${blockingSteps.length}</span>${blockingSteps.map((s) => button(s)).join(' ')}</div>`
+          : '<span class="pill-badge tint-success">上游契约节点均已畅通</span>'}
+      </div>`;
+    } else if (effectiveMode === 'boost' && boostModel) {
+      const hasRepro = boostModel.reproBaselines.length > 0;
+      const allGreen = hasRepro && boostModel.reproBaselines.every((r) => r.green_passed);
+      const activeBiz = business.filter((s) => s.state !== 'superseded');
+      const bizDone = activeBiz.length > 0 && activeBiz.every((s) => s.state === 'done');
+      const hasChallenge = boostModel.findings.length > 0 || steps.some((s) => Boolean(s.checkpoint?.challenge));
+      const openHigh = (boostModel.findingCounts?.critical || 0) + (boostModel.findingCounts?.high || 0);
+      const eqDone = boostModel.mergeEquivalence.length > 0 || integration?.state === 'done' || state.run?.status === 'completed';
+      const stages = [
+        { label: '① Red 失败复现', sub: hasRepro ? `${boostModel.reproBaselines.length} 项基线已锁定` : '按需复现基线', cls: hasRepro ? 'is-done' : 'is-pending' },
+        { label: boostModel.bakeoff?.enabled ? '② A/B 候选修复' : '② 单主线修复', sub: bizDone ? '实现已收口' : '修复推进中', cls: bizDone ? 'is-done' : 'is-active' },
+        { label: '③ Challenge 反证', sub: hasChallenge ? (openHigh > 0 ? `未决高危 ${openHigh}` : `已审计 (${boostModel.findings.length} 条反例)`) : '待独立质询', cls: openHigh > 0 ? 'is-warn' : (hasChallenge ? 'is-done' : 'is-pending') },
+        { label: '④ Green 终验等树', sub: eqDone || allGreen ? '通过验证收口' : '等待终验', cls: eqDone || allGreen ? 'is-done' : 'is-pending' },
+      ];
+      modeGraphBannerHtml = `<div class="ag-boost-chain" role="group" aria-label="执行与反证链路">
+        ${stages.map((st) => `<div class="ag-boost-chain-node ${st.cls}"><strong>${escapeHtml(st.label)}</strong><span>${escapeHtml(st.sub)}</span></div>`).join('<span class="ag-wave-arrow" aria-hidden="true">→</span>')}
+      </div>`;
+    }
 
     const rows = [...plotLayers.flat(), ...unordered].map((step) => `<li class="swarm-task-list-row"><div class="swarm-task-list-title">${button(step)}${status(step)}${step.owner ? renderSwarmOverviewChip(step.owner) : '<span class="swarm-task-owner">未登记</span>'}</div><div class="swarm-task-links">前序 ${related(step, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(step, outgoing, 'next')}</div></li>`).join('');
     const list = rows ? `<ul class="swarm-task-list${unordered.length ? ' is-invalid' : ''}" aria-label="任务依赖列表">${rows}</ul>` : '';
@@ -9094,8 +10522,12 @@ ${situation}
     const next = renderSwarmNext(statuses.get(selected.id), byId);
     const detailPeople = `${selected.kind === 'integration' ? '' : renderSwarmOverviewRoleChip('原作者', selected.owner)}${renderSwarmOverviewRoleChip('验收者', selected.verifier)}`;
     const detail = `<section class="swarm-task-detail" aria-labelledby="swarmTaskDetailHeading"><div class="overview-section-heading"><h3 id="swarmTaskDetailHeading" tabindex="-1">${escapeHtml(selected.step_key)}</h3>${status(selected)}</div><div class="swarm-task-links">${detailPeople}</div>${next ? `<p class="muted-caption">下一步：${next}</p>` : ''}<div class="swarm-task-links">前序 ${related(selected, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(selected, outgoing, 'next')}</div><div class="swarm-task-links">证据 ${renderSwarmStepEvidence(selected, true)}</div></section>`;
-    const legend = anyBlocked ? '箭头：前序 → 后续；强调线：登记为等待的连接。' : '箭头：前序 → 后续。';
-    return `<section class="swarm-task-map">${root}<p class="muted-caption">${legend}仅显示当前登记，不回放历史任务状态。</p>${invalid}${absent}<div class="swarm-task-layout"><div>${plot}${list}${gate}</div>${detail}</div></section>`;
+    const legend = anyBlocked
+      ? (effectiveMode === 'teamwork'
+          ? '箭头：前序 → 后续；强调线：登记为等待或阻塞下游契约的连接。'
+          : '箭头：前序 → 后续；强调线：登记为等待的连接。')
+      : '箭头：前序 → 后续。';
+    return `<section class="swarm-task-map">${root}${modeGraphBannerHtml}<p class="muted-caption">${legend}仅显示当前登记，不回放历史任务状态。</p>${invalid}${absent}<div class="swarm-task-layout"><div>${plot}${list}${gate}</div>${detail}</div></section>`;
   }
 
   function hexPolygonPoints(cx, cy, r) {
@@ -9453,8 +10885,8 @@ ${situation}
   }
 
   function exportCurrentSwarmGraph() {
-    const view = state.swarmGraphView === 'hive' ? 'hive' : 'mentions';
-    const host = view === 'hive' ? el.swarmHiveGraph : el.graphCanvasHost;
+    const view = state.swarmGraphView === 'hive' ? 'hive' : state.swarmGraphView === 'tasks' ? 'tasks' : 'mentions';
+    const host = view === 'hive' ? el.swarmHiveGraph : view === 'tasks' ? el.swarmTaskGraph : el.graphCanvasHost;
     const svgEl = host?.querySelector?.('svg');
     if (!svgEl) {
       showToast('暂无可导出图形', '当前视图没有可导出的关系图 SVG。', 'warning');
@@ -9529,6 +10961,14 @@ ${situation}
 
   function renderRelationshipTab() {
     const swarm = isSwarmDashboard();
+    const effMode = effectiveRunMode();
+    if (el.swarmGraphTasksBtn) {
+      el.swarmGraphTasksBtn.textContent = effMode === 'teamwork'
+        ? '依赖与波次'
+        : effMode === 'boost'
+          ? '执行与反证链'
+          : '依赖';
+    }
     const tasks = swarm && state.swarmGraphView === 'tasks';
     const hive = swarm && state.swarmGraphView === 'hive';
     const mentions = !tasks && !hive;
@@ -9806,8 +11246,7 @@ ${situation}
       }
       if (matched) {
         matched.open = true;
-        const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
-        const ws = getWorkerWorkspace(worker);
+        const { ws } = resolveInspectedContext();
         if (ws) {
           const openMap = state.diffOpenFilesByWorkspace.get(ws.id) || new Map();
           const key = matched.getAttribute('data-diff-file') || matched.getAttribute('data-diff-index') || '0';
@@ -9862,10 +11301,16 @@ ${situation}
         state.inspectorBannerByWorkspace.delete(workspaceId);
         const p = preview.preview || preview.result || preview;
         const hasConflicts = Boolean(p.has_conflicts || (Array.isArray(p.conflict_files) && p.conflict_files.length > 0));
+        const roViolations = Array.isArray(p.readonly_violations) ? p.readonly_violations : [];
+        const blockedNoConflict = !hasConflicts && (p.can_merge === false || Boolean(p.dirty_main_repo) || roViolations.length > 0);
         showToast(
-          hasConflicts ? '合并预检发现冲突' : '合并预检无冲突',
-          hasConflicts ? '请在右侧工作区检查器查看冲突文件列表。' : '当前分支可安全合入目标分支。',
-          hasConflicts ? 'warning' : 'success'
+          hasConflicts ? '合并预检发现冲突' : blockedNoConflict ? '无文件冲突 · 暂不可合入' : '合并预检无冲突',
+          hasConflicts
+            ? '请在右侧工作区检查器查看冲突文件列表。'
+            : blockedNoConflict
+              ? (p.summary || '存在未提交主仓改动或只读路径越界，请在检查器查看详情。')
+              : '当前分支可安全合入目标分支。',
+          hasConflicts || blockedNoConflict ? 'warning' : 'success'
         );
       } else if ((action === 'status-stopped' || action === 'status-killed') && workerId) {
         const nextStatus = action === 'status-stopped' ? 'stopped' : 'killed';
@@ -9942,6 +11387,7 @@ ${situation}
 
   async function selectWorkerAndOpenInspector(workerId) {
     if (!workerId) return;
+    state.selectedWorkspaceId = null;
     state.selectedWorkerId = workerId;
     setInspectorOpen(true);
     renderWorkers();
@@ -9953,6 +11399,22 @@ ${situation}
     if (ws) {
       await loadWorkspaceDiff(ws.id);
     }
+  }
+
+  async function selectWorkspaceForDiff(workspaceId, workerId = '') {
+    if (!workspaceId) return;
+    state.selectedWorkspaceId = String(workspaceId);
+    const matchedWorker = workerId
+      ? state.workers.find((w) => String(w.id) === String(workerId))
+      : state.workers.find((w) => String(w.workspace_id || '') === String(workspaceId));
+    if (matchedWorker) {
+      state.selectedWorkerId = matchedWorker.id;
+    }
+    setInspectorOpen(true);
+    renderWorkers();
+    renderInspector();
+    el.inspectorTitle.focus();
+    await loadWorkspaceDiff(String(workspaceId));
   }
 
   // ---------- 存储与清理管理面板 ----------
@@ -10747,6 +12209,7 @@ ${situation}
       }
       else if (target.dataset.openSeq) jumpToSeqRow(target.dataset.openSeq);
       else if (target.dataset.swarmStep) showSwarmStep(target.dataset.swarmStep);
+      else if (target.dataset.bakeoffDiffWs) selectWorkspaceForDiff(target.dataset.bakeoffDiffWs, target.dataset.bakeoffWorker || '');
       else if (target.dataset.workerId) selectWorkerAndOpenInspector(target.dataset.workerId);
     });
     el.swarmTaskGraph.addEventListener('toggle', trackOverviewDetails, true);
@@ -10780,6 +12243,7 @@ ${situation}
     });
     el.swarmHiveGraph.addEventListener('toggle', trackOverviewDetails, true);
     el.swarmGraphHiveBtn.addEventListener('click', () => {
+      state.swarmGraphViewUserSet = true;
       state.swarmGraphView = 'hive';
       stopGraphReplay();
       renderRelationshipTab();
@@ -10802,11 +12266,13 @@ ${situation}
       }
     });
     el.swarmGraphTasksBtn.addEventListener('click', () => {
+      state.swarmGraphViewUserSet = true;
       state.swarmGraphView = 'tasks';
       stopGraphReplay();
       renderRelationshipTab();
     });
     el.swarmGraphMentionsBtn.addEventListener('click', () => {
+      state.swarmGraphViewUserSet = true;
       state.swarmGraphView = 'mentions';
       renderRelationshipTab();
       el.swarmGraphMentionsBtn.focus();
@@ -10841,8 +12307,7 @@ ${situation}
       setInspectorOpen(nextOpen);
       if (nextOpen) {
         renderInspector();
-        const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
-        const ws = getWorkerWorkspace(worker);
+        const { ws } = resolveInspectedContext();
         if (ws && !state.diffByWorkspace.has(ws.id)) {
           loadWorkspaceDiff(ws.id, { silent: true });
         }
@@ -11386,8 +12851,7 @@ ${situation}
     el.humanMessageForm.addEventListener('submit', handleHumanSubmit);
 
     el.refreshDiffBtn.addEventListener('click', async () => {
-      const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
-      const ws = getWorkerWorkspace(worker);
+      const { ws } = resolveInspectedContext();
       if (ws) {
         await loadWorkspaceDiff(ws.id);
       }
@@ -11404,8 +12868,7 @@ ${situation}
       const detail = evt.target;
       if (!detail || !detail.isConnected) return;
       if (detail.classList?.contains('diff-file-block')) {
-        const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
-        const ws = getWorkerWorkspace(worker);
+        const { ws } = resolveInspectedContext();
         if (ws) {
           const openMap = state.diffOpenFilesByWorkspace.get(ws.id) || new Map();
           const key = detail.getAttribute('data-diff-file') || detail.getAttribute('data-diff-index') || '0';

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -110,6 +110,9 @@ def _json_dumps(value: Any, default_empty: str) -> str:
 
 INTEGRATION_GATE_KEY = "integration_gate"
 DEFAULT_INTEGRATION_GATE = "run_final"
+PACKET_CONTRACTS_KEY = "packet_contracts"
+VALID_TASK_PACKET_STATUSES = frozenset({"frozen", "draft_review", "active", "draft"})
+_PROTECTED_RUN_METADATA_KEYS = (PACKET_CONTRACTS_KEY, "boost_bakeoff")
 
 
 def _with_integration_gate(metadata: dict[str, Any] | str | None) -> dict[str, Any]:
@@ -135,9 +138,15 @@ def _keep_integration_gate(metadata: dict[str, Any] | str, existing_json: str | 
     new = meta.get(INTEGRATION_GATE_KEY, old)
     if new != old:
         raise ValueError(f"{INTEGRATION_GATE_KEY} is frozen when the run is created")
+    merged = dict(meta)
+    if isinstance(existing, dict):
+        for key in _PROTECTED_RUN_METADATA_KEYS:
+            if key in existing and key not in merged:
+                merged[key] = existing[key]
     if old is None:
-        return meta
-    return {**meta, INTEGRATION_GATE_KEY: old}
+        return merged
+    merged[INTEGRATION_GATE_KEY] = old
+    return merged
 
 
 def _json_loads(raw: str | None, fallback: Any) -> Any:
@@ -320,7 +329,152 @@ def _run_from_row(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _task_packet_from_row(row: sqlite3.Row) -> dict[str, Any]:
+def _normalize_task_packet_status(status: str | None) -> str:
+    if status is None:
+        return "frozen"
+    if not isinstance(status, str) or not status.strip() or "\0" in status:
+        raise ValueError("Task packet status must be a non-empty string")
+    clean = status.strip()
+    if clean not in VALID_TASK_PACKET_STATUSES:
+        raise ValueError(
+            f"Invalid task packet status {status!r}; expected 'draft_review' or 'frozen'"
+        )
+    return "frozen" if clean == "active" else clean
+
+
+def _normalize_contract_str_list(values: list[str] | None, field_name: str) -> list[str]:
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise ValueError(f"{field_name} must be a list of strings")
+    result: list[str] = []
+    for index, item in enumerate(values):
+        if not isinstance(item, str) or not item.strip() or "\0" in item:
+            raise ValueError(f"{field_name}[{index}] must be a non-empty string")
+        result.append(item.strip())
+    return result
+
+
+def _normalize_interface_contracts(
+    contracts: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if contracts is None:
+        return []
+    if not isinstance(contracts, list):
+        raise ValueError("interface_contracts must be a list of objects")
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for index, raw in enumerate(contracts):
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"interface_contracts[{index}] must be an object")
+        entry = dict(raw)
+        raw_id = entry.get("id")
+        if raw_id is None:
+            cid = f"contract_{index + 1}"
+        else:
+            if not isinstance(raw_id, str) or not raw_id.strip() or "\0" in raw_id:
+                raise ValueError(
+                    f"interface_contracts[{index}].id must be a non-empty string"
+                )
+            cid = raw_id.strip()
+        if cid in seen_ids:
+            raise ValueError(f"Duplicate interface_contracts id: {cid!r}")
+        seen_ids.add(cid)
+        entry["id"] = cid
+        for str_key in ("kind", "title", "signature", "producer_step_key", "verify_hint"):
+            if str_key in entry and entry[str_key] is not None:
+                val = entry[str_key]
+                if not isinstance(val, str) or "\0" in val:
+                    raise ValueError(
+                        f"interface_contracts[{index}].{str_key} must be a string"
+                    )
+                entry[str_key] = val.strip()
+        entry["consumer_step_keys"] = _normalize_contract_str_list(
+            entry.get("consumer_step_keys"),
+            f"interface_contracts[{index}].consumer_step_keys",
+        )
+        entry["contract_files"] = _normalize_contract_str_list(
+            entry.get("contract_files"),
+            f"interface_contracts[{index}].contract_files",
+        )
+        normalized.append(entry)
+    return normalized
+
+
+def extract_packet_contract(
+    run_metadata: Mapping[str, Any] | str | None,
+    version: int,
+    *,
+    fallback_status: str | None = None,
+) -> dict[str, Any]:
+    """Extract structured packet contract fields for ``version`` from ``runs.metadata_json``."""
+    if isinstance(run_metadata, str):
+        meta_obj = _json_loads(run_metadata, {})
+    elif isinstance(run_metadata, Mapping):
+        meta_obj = run_metadata
+    else:
+        meta_obj = {}
+    default_status = (
+        "frozen"
+        if fallback_status in (None, "", "active")
+        else str(fallback_status)
+    )
+    contracts_map = (
+        meta_obj.get(PACKET_CONTRACTS_KEY)
+        if isinstance(meta_obj, Mapping)
+        else None
+    )
+    raw_entry = (
+        contracts_map.get(str(int(version)))
+        if isinstance(contracts_map, Mapping)
+        else None
+    )
+    if not isinstance(raw_entry, Mapping):
+        return {
+            "status": default_status,
+            "locked_decisions": [],
+            "non_goals": [],
+            "shared_readonly_paths": [],
+            "interface_contracts": [],
+        }
+    raw_status = raw_entry.get("status")
+    resolved_status = (
+        ("frozen" if raw_status in (None, "", "active") else str(raw_status))
+        if raw_status is not None
+        else default_status
+    )
+    raw_ld = raw_entry.get("locked_decisions")
+    raw_ng = raw_entry.get("non_goals")
+    raw_ro = raw_entry.get("shared_readonly_paths")
+    raw_ic = raw_entry.get("interface_contracts")
+    return {
+        "status": resolved_status,
+        "locked_decisions": list(raw_ld) if isinstance(raw_ld, list) else [],
+        "non_goals": list(raw_ng) if isinstance(raw_ng, list) else [],
+        "shared_readonly_paths": list(raw_ro) if isinstance(raw_ro, list) else [],
+        "interface_contracts": (
+            [dict(item) if isinstance(item, Mapping) else item for item in raw_ic]
+            if isinstance(raw_ic, list)
+            else []
+        ),
+    }
+
+
+def _task_packet_from_row(
+    row: sqlite3.Row | Mapping[str, Any],
+    run_metadata: Mapping[str, Any] | str | None = None,
+) -> dict[str, Any]:
+    keys = row.keys()
+    effective_meta = (
+        run_metadata
+        if run_metadata is not None
+        else (row["run_metadata_json"] if "run_metadata_json" in keys else None)
+    )
+    contract = extract_packet_contract(
+        effective_meta,
+        int(row["version"]),
+        fallback_status=row["status"],
+    )
     return {
         "id": row["id"],
         "run_id": row["run_id"],
@@ -331,7 +485,11 @@ def _task_packet_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "file_ownership_json": row["file_ownership_json"],
         "acceptance_criteria": _json_loads(row["acceptance_criteria_json"], []),
         "acceptance_criteria_json": row["acceptance_criteria_json"],
-        "status": row["status"],
+        "locked_decisions": contract["locked_decisions"],
+        "non_goals": contract["non_goals"],
+        "shared_readonly_paths": contract["shared_readonly_paths"],
+        "interface_contracts": contract["interface_contracts"],
+        "status": contract["status"],
         "created_at": row["created_at"],
     }
 
@@ -1886,11 +2044,22 @@ class Database:
         goal: str,
         file_ownership: dict[str, Any] | list[Any] | str | None = None,
         acceptance_criteria: list[Any] | dict[str, Any] | str | None = None,
-        status: str = "active",
+        status: str | None = "frozen",
+        locked_decisions: list[str] | None = None,
+        non_goals: list[str] | None = None,
+        shared_readonly_paths: list[str] | None = None,
+        interface_contracts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Persist a new monotonically versioned task packet for run_id."""
         ownership_json = _json_dumps(file_ownership, "{}")
         criteria_json = _json_dumps(acceptance_criteria, "[]")
+        resolved_status = _normalize_task_packet_status(status)
+        norm_locked = _normalize_contract_str_list(locked_decisions, "locked_decisions")
+        norm_non_goals = _normalize_contract_str_list(non_goals, "non_goals")
+        norm_readonly = _normalize_contract_str_list(
+            shared_readonly_paths, "shared_readonly_paths"
+        )
+        norm_contracts = _normalize_interface_contracts(interface_contracts)
         now = time.time()
         pkt_id = _new_id("pkt")
         with self.transaction() as conn:
@@ -1942,10 +2111,26 @@ class Database:
                     goal,
                     ownership_json,
                     criteria_json,
-                    status,
+                    resolved_status,
                     now,
                 ),
             )
+            run_meta_raw = _json_loads(run_row["metadata_json"], {})
+            run_meta = dict(run_meta_raw) if isinstance(run_meta_raw, dict) else {}
+            existing_contracts = run_meta.get(PACKET_CONTRACTS_KEY)
+            packet_contracts = (
+                dict(existing_contracts) if isinstance(existing_contracts, dict) else {}
+            )
+            packet_contracts[str(next_version)] = {
+                "status": resolved_status,
+                "locked_decisions": norm_locked,
+                "non_goals": norm_non_goals,
+                "shared_readonly_paths": norm_readonly,
+                "interface_contracts": norm_contracts,
+            }
+            run_meta[PACKET_CONTRACTS_KEY] = packet_contracts
+            new_run_meta_json = _json_dumps(run_meta, "{}")
+
             if run_row["workflow_version"] == 1:
                 conn.execute("UPDATE workflow_steps SET state='planned', packet_version=?, checkpoint_json='{}', revision=revision+1, contract_revision=contract_revision+1 WHERE run_id=?", (next_version, run_id))
             elif run_row["workflow_version"] in {2, 3, 4, 5}:
@@ -1959,6 +2144,7 @@ class Database:
                             "coordinator_local_boundaries", "local_revision_boundaries",
                             "native_observations", "owner_last_dispatch_at", "last_failure_at",
                             "pending_owner_path", "pending_verifier_path", "frozen_verifier_binding",
+                            "repro_baseline",
                         ) if key in checkpoint})
                         if "source_root" not in retained:
                             admission = checkpoint.get("admission")
@@ -1970,13 +2156,14 @@ class Database:
                     conn.execute("UPDATE workflow_steps SET state=?,packet_version=?,checkpoint_json=?,revision=revision+1,contract_revision=contract_revision+1 WHERE id=?",
                                  (state, next_version, self.dump_checkpoint(conn, retained), step["id"]))
             conn.execute(
-                "UPDATE runs SET updated_at = ? WHERE id = ?;", (now, run_id)
+                "UPDATE runs SET metadata_json = ?, updated_at = ? WHERE id = ?;",
+                (new_run_meta_json, now, run_id),
             )
             row = conn.execute(
                 "SELECT * FROM task_packets WHERE id = ?;", (pkt_id,)
             ).fetchone()
             assert row is not None
-            return _task_packet_from_row(row)
+            return _task_packet_from_row(row, new_run_meta_json)
 
     def get_task_packet(
         self, run_id: str, *, version: int | None = None
@@ -1984,12 +2171,23 @@ class Database:
         with self.read_connection() as conn:
             if version is None:
                 row = conn.execute(
-                    "SELECT * FROM task_packets WHERE run_id = ? ORDER BY version DESC LIMIT 1;",
+                    """
+                    SELECT tp.*, r.metadata_json AS run_metadata_json
+                    FROM task_packets AS tp
+                    LEFT JOIN runs AS r ON r.id = tp.run_id
+                    WHERE tp.run_id = ?
+                    ORDER BY tp.version DESC LIMIT 1;
+                    """,
                     (run_id,),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT * FROM task_packets WHERE run_id = ? AND version = ?;",
+                    """
+                    SELECT tp.*, r.metadata_json AS run_metadata_json
+                    FROM task_packets AS tp
+                    LEFT JOIN runs AS r ON r.id = tp.run_id
+                    WHERE tp.run_id = ? AND tp.version = ?;
+                    """,
                     (run_id, int(version)),
                 ).fetchone()
             return _task_packet_from_row(row) if row is not None else None
@@ -1997,7 +2195,13 @@ class Database:
     def list_task_packets(self, run_id: str) -> list[dict[str, Any]]:
         with self.read_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM task_packets WHERE run_id = ? ORDER BY version ASC;",
+                """
+                SELECT tp.*, r.metadata_json AS run_metadata_json
+                FROM task_packets AS tp
+                LEFT JOIN runs AS r ON r.id = tp.run_id
+                WHERE tp.run_id = ?
+                ORDER BY tp.version ASC;
+                """,
                 (run_id,),
             ).fetchall()
             return [_task_packet_from_row(r) for r in rows]

@@ -1,8 +1,10 @@
 # 三重编排器 · Tri Orchestrator
 
-Tri Orchestrator 是一个在本机运行的 Codex 多代理编排插件，提供 `$boost`（单目标快攻）、`$teamwork`（契约与里程碑协同）和 `$swarm`（分频道并行推进）三种协作模式。作者在物理隔离的工作区（Git 本地克隆 / `worktree` 或逐文件复核 SHA-256 的目录快照）中修改代码，独立验收者运行冻结的命令清单并出具盲审回执，多步任务全量合入后统一执行一次整树终验（`run_final`），里程碑进度实时同步至 Codex `update_plan` 并由四组会话钩子防早退与断线恢复。
+## **⚠️ 此工具主要开发于 Swarm 模式，对于 Boost 和 Teamwork 模式的开发并未经过严格测试。**
 
-配套的本机网页控制台（`http://127.0.0.1:18790`）在三种模式下统一提供像素龙娘五态角色视觉、环形进度与内联展开的验收证据卡、首屏分文件折叠 Diff 的工作区检查器（合入与清理前自动归档轻量 Diff 快照，目录清理后仍可复盘变更）、Hive / Mentions / 依赖三视图关系图，以及带实时消费回执徽章的人工消息与成员控制。
+Tri Orchestrator 是一个在本机运行的 Codex 多代理编排插件，按三类协作场景分化编排内核：**`$boost`（单目标极速攻坚与反证）**提供 `boost_begin` 一键开局、可选 `Red → Green` 红灯复现基线、`tri-orchestrator-challenge` 多切片只读反证（或双工作区 A/B 择优），并在干净单工作区满足等树证明时免去二次整树终验；**`$teamwork`（契约冻结与波次流水线）**在任务包中冻结锁定决策、禁改只读公共路径与跨模块接口契约，通过 `prepare_wave` 按波次批量建仓派发，并在上游合入后自动将 `wave_handoff_pack` 契约指纹注入下游；**`$swarm`（分频道并行推进）**通过 `#seq` 分频道增量消息板协调多条独立工作线并行实现。所有委派作者均在物理隔离的工作区（Git 本地克隆 / `worktree` 或逐文件复核 SHA-256 的目录快照）中修改代码，独立验收者运行冻结的命令清单并出具盲审回执，多步任务全量合入后统一执行一次整树终验（`run_final`），里程碑进度实时同步至 Codex `update_plan` 并由四组会话钩子防早退与断线恢复。
+
+配套的本机网页控制台（`http://127.0.0.1:18790`）在同一套 v2 四视图与像素龙娘五态角色骨架下，按模式提供首屏专属核心证据卡（`/boost` 的「攻坚与反证证据卡」、`/teamwork` 的 `draft_review` 待确认顶栏与「架构契约与波次门禁卡」、`/swarm` 的多工作线并发卡片与频道动态），并统一提供环形进度与内联展开的验收证据、首屏分文件折叠 Diff 的工作区检查器（合入、A/B 落选与清理前自动归档轻量 Diff 快照，目录清理后仍可复盘变更）、按模式默认定位的关系图，以及带实时消费回执徽章的人工消息与成员控制。
 
 ## 安装
 
@@ -17,7 +19,7 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.9`，`tri_orchestrator` 应为已启用。命令中的 `@v1.0.9` 固定最新发行标签；若要直接跟踪 `main` 分支获取标签之后的最新提交（如 Boost / Teamwork 统一 v2 概览、工作区 Diff 归档与人工干预重构），去掉 `@v1.0.9`（下方克隆源码时去掉 `--branch v1.0.9`）即可。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.9`，`tri_orchestrator` 应为已启用。命令中的 `@v1.0.9` 固定最新发行标签；若要直接跟踪 `main` 分支获取标签之后的最新提交（如 Boost / Teamwork 内核差异化、统一 v2 控制台、工作区 Diff 归档与人工干预重构），去掉 `@v1.0.9`（下方克隆源码时去掉 `--branch v1.0.9`）即可。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
@@ -53,8 +55,8 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
 | 情况 | 用法与执行过程 |
 | --- | --- |
-| 修一个边界清楚的问题，需要另一个人验收 | **`$boost`**：先定允许修改的文件和通过条件。简单改动由主会话实现（Solo），需要隔离才委派作者。独立验收者针对候选内容运行检查，协调者抽查差异和输出；不通过交回原作者，仍由原验收者复验。 |
-| 多人要一起做，但接口、验收标准或文件归属还没定 | **`$teamwork`**：先澄清需求，把接口、每个人能改的文件、验收条件和合入顺序写进任务包。作者在各自工作区实现并先过候选验收，按顺序合入后由独立验收者对整棵目录树做一次终验（`run_final`）。后续里程碑依赖前一步时，等候选验收及必要的交接确认完成再开工。 |
+| 修一个边界清楚或易漏边界的问题，需要独立验收与反证 | **`$boost`**：用 `boost_begin` 一步冻结文件归属与验收条件并开局（简单改动走主会话 Solo，需隔离走单仓委派，存在竞争修法时可选 `bakeoff_variants` 双工作区 A/B 竞速择优）。支持可选先红后绿（`fail_before_fix`）复现基线；独立验收者运行冻结命令清单与 `tri-orchestrator-challenge` 2–3 路只读反证切片（未消项的 `critical` / `high` 反例硬性阻断 `PASS`），不通过交回原作者、仍由原验收者复验。干净单工作区（或 A/B 胜出单仓）合入后满足等树证明（`single_workspace_equivalence_proof`）且无外部漂移时，免去重复的 `request_final_verify` 直接关单。 |
+| 多人要一起做，但跨层接口、只读公共边界或文件归属还没定 | **`$teamwork`**：先澄清需求，在任务包中冻结文件归属、验收条件及结构化契约（`locked_decisions`、`non_goals`、`shared_readonly_paths`、`interface_contracts`），需要用户先拍板架构时可设 `status="draft_review"` 确认门（`plan_gate`），派发前自动校验只读路径零冲突与接口提供方/消费方依赖拓扑。同波次并行步骤通过 `prepare_wave` 批量建仓派发；上游波次通过候选验收并正式合入主树后，自动生成带契约文件 SHA-256 指纹的 `wave_handoff_pack` 注入下游作者（单主会话默认 `handoff_required=False`，免去自我 `handoff`），全部波次合入后做一次整树终验（`run_final`）。 |
 | 工作已拆清，有几条能独立推进且需要持续交接的工作线 | **`$swarm`**：每位作者只写自己的工作区。结果、阻塞和交接发到带 `#seq` 编号的消息板，聊天里报编号即可。协调者按编号增量查看，收到通过的候选后依次合入，全量合入后再做一次整树终验。 |
 | 改一段文档，或几项操作都要写同一台设备、账号、存档 | **用原生 Codex**。对同一资源的写入和验证串行做，不必为了用插件额外开任务。 |
 
@@ -101,22 +103,23 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 | --- | --- |
 | 某项任务在哪个会话？ | 左侧栏按项目、会话、轮次展开，支持按状态（进行中 / 已完结）、工作模式（仅本模式 / 全部工作模式）与来源（桌面端 / CLI）筛选，也能识别尚未发起编排的纯 Codex 对话；`Ctrl+K` 可跨项目搜索。「概览」页顶部目标卡展示模式标签（Boost 标注本地 Solo 或委派执行；Teamwork 展示任务包版本、文件归属覆盖与计划就绪状态条）、主模型及模型分布，顶栏可导出完整 Markdown 或 JSON 复盘报告。 |
 | 卡在实现、验收还是等合入？ | 「概览」页展示「进行中」实时步骤列表与「运行进度」环形卡片（展开可查关单状态、本轮集成状态与「已完成 / 接下来」分组）。在「执行步骤 / 分工步骤 / 工作线程」卡片点右侧箭头即可就地展开逐条验收标准（`PASS` / `FAIL` / 待验收）、负责成员与 SHA-256 实测命令证据；底部折叠区「运行详情与高级诊断」保留触发原话、执行目录、原生动作对账及完整流程明细。所有步骤已完成但整轮仍活跃时，应由协调者收尾。 |
-| 成员改了哪些文件？清理后还能看吗？ | 点击任意成员打开右侧「工作区检查器」：首屏直接展示工作区状态、快捷操作（打开本地目录、合并冲突预检、复制路径、刷新 Diff、清理已合入工作区）、变更文件状态清单（点击文件名自动定位并展开对应差异块）以及**分文件可折叠彩色 Diff**；模型、线程 ID、Git 分支、测试端口与二级辅助子代理树收折在底部「技术详情与环境」。工作区在合入及清理前会自动持久化轻量 Diff 归档快照，任务收尾删除 `.swarm-workspaces/` 目录后仍可复盘已归档的合入变更（旧版未留档的历史清理记录会明确提示无归档）。 |
+| 各模式首屏有哪些专属证据与门禁？ | **`/boost`** 首屏展示**「攻坚与反证证据卡」**：包含 `Red → Green` 复现对照条（修复前失败退出码与回执 vs 修复后通过回执）、`Challenge Findings` 多切片分级反例面板（按 `critical` / `high` / `medium` 展示文件行号、反例输入、「已修复 / 已驳回 / 待消项」徽章与驳回依据）、单仓等树证明徽章，以及启用 `bakeoff` 时的 A/B 双候选对比表（通过项、实测耗时、胜出合入标记与「查看落选归档 Diff」一键入口）。**`/teamwork`** 在 `status="draft_review"` 时于目标卡上方醒目展示「待确认架构契约与文件归属矩阵」确认顶栏，冻结后展示**「架构契约与波次门禁卡」**：包含 `locked_decisions` / `non_goals` 折叠摘要条、跨模块接口契约矩阵（接口签名、`提供方 → 消费方`、契约文件 SHA-256 指纹与「上游合入就绪 / 等待上游合入」状态徽章）、`shared_readonly_paths` 只读零越界徽章及 `Wave 1 → Wave 2 → 整树终验` 波次进度带。历史旧任务无新增元数据时平滑回退既有卡片。 |
+| 成员改了哪些文件？清理后还能看吗？ | 点击任意成员打开右侧「工作区检查器」：首屏直接展示工作区状态、快捷操作（打开本地目录、合并冲突预检、复制路径、刷新 Diff、清理已合入工作区）、变更文件状态清单（点击文件名自动定位并展开对应差异块）以及**分文件可折叠彩色 Diff**；模型、线程 ID、Git 分支、测试端口与二级辅助子代理树收折在底部「技术详情与环境」。工作区在合入、A/B 竞速落选（`bakeoff_runner_up`）及清理前会自动持久化轻量 Diff 归档快照，任务收尾删除 `.swarm-workspaces/` 目录后仍可复盘已归档的变更（旧版未留档的历史清理记录会明确提示无归档）。 |
 | 如何下发人工消息或紧急暂停成员？ | 底部「发送人工消息」仅在活跃任务显示（切到已完结任务自动隐藏，并按 `run_id` 暂存未发送草稿）。发送目标精简为**「发给协调者」**（默认，由协调者统筹决策并留痕）和**「转达给指定成员」**（单选活跃已绑定成员，进入 `send_message` 转达队列，避免手填 `@` 歧义），展开「高级」可切换频道；发送后消息卡实时展示消费状态徽章（`待协调者处理`、`待转达 @成员`、`转达中`、`已转达`、`协调者已处理`、`转达待核对`、`转达失败`、`任务结束前未处理`）。检查器中的「请求暂停 / 请求结束任务」仅对活跃可控制成员或已有控制记录的成员显示，提交后展示等待协调者轮询计时、恢复说明与执行回执。 |
-| 如何找较早的日志或回放协作关系？ | 消息板默认隐藏 `@workflow` 系统流转日志（勾选「显示系统日志」可开启，输入 `#序号` 回车定位时自动显示），首屏显示本轮最新 100 条，点「加载更早消息」向前翻页；JSON 和 Markdown 导出均包含导出开始时的完整历史、首末序号和条数。「关系图」提供 **Hive**（支持 0.5×–4× 倍速与匀速/按时间间隔回放，当前消息涉及的收发成员同步播放龙娘工作动画）、**Mentions**（`@提及` 与 `@all` 拓扑、辅助子代理节点开关）和**依赖**三视图，支持一键导出高清 PNG。 |
+| 如何找较早的日志或回放协作关系？ | 消息板默认隐藏 `@workflow` 系统流转日志（勾选「显示系统日志」可开启，输入 `#序号` 回车定位时自动显示），`/boost` 消息板隐藏多频道切换条仅保留单流事件时间线，首屏显示本轮最新 100 条，点「加载更早消息」向前翻页；JSON 和 Markdown 导出均包含导出开始时的完整历史、首末序号和条数。「关系图」提供 **Hive**（支持 0.5×–4× 倍速与匀速/按时间间隔回放，当前消息涉及的收发成员同步播放龙娘工作动画）、**Mentions**（`@提及` 与 `@all` 拓扑、辅助子代理节点开关）和**依赖（Dependency DAG）**等视图并支持一键导出高清 PNG：`/boost` 默认打开简洁「执行与反证链路」，`/teamwork` 默认打开 **Dependency DAG** 并高亮当前阻塞下游开工的上游契约节点，`/swarm` 默认打开 **Hive** 视图。 |
 | 心跳超时，要重派吗？ | 心跳超时不是进程死亡的证明。先查工作区差异、最后一条消息和 Codex 中原线程的实际状态；原成员空闲时接续原线程。守护进程不会自动重启成员。 |
-| 派单响应丢了怎么办？ | 用 `inbox_get` 按原来的轮次、发送者和消息键查回票据。`not_visible_yet` 不表示写入失败；`needs_reconciliation` 表示要核对原线程实际执行情况。无法确认时保留工作区，不另起一轮重复派单。Solo 本地开工没有作者票据，按原 `step_key` 查步骤。 |
+| 派单响应丢了怎么办？ | `boost_begin` 丢失响应时，按相同的 `(session_id, message_key)` 重新调用即可幂等重放并返回已创建的 `{run_id, packet_version, step, workspace, dispatch_ticket}`，不会重复建轮或重复克隆工作区。常规派单用 `inbox_get` 按原来的轮次、发送者和消息键查回票据：`not_visible_yet` 不表示写入失败；`needs_reconciliation` 表示要核对原线程实际执行情况。无法确认时保留工作区，不另起一轮重复派单。Solo 本地开工没有作者票据，按原 `step_key` 查步骤。 |
 
-看板 API：`GET /api/runs/{run_id}/snapshot` 返回摘要、人工消息状态投影（`human_message_states`）和最新消息页，带 `?since_seq=N` 时从 N 之后按正序补读。后续页使用 `/api/runs/{run_id}/messages?since_seq=N&through_seq=M`（M 取该摘要的 `latest_seq`），向前翻页使用 `?before_seq=N`。每页最多 100 条，按 `message_page.has_more` 判断是否继续。序号跨轮次分配，不能用序号差估算条数；看板和导出不更新成员的已读位置。`GET /api/workspaces/{workspace_id}/diff` 在工作区目录存在时返回实时差异（`archived: false`），目录清理后自动返回已归档的合入快照（`archived: true`、`archive_source`、`captured_at`；旧版未留档记录返回 `archive_missing: true`）。
+看板 API：`GET /api/runs/{run_id}/snapshot` 返回摘要、人工消息状态投影（`human_message_states`）、模式专属只读投影（`boost_evidence`、`packet_contracts`、`wave_handoffs`）和最新消息页，带 `?since_seq=N` 时从 N 之后按正序补读。后续页使用 `/api/runs/{run_id}/messages?since_seq=N&through_seq=M`（M 取该摘要的 `latest_seq`），向前翻页使用 `?before_seq=N`。每页最多 100 条，按 `message_page.has_more` 判断是否继续。序号跨轮次分配，不能用序号差估算条数；看板和导出不更新成员的已读位置。`GET /api/workspaces/{workspace_id}/diff` 在工作区目录存在时返回实时差异（`archived: false`），目录清理或 A/B 落选归档后自动返回已归档快照（`archived: true`、`archive_source` 含合入/清理及 `bakeoff_runner_up`、`captured_at`；旧版未留档记录返回 `archive_missing: true`）。
 
 ## 工作区和验收
 
 - **Git 项目**默认本地克隆。作者在分配的分支提交，验收前工作树应保持干净。Git 2.36 及以上可按次选 `git_backend="worktree"`，共享原仓库的 Git 对象；不要在清理过程中改分支或手动搬目录。
 - **非 Git 项目**用目录快照。大项目先用 `execution_root` 限定实际要改的子目录，再在该目录放 `.triignore` 排除大文件。默认快照上限 500 MB，超限会拒绝复制。`branch_name=None` 是正常结果，`dirty=true` 表示相对基线有改动，并非合入失败。
 - **依赖和环境文件**：`dep_mode="none"` 不准备依赖；`copy` 给工作区独立副本；`fresh_venv_uv` 建新的 Python 环境，不创建 `node_modules`。`link_ro_cache` 是**共享可写**依赖，不要把它当只读隔离。无需额外复制 `.env` 时用布尔值 `copy_env: false`；已提交的文件仍随 Git 检出。
-- **验收依据**：原验收者先冻结候选文件和命令清单，在自己的终端执行，再按验收条件登记 `PASS`、`FAIL` 或 `NOT_RUN`。可独立的连续命令用同一 `parallel_group` 和正整数 `max_parallel` 分组；共享设备或运行环境的检查保持串行。返工交给原作者，显式要求复验时必须取新证据，旧 `PASS` 不能再次交差。
-- **合入顺序与差异归档**：委派工作先用 `workspace_merge_preview` 看冲突，再逐个合入已通过的候选。合入（及未留档工作区清理前）会自动将变更文件清单、增删行数与统一 Diff（默认上限 `256 KiB`）写入 `snapshot_manifest` 的 `diff_archive` 供清理后复盘，采集异常走 fail-open 不阻塞合入或清理，且从 `board_status(compact=True)` 与轻量工作区列表中自动剥离。Solo 直接改主工作区，没有分支要合；候选未变且证据有效时可直接收尾。
-- **整轮集成验收（1.0.5 起新建的任务）**：每个步骤只验自己的候选内容，合入后凭"候选 PASS + 合入证明"直接 `complete`，不再单独做集成验收，后面的合入也不会让前面的验收作废。全部步骤合入后，用 `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier=...)` 请一位独立验收者（不能是任何步骤的作者）对整棵目录树按全部验收标准做一次集成验收，通过后再 `workflow_closeout_run`。只有一个且不带工作区的步骤时不需要这一步。最终验收不通过时，找到负责该验收标准的步骤，重新打开并返工，修好后再请一次最终验收。
+- **验收依据与多切片反证**：原验收者调用 `workflow_verifier_turn(phase="prepare")` 时必须传入实际待验目录的**绝对路径 `cwd`**，冻结候选文件和命令清单并在自己的终端执行 `tri-orchestrator-verify`；提交 `phase="record"` 时，`criteria_results` 每项严格仅含 `{"criterion", "status"}` 两个字段（登记 `PASS`、`FAIL` 或 `NOT_RUN`）。可独立的连续命令用同一 `parallel_group` 和正整数 `max_parallel` 分组；共享设备或运行环境的检查保持串行。缺陷修复可选用 `expectation="fail_before_fix"` 在修复前或独立基线目录采集非 `0` 退出码复现回执（记入 `repro_baseline`，且禁止拿失败基线顶替通过回执），修复后同一命令退出码归 `0` 形成 `Red → Green` 证据链。`$boost` 模式（及其他模式的 `complexity="high"` 步骤）在 `prepare` 时同步生成 `challenge_manifest.json` 与 `challenge_argv_template`（默认含 `spec_and_edge_cases` 与 `regression_and_resource_safety` 等 2–4 路只读切片）；验收者运行 `tri-orchestrator-challenge` 并在 `record` 传入 `challenge_report_file`（校验 `evidence_level="challenge_fanout_v1"`、伴生 `.sha256` 及当前 `artifact_id` 源码绑定），未消项的 `critical` / `high` 反例会以 HTTP `409` 硬性阻断 `PASS`（除非返工重扫清零，或附实测反驳依据传入 `dismissed_finding_ids`）。返工交给原作者，显式要求复验时必须取新证据，旧 `PASS` 不能再次交差。
+- **合入顺序、只读护栏与差异归档**：委派工作先用 `workspace_merge_preview` 或 `workspace_diff(include_review=True)` 预检。预览结果明确区分候选自身冲突与主仓未提交改动：`has_conflicts=false` 但 `dirty_main_repo=true` 表示候选代码无冲突，但主仓存在未提交脏文件暂不可合入；若任务包配置了 `shared_readonly_paths`，准入期（`plan_readiness` / 派发）会检测大小写折叠、父子目录与通配符重叠并以 `409` 阻断冲突归属，合入前一旦工作区触碰了只读保护路径，`workspace_merge` 会以 HTTP `409`（`Shared read-only path modified`）硬性拦截。`workspace_merge` 支持传 `complete_step=True` 在合入成功后一步推进步骤完成（`$boost` A/B 择优传 `discard_bakeoff_peers=True` 时，自动将落选工作区归档为 `bakeoff_runner_up`、标记步骤 `superseded` 并清理目录）；`$teamwork` 上游波次正式合入后自动产出含契约文件 SHA-256 指纹的 `wave_handoff_pack`，在 `prepare_wave` 派发下游波次时自动注入 `upstream_handoffs`（前序带仓步骤未正式合入主树前拒绝提前派发下游）。合入、落选及清理前会自动将变更文件清单、增删行数与统一 Diff（默认上限 `256 KiB`）写入 `snapshot_manifest` 的 `diff_archive` 供清理后复盘，采集异常走 fail-open 不阻塞合入或清理，且从 `board_status(compact=True)` 与轻量工作区列表中自动剥离。Solo 直接改主工作区，没有分支要合；候选未变且证据有效时可直接收尾。
+- **整轮集成验收与 `$boost` 单仓等树免终验（1.0.5 起新建的任务）**：多步任务中，每个步骤只验自己的候选内容，合入后凭"候选 PASS + 合入证明"直接 `complete`，不再单独做集成验收，后面的合入也不会让前面的验收作废。全部步骤合入后，用 `workflow_prepare_dispatch(dispatch_action="request_final_verify", verifier=...)` 请一位独立验收者（不能是任何步骤的作者）对整棵目录树按全部验收标准做一次集成验收，通过后再 `workflow_closeout_run`。只有一个且不带工作区的步骤时不需要这一步。**`$boost` 单工作区等树快路径**：当 `$boost` 仅含单个有效带工作区步骤（或 A/B 择优仅 1 个胜出合入、其余已作废），且合入瞬间满足**单工作区等树证明（`single_workspace_equivalence_proof`）**——Git 工作区同时满足 4 项条件（合入前主仓 `HEAD == base_commit`、合入前主仓干净 `dirty_main_repo == false`、合入后主仓 `HEAD^{tree}` 与候选 `PASS` 工件冻结时的 tree SHA 完全一致、步骤验收项 100% 覆盖任务包），非 Git 快照工作区同时满足 3 项条件（合入前主仓相对 `base_manifest` 零外部漂移、合入后受管路径摘要与候选 `PASS` 工件 `digest` 逐文件一致、验收项 100% 覆盖任务包），并在 `workflow_closeout_run` 实时重算复核确认合入后零篡改漂移时，免去重复的 `request_final_verify` 直接关单；一旦主仓在建仓后有过新提交、存在未提交脏文件或属多步骤合入，均自动退回执行 `request_final_verify`（合入后至关单前主仓文件被外部改动则抛出 HTTP `409` `StaleVerificationEvidence`）。最终验收不通过时，找到负责该验收标准的步骤，重新打开并返工，修好后再请一次最终验收。
 - **旧任务**（1.0.4 及以前创建，`integration_gate="per_step"`）保持原来的规则：每步对整棵树做集成验收，后续合入会让前面步骤的验收过期，需要逐个重新验收。新建任务也可以在 `run_create` 时传 `metadata={"integration_gate": "per_step"}` 沿用旧规则；任务创建后不能再改。
 
 ## 从旧版升级
@@ -245,6 +248,10 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 
 ## `main` 分支最新变化（v1.0.9 之后）
 
+- **`$boost` 4 步极速攻坚内核、多切片反证与单仓等树免终验。** `workflow_prepare_dispatch(dispatch_action="boost_begin")` 一步完成建轮、任务包冻结与 Solo / 单仓委派 / `bakeoff_variants` 双仓 A/B 竞速开局，并支持按 `(session_id, message_key)` 幂等重放恢复；接入可选 `expectation="fail_before_fix"` 红灯复现基线（`repro_baseline`）与 `tri-orchestrator-challenge` 多切片只读反证入库（`challenge_report_file` 校验伴生 `.sha256` 及 `artifact_id` 源码绑定，未消项 `critical` / `high` 反例以 HTTP `409` 阻断假阳性 `PASS`）；`workspace_merge(complete_step=True, discard_bakeoff_peers=True)` 支持合入即完步与落选方案 `bakeoff_runner_up` 归档；干净单工作区满足等树证明（Git 4 条件 / Snapshot 3 条件）且关单实时复核零漂移时免去重复 `request_final_verify`（隔离沙盒实测主协调器 MCP 调用 Solo 降至 `4` 次、单仓委派降至 `6` 次）。
+- **`$teamwork` 结构化契约、只读公共路径护栏与波次自动交接。** `task_packet_save` 新增 `locked_decisions`、`non_goals`、`shared_readonly_paths`、`interface_contracts` 与可选 `status="draft_review"` 架构确认门（`plan_gate`），按版本落入 `runs.metadata_json`；准入与合入四处闭环拦截只读公共路径越界（支持大小写折叠、父子目录与通配符，违规合入返回 HTTP `409`）并校验 `producer_step_key → consumer_step_keys` 依赖拓扑；单主会话 `milestone` 默认 `handoff_required=False`，上游波次正式合入主树后自动产出含契约文件 SHA-256 指纹的 `wave_handoff_pack`，并在 `dispatch_action="prepare_wave"` 波次批量建仓派发（配合 `record_group`）时自动注入下游 `upstream_handoffs`（实测 3 里程碑跨模块主协调器 MCP 调用降至 `18` 次）。
+- **验收合入底座加固（P1-1 / P1-2）与三模式控制台首屏主焦卡。** `workflow_verifier_turn(phase="prepare")` 强制绝对路径 `cwd`，`phase="record"` 的 `criteria_results` 严格收敛为 `{"criterion", "status"}` 双字段；合入预览明确区分 `has_conflicts=false` 与 `dirty_main_repo=true` 暂不可合入。`/api/runs/{run_id}/snapshot` 新增 `boost_evidence`、`packet_contracts`、`wave_handoffs` 只读投影（`board_status(compact=True)` 100% 剥离反证长正文与 Diff 补丁）；`/boost` 首屏新增「攻坚与反证证据卡」（`Red → Green` 对照条、分级反例面板、Bake-off A/B 对比与落选归档 Diff），`/teamwork` 首屏新增 `draft_review` 待确认顶栏与「架构契约与波次门禁卡」并默认打开 Dependency DAG 高亮阻塞契约节点。
+- **零 Schema 迁移与零核心工具膨胀。** 保持 `SCHEMA_VERSION = 11`（0 DDL 变更，通过 `11 → 10 → 11` 升降级完整性校验）和 `workflow5`；默认公开核心工具维持 **20 个**不变，`tools/list` 紧凑 JSON 体积较 `ec0142a` 仅 `+0.13%`（`+17 B`）。全仓 1,597 项回归测试通过。
 - **Boost 与 Teamwork 全面对齐 Swarm v2 控制台。** `/boost` 与 `/teamwork` 同步启用统一的四视图与像素龙娘五态角色视觉、环形运行进度、「进行中」实时步骤列表、内联可展开的步骤验收标准与实测证据卡（Boost 标注本地 Solo / 委派执行，Teamwork 展示任务包版本、文件归属覆盖与计划就绪状态条）、协调者皇冠大卡配横向成员切换条，以及关系图龙娘节点、浅色/深色主题与 `prefers-reduced-motion` 支持。
 - **工作区检查器重排与清理后 Diff 快照归档。** 检查器首屏重排为「工作区摘要与按态快捷操作 → 变更文件状态清单（点击联动定位）→ 分文件可折叠彩色 Diff」，低频环境元数据收进底部「技术详情与环境」。`snapshot` 与 `git_clone` 工作区在合入及清理前自动持久化轻量 `diff_archive`（默认上限 `256 KiB`，由 `TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES` 控制，采集异常 fail-open 且不增加 `board_status(compact=True)` 载荷），任务关单清理工作区目录后仍可完整复盘合入变更。
 - **成员紧急控制降噪与人工消息闭环回显。** 「请求暂停 / 请求结束任务」仅对活跃可控制成员或已有控制记录的成员显示，并提供等待协调者轮询计时、恢复说明与回执状态；底部「发送人工消息」在非活跃任务自动隐藏（按 `run_id` 保留草稿），目标简化为「发给协调者」与「转达给指定成员」两档，并在消息板实时渲染处理状态徽章（`human_message_states` Web 只读投影）。新增 350 项前后端回归测试覆盖。

@@ -86,7 +86,7 @@ const ctx={document,URLSearchParams,EventSource,console,Map,Set,Date,encodeURICo
  fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve:(data,status=200)=>resolve({ok:status>=200&&status<300,status,headers:{get:()=> 'application/json'},json:async()=>data}),reject}))};
 vm.createContext(ctx);
 vm.runInContext(source.replace('  init();','  globalThis.runTest = (code) => eval(code);'),ctx);
-ctx.assert=assert;ctx.requests=requests;ctx.streams=streams;ctx.nodes=nodes;ctx.intervals=intervals;ctx.testNode=node;ctx.background=background;
+ctx.assert=assert;ctx.requests=requests;ctx.streams=streams;ctx.nodes=nodes;ctx.intervals=intervals;ctx.testNode=node;ctx.background=background;ctx.readTestJson=(p)=>JSON.parse(fs.readFileSync(p,'utf8'));
 async function run(code){await ctx.runTest(code)}
 """
 
@@ -2509,6 +2509,961 @@ def test_swarm_display_mode_scoped_css_tokens_and_hero_glow():
     reduced_tail = css[css.rindex("@media (prefers-reduced-motion: reduce)") :]
     assert ".ag-contract-bar button" in reduced_tail
     assert ".ag-msg-row.is-handoff" in reduced_tail
+
+
+def test_snapshot_api_exposes_boost_evidence_packet_contracts_wave_handoffs_and_legacy_fallback(
+    tmp_path: pathlib.Path,
+):
+    import asyncio
+    import json
+    import httpx
+
+    from orchestrator.board import BoardService
+    from orchestrator.config import Settings
+    from orchestrator.daemon import create_app
+    from orchestrator.db import Database
+    from orchestrator.workflow import WorkflowService
+    from orchestrator.workspace_mgr import WorkspaceManager
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "src").mkdir()
+    (project / "src" / "orders.py").write_text("def export_csv():\n    return 'id,total\\n'\n", encoding="utf-8")
+    (project / "src" / "auth.py").write_text("TOKEN_VERSION = 1\n", encoding="utf-8")
+
+    settings = Settings(data_dir=tmp_path / "data", port_range=(29310, 29350))
+    db = Database(settings=settings)
+    board = BoardService(db, settings)
+    ws_mgr = WorkspaceManager(db, settings)
+    wf = WorkflowService(db)
+
+    # 1) Populate a rich /boost run with repro_baseline, challenge findings, merge_equivalence & bakeoff
+    boost_run = db.create_run(
+        mode="boost",
+        title="Boost Bakeoff & Challenge Run",
+        project_root=project,
+        metadata={
+            "boost_bakeoff": {
+                "variants": ["coder-a", "coder-b"],
+                "winner_owner": "coder-a",
+            }
+        },
+    )
+    boost_id = boost_run["id"]
+    db.save_task_packet(
+        boost_id,
+        title="Fix CSV rounding & empty export",
+        goal="Eliminate empty input crash and decimal drift",
+        file_ownership={"coder-a": ["src/orders.py"], "coder-b": ["src/orders.py"]},
+        acceptance_criteria=["Empty orders emit BOM header", "Cents convert losslessly"],
+    )
+    w_ca = board.worker_register(boost_id, "coder-a", "coder", agent_id="/root/coder_a")
+    board.worker_register(boost_id, "coder-b", "coder", agent_id="/root/coder_b")
+    board.worker_register(boost_id, "verifier", "verifier", agent_id="/root/verifier")
+
+    ws_a = ws_mgr.workspace_create(boost_id, "coder-a", copy_env=False)
+    ws_b = ws_mgr.workspace_create(boost_id, "coder-b", copy_env=False)
+    (pathlib.Path(ws_b["path"]) / "src" / "orders.py").write_text(
+        "def export_csv():\n    # runner-up alternative implementation\n    return '\\ufeffid,total\\n'\n",
+        encoding="utf-8",
+    )
+    ws_mgr.archive_bakeoff_runner_up(ws_b["id"], winning_workspace_id=ws_a["id"])
+    db.update_workspace(ws_a["id"], status="merged")
+
+    step_a = wf.step_save(
+        boost_id,
+        "impl_a",
+        "coder-a",
+        "verifier",
+        workspace_id=ws_a["id"],
+        criteria=["Empty orders emit BOM header", "Cents convert losslessly"],
+    )
+    step_b = wf.step_save(
+        boost_id,
+        "impl_b",
+        "coder-b",
+        "verifier",
+        workspace_id=ws_b["id"],
+        criteria=["Empty orders emit BOM header", "Cents convert losslessly"],
+    )
+    cp_a = {
+        **(step_a.get("checkpoint") or {}),
+        "duration_ms": 420,
+        "repro_baseline": {
+            "command_id": "repro_empty_orders",
+            "exit_code": 1,
+            "green_exit_code": 0,
+            "receipt_file": str(tmp_path / "red_receipt.json"),
+            "green_receipt_file": str(tmp_path / "green_receipt.json"),
+            "sha256": "a" * 64,
+            "summary": "IndexError on empty orders list",
+        },
+        "challenge": {
+            "agent_id": "/root/verifier",
+            "evidence_level": "challenge_fanout_v1",
+            "report_file": str(tmp_path / "challenge_report.json"),
+            "slices": ["spec_and_edge_cases", "regression_and_resource_safety"],
+        },
+        "findings": [
+            {
+                "id": "chf_crit_01",
+                "source": "challenge_fanout_v1",
+                "slice_id": "spec_and_edge_cases",
+                "severity": "critical",
+                "file": "src/orders.py",
+                "line": 14,
+                "criterion_id": "C1",
+                "title": "Empty iterator raises StopIteration before BOM header",
+                "counterexample": "orders=[]",
+                "status": "resolved",
+            },
+            {
+                "id": "chf_high_02",
+                "source": "challenge_fanout_v1",
+                "slice_id": "regression_and_resource_safety",
+                "severity": "high",
+                "file": "src/orders.py",
+                "line": 29,
+                "criterion_id": "C2",
+                "title": "Suspected float input path",
+                "counterexample": "total_cents='1999'",
+                "status": "dismissed",
+                "dismissal_reason": "Input schema enforces integer cents at boundary",
+            },
+            {
+                "id": "chf_med_03",
+                "source": "challenge_fanout_v1",
+                "slice_id": "spec_and_edge_cases",
+                "severity": "medium",
+                "file": "src/orders.py",
+                "line": 41,
+                "criterion_id": "C2",
+                "title": "Large batch newline flush granularity",
+                "counterexample": "len(orders)=100000",
+                "status": "open",
+            },
+        ],
+        "merge_equivalence": {
+            "single_workspace_equivalence_proof": True,
+            "mode": "snapshot",
+            "basis": "single-workspace clean fast-forward: merged tree matches approved candidate artifact",
+            "zero_external_drift_before_merge": True,
+            "target_matches_candidate_digest": True,
+            "criteria_full_coverage": True,
+        },
+    }
+    cp_b = {
+        **(step_b.get("checkpoint") or {}),
+        "duration_ms": 910,
+    }
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE workflow_steps SET state = 'done', checkpoint_json = ? WHERE id = ?",
+            (json.dumps(cp_a), step_a["id"]),
+        )
+        conn.execute(
+            "UPDATE workflow_steps SET state = 'superseded', checkpoint_json = ? WHERE id = ?",
+            (json.dumps(cp_b), step_b["id"]),
+        )
+
+    # 2) Populate a /teamwork run exercising draft_review -> frozen plan_gate, packet_contracts & wave_handoffs
+    tw_run = db.create_run(
+        mode="teamwork",
+        title="Teamwork Contract Pipeline",
+        project_root=project,
+    )
+    tw_id = tw_run["id"]
+    contracts_spec = [
+        {
+            "id": "contract_order_export_api",
+            "kind": "http_api",
+            "title": "GET /api/orders/export CSV contract",
+            "signature": "GET /api/orders/export -> text/csv (order_id,total_yuan)",
+            "producer_step_key": "m1_backend_export",
+            "consumer_step_keys": ["m2_frontend_download"],
+            "contract_files": ["src/orders.py"],
+            "verify_hint": "pytest tests/test_orders.py -q",
+        }
+    ]
+    db.save_task_packet(
+        tw_id,
+        title="Cross-module CSV Export",
+        goal="Deliver backend CSV endpoint and frontend downloader",
+        file_ownership={"coder-api": ["src/orders.py"], "coder-ui": ["src/ui.js"]},
+        acceptance_criteria=["Backend contract green", "Frontend consumer green"],
+        status="draft_review",
+        locked_decisions=["Empty export still outputs UTF-8 BOM header"],
+        non_goals=["Do not touch legacy order import"],
+        shared_readonly_paths=["src/auth.py"],
+        interface_contracts=contracts_spec,
+    )
+
+    # 3) Populate a historical legacy run with ZERO new metadata keys
+    legacy_run = db.create_run(
+        mode="teamwork",
+        title="Legacy Pre-Differentiation Run",
+        project_root=project,
+        metadata={},
+    )
+    legacy_id = legacy_run["id"]
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO task_packets (id, run_id, version, title, goal, file_ownership_json, acceptance_criteria_json, status, created_at)
+            VALUES ('pkt_legacy_1', ?, 1, 'Legacy Goal', 'Old packet without metadata contracts', '{"coder":["src/orders.py"]}', '["Tests pass"]', 'active', 1700000000.0)
+            """,
+            (legacy_id,),
+        )
+
+    async def verify_http_snapshots():
+        app = create_app(settings, db=db, start_watchdog=False, manage_pid_file=False, start_gc=False)
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                # Check /boost snapshot projection
+                r_boost = await client.get(f"/api/runs/{boost_id}/snapshot")
+                assert r_boost.status_code == 200
+                snap_b = r_boost.json()
+                be = snap_b["boost_evidence"]
+                assert be["has_evidence"] is True
+                assert len(be["repro_baselines"]) == 1
+                repro = be["repro_baselines"][0]
+                assert repro["command_id"] == "repro_empty_orders"
+                assert repro["red_exit_code"] == 1
+                assert repro["green_exit_code"] == 0
+                assert repro["green_passed"] is True
+                assert be["challenge_summary"]["total"] == 3
+                assert be["challenge_summary"]["by_severity"]["critical"] == 1
+                assert be["challenge_summary"]["by_severity"]["high"] == 1
+                assert be["challenge_summary"]["by_severity"]["medium"] == 1
+                assert be["challenge_summary"]["by_status"] == {"open": 1, "resolved": 1, "dismissed": 1}
+                assert be["merge_equivalence"]["single_workspace_equivalence_proof"] is True
+                bo = be["bakeoff"]
+                assert bo["enabled"] is True
+                assert bo["status"] == "decided"
+                assert bo["winner_owner"] == "coder-a"
+                by_owner = {c["owner"]: c for c in bo["candidates"]}
+                assert by_owner["coder-a"]["is_winner"] is True
+                assert by_owner["coder-a"]["duration_ms"] == 420
+                assert by_owner["coder-b"]["outcome"] == "runner_up"
+                assert by_owner["coder-b"]["has_archived_diff"] is True
+                assert by_owner["coder-b"]["archive_source"] == "bakeoff_runner_up"
+
+                # Runner-up diff endpoint remains readable after directory cleanup
+                r_diff = await client.get(f"/api/workspaces/{ws_b['id']}/diff")
+                assert r_diff.status_code == 200
+                diff_json = r_diff.json()
+                assert diff_json.get("archived") is True or "orders.py" in json.dumps(diff_json)
+
+                # Check /teamwork snapshot in draft_review plan_gate state
+                r_tw_draft = await client.get(f"/api/runs/{tw_id}/snapshot")
+                assert r_tw_draft.status_code == 200
+                pc_draft = r_tw_draft.json()["packet_contracts"]
+                assert pc_draft["status"] == "draft_review"
+                assert pc_draft["plan_gate_pending"] is True
+                assert pc_draft["plan_gate"]["status"] == "awaiting_confirmation"
+                assert pc_draft["locked_decisions"] == ["Empty export still outputs UTF-8 BOM header"]
+                assert pc_draft["non_goals"] == ["Do not touch legacy order import"]
+                assert pc_draft["shared_readonly_paths"] == ["src/auth.py"]
+                assert pc_draft["readonly_clean"] is True
+
+                # Freeze packet v2, add Wave 1 + Wave 2 steps and wave_handoff_pack
+                db.save_task_packet(
+                    tw_id,
+                    title="Cross-module CSV Export",
+                    goal="Deliver backend CSV endpoint and frontend downloader",
+                    file_ownership={"coder-api": ["src/orders.py"], "coder-ui": ["src/ui.js"]},
+                    acceptance_criteria=["Backend contract green", "Frontend consumer green"],
+                    status="frozen",
+                    locked_decisions=["Empty export still outputs UTF-8 BOM header"],
+                    non_goals=["Do not touch legacy order import"],
+                    shared_readonly_paths=["src/auth.py"],
+                    interface_contracts=contracts_spec,
+                )
+                board.worker_register(tw_id, "coder-api", "coder", agent_id="/root/coder_api")
+                board.worker_register(tw_id, "coder-ui", "coder", agent_id="/root/coder_ui")
+                board.worker_register(tw_id, "verifier", "verifier", agent_id="/root/tw_verifier")
+                ws_m1 = ws_mgr.workspace_create(tw_id, "coder-api", copy_env=False)
+                db.update_workspace(ws_m1["id"], status="merged")
+                m1 = wf.step_save(
+                    tw_id,
+                    "m1_backend_export",
+                    "coder-api",
+                    "verifier",
+                    workspace_id=ws_m1["id"],
+                    kind="milestone",
+                    criteria=["Backend contract green"],
+                )
+                m2 = wf.step_save(
+                    tw_id,
+                    "m2_frontend_download",
+                    "coder-ui",
+                    "verifier",
+                    kind="milestone",
+                    dependencies=[m1["id"]],
+                    criteria=["Frontend consumer green"],
+                )
+                expected_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                m1_cp = {
+                    **(m1.get("checkpoint") or {}),
+                    "wave_handoff_pack": {
+                        "step_key": "m1_backend_export",
+                        "merged_commit": "abc1234def56",
+                        "summary": "Export endpoint landed with BOM header",
+                        "changed_files": [{"path": "src/orders.py", "status": "M"}],
+                        "contract_file_digests": {"src/orders.py": expected_sha},
+                    },
+                }
+                with db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE workflow_steps SET state = 'done', checkpoint_json = ? WHERE id = ?",
+                        (json.dumps(m1_cp), m1["id"]),
+                    )
+
+                r_tw_frozen = await client.get(f"/api/runs/{tw_id}/snapshot")
+                assert r_tw_frozen.status_code == 200
+                snap_tw = r_tw_frozen.json()
+                pc_frozen = snap_tw["packet_contracts"]
+                wh = snap_tw["wave_handoffs"]
+                assert pc_frozen["status"] == "frozen"
+                assert pc_frozen["plan_gate_pending"] is False
+                assert pc_frozen["plan_gate"]["status"] == "confirmed"
+                ic0 = pc_frozen["interface_contracts"][0]
+                assert ic0["producer_step_key"] == "m1_backend_export"
+                assert ic0["consumer_step_keys"] == ["m2_frontend_download"]
+                assert ic0["upstream_merged_ready"] is True
+                assert ic0["contract_file_digests"]["src/orders.py"] == expected_sha
+                assert wh["has_waves"] is True
+                assert [w["label"] for w in wh["waves"]] == ["Wave 1", "Wave 2"]
+                assert wh["waves"][0]["status"] == "done"
+                assert wh["waves"][1]["steps"][0]["step_id"] == m2["id"]
+                assert wh["pipeline"][-1]["label"] == "整树终验"
+                assert wh["pipeline"][-1]["kind"] == "final_verify"
+
+                # Check historical legacy run snapshot compatibility
+                r_leg = await client.get(f"/api/runs/{legacy_id}/snapshot")
+                assert r_leg.status_code == 200
+                snap_leg = r_leg.json()
+                assert snap_leg["boost_evidence"]["has_evidence"] is False
+                assert snap_leg["packet_contracts"]["has_contracts"] is False
+                assert snap_leg["packet_contracts"]["locked_decisions"] == []
+                assert snap_leg["packet_contracts"]["interface_contracts"] == []
+                assert snap_leg["wave_handoffs"]["waves"] == []
+
+    try:
+        asyncio.run(verify_http_snapshots())
+    finally:
+        db.close()
+        assert w_ca["name"] == "coder-a"
+
+
+def test_boost_v2_focal_card_repro_challenge_bakeoff_and_noise_reduction():
+    run_dashboard(r'''(async () => {
+      bindEvents();
+      const snapshot = {
+        run: { id: 'b-v2', project_id: 'p1', mode: 'boost', status: 'active', workflow_version: 5, title: 'Boost Fastpath Challenge' },
+        task_packet: { version: 1, status: 'frozen', title: 'CSV Rounding Fix', goal: 'Fix boundary rounding & empty crash', acceptance_criteria: ['AC-1', 'AC-2'] },
+        workers: [
+          { id: 'w-a', name: 'coder-a', role: 'coder', status: 'stopped', workspace_id: 'ws-a' },
+          { id: 'w-b', name: 'coder-b', role: 'coder', status: 'stopped', workspace_id: 'ws-b' },
+          { id: 'w-v', name: 'verifier', role: 'verifier', status: 'waiting' },
+        ],
+        workspaces: [
+          { id: 'ws-a', worker_name: 'coder-a', status: 'merged', mode: 'git_clone', path: '/tmp/ws-a' },
+          { id: 'ws-b', worker_name: 'coder-b', status: 'cleaned', mode: 'git_clone', path: '/tmp/ws-b' },
+        ],
+        channels: ['main', '#backend', '#verify', 'human'],
+        messages: [
+          { seq: 1, run_id: 'b-v2', sender: 'coordinator', sender_role: 'coordinator', channel: 'main', msg_type: 'info', summary: 'Started boost_begin' },
+          { seq: 2, run_id: 'b-v2', sender: 'verifier', sender_role: 'verifier', channel: '#verify', msg_type: 'test', summary: 'Candidate A passed all slices' },
+        ],
+        workflow: {
+          steps: [
+            { id: 's-a', step_key: 'impl_a', kind: 'task', state: 'done', owner: 'coder-a', verifier: 'verifier', workspace_id: 'ws-a', attempt: 1, criteria: ['AC-1', 'AC-2'], dependencies: [], checkpoint: { execution_kind: 'native' } },
+            { id: 's-b', step_key: 'impl_b', kind: 'task', state: 'superseded', owner: 'coder-b', verifier: 'verifier', workspace_id: 'ws-b', attempt: 0, criteria: ['AC-1', 'AC-2'], dependencies: [], checkpoint: { execution_kind: 'native' } },
+          ],
+          artifacts: [], verifications: [], blockers: [],
+        },
+        boost_evidence: {
+          has_evidence: true,
+          repro_baselines: [
+            {
+              step_id: 's-a', step_key: 'impl_a', command_id: 'repro_empty_csv',
+              red_command_id: 'repro_empty_csv', red_exit_code: 2, red_summary: 'IndexError: list index out of range <img onerror=bad>',
+              green_passed: true, green_exit_code: 0, green_verification_id: 'ver_green_991234',
+              status: 'green',
+            },
+          ],
+          findings: [
+            {
+              id: 'chf_1', step_id: 's-a', step_key: 'impl_a', source: 'challenge_fanout_v1',
+              slice_id: 'spec_and_edge_cases', severity: 'critical', status: 'resolved',
+              file: 'src/csv_export.py', line: 42, title: 'Empty rows crash header writer',
+              counterexample: 'export_orders([])',
+            },
+            {
+              id: 'chf_2', step_id: 's-a', step_key: 'impl_a', source: 'challenge_fanout_v1',
+              slice_id: 'regression_and_resource_safety', severity: 'high', status: 'dismissed',
+              file: 'src/csv_export.py', line: 88, title: 'Float rounding suspect',
+              counterexample: 'amount=0.1+0.2', dismissal_reason: 'Cents integer validated upstream <script>bad()</script>',
+            },
+            {
+              id: 'chf_3', step_id: 's-a', step_key: 'impl_a', source: 'challenge_fanout_v1',
+              slice_id: 'spec_and_edge_cases', severity: 'medium', status: 'open',
+              file: 'src/csv_export.py', line: 105, title: 'Trailing newline normalization note',
+              counterexample: 'notes="a\\r\\nb"',
+            },
+          ],
+          merge_equivalence: {
+            step_id: 's-a', step_key: 'impl_a',
+            single_workspace_equivalence_proof: true,
+            mode: 'git_clone', base_commit: '1111111aaaa', merged_tree_sha: '2222222bbbb',
+            basis: 'single-workspace clean fast-forward: merged tree matches approved candidate artifact',
+          },
+          bakeoff: {
+            enabled: true, status: 'decided', winner_step_id: 's-a', winner_workspace_id: 'ws-a', winner_owner: 'coder-a',
+            candidates: [
+              {
+                candidate_id: 's-a', label: 'coder-a', step_id: 's-a', step_key: 'impl_a', step_state: 'done',
+                owner: 'coder-a', worker_name: 'coder-a', worker_id: 'w-a', workspace_id: 'ws-a',
+                passed_criteria: 2, total_criteria: 2, all_criteria_passed: true, duration_ms: 420,
+                open_high_findings: 0, outcome: 'winner', is_winner: true, merged: true,
+              },
+              {
+                candidate_id: 's-b', label: 'coder-b', step_id: 's-b', step_key: 'impl_b', step_state: 'superseded',
+                owner: 'coder-b', worker_name: 'coder-b', worker_id: 'w-b', workspace_id: 'ws-b',
+                passed_criteria: 2, total_criteria: 2, all_criteria_passed: true, duration_ms: 910,
+                open_high_findings: 1, outcome: 'runner_up', is_winner: false, merged: false,
+                has_archived_diff: true, archive_source: 'bakeoff_runner_up',
+                diff_stats: { total_files: 1, added_lines: 14, deleted_lines: 3 },
+              },
+            ],
+          },
+        },
+      };
+
+      state.selectedProjectId = 'p1';
+      state.selectedRunId = 'b-v2';
+      applySnapshot(snapshot);
+      state.loadState = 'ready';
+      renderAll();
+
+      const front = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(front.includes('ag-boost-evidence-card') && front.includes('攻坚与反证证据卡'));
+      assert.ok(front.includes('Red → Green 复现对照'));
+      assert.ok(front.includes('exit 2') && front.includes('exit 0') && front.includes('GREEN 通过'));
+      assert.ok(front.includes('Challenge Findings 多切片反例面板'));
+      assert.ok(front.includes('CRITICAL 1') && front.includes('HIGH 1') && front.includes('MEDIUM 1'));
+      assert.ok(front.includes('src/csv_export.py:42') && front.includes('export_orders([])'));
+      assert.ok(front.includes('已修复') && front.includes('已驳回') && front.includes('待消项'));
+      assert.ok(front.includes('单仓等树证明 · 已核验'));
+      assert.ok(!front.includes('<img onerror=bad>') && !front.includes('<script>bad()</script>'));
+
+      // Bake-off A/B comparison table + runner-up archived diff inspection
+      assert.ok(front.includes('ag-bakeoff-table') && front.includes('A/B 双候选竞速评测'));
+      assert.ok(front.includes('胜出已合入') && front.includes('落选已归档'));
+      assert.ok(front.includes('查看落选归档 Diff (+14/-3)'));
+      assert.ok(front.includes('data-bakeoff-diff-ws="ws-b"'));
+
+      const diffPromise = selectWorkspaceForDiff('ws-b', 'w-b');
+      assert.equal(requests.at(-1).url, '/api/workspaces/ws-b/diff');
+      requests.at(-1).resolve({ archived: true, archive_source: 'bakeoff_runner_up', dirty_count: 1, files: [{ path: 'src/csv_export.py', status: 'M' }] });
+      await diffPromise;
+      assert.equal(state.selectedWorkspaceId, 'ws-b');
+      assert.ok(el.inspectorBody.innerHTML.includes('src/csv_export.py'));
+
+      // Boost noise reduction: multi-channel bar hidden (single timeline), default graph is execution/challenge chain
+      assert.equal(el.channelTabs.classList.contains('hidden'), true);
+      assert.equal(state.activeChannel, 'all');
+      assert.equal(el.boardFeed.innerHTML.split('<article ').slice(1).length, 2, 'single timeline keeps all events visible');
+      assert.equal(state.swarmGraphView, 'tasks');
+      switchTab('graph');
+      assert.equal(el.swarmGraphTasksBtn.textContent, '执行与反证链');
+      assert.equal(el.swarmTaskGraph.classList.contains('hidden'), false);
+      assert.equal(el.swarmHiveGraph.classList.contains('hidden'), true);
+      assert.ok(el.swarmTaskGraph.innerHTML.includes('ag-boost-chain') && el.swarmTaskGraph.innerHTML.includes('① Red 失败复现'));
+    })()''', path='/boost')
+
+
+def test_teamwork_v2_plan_gate_contracts_wave_ribbon_and_default_dependency_dag():
+    run_dashboard(r'''(() => {
+      bindEvents();
+      const baseRun = { id: 'tw-v2', project_id: 'p1', mode: 'teamwork', status: 'active', workflow_version: 5, title: 'Teamwork Wave Pipeline' };
+      const contracts = [
+        {
+          id: 'c_orders', kind: 'http_api', title: 'GET /api/orders/export',
+          signature: 'GET /api/orders/export -> text/csv (order_id,total_yuan)',
+          producer_step_key: 'm1_backend_export', consumer_step_keys: ['m2_frontend_download', 'm2_worker_audit'],
+          contract_files: ['src/api/orders.py'],
+          upstream_merged_ready: false, producer_state: 'ready_to_merge',
+          contract_file_digests: {},
+        },
+      ];
+
+      // 1) Draft review plan_gate state: top confirmation banner prominently rendered
+      state.selectedProjectId = 'p1';
+      state.selectedRunId = 'tw-v2';
+      applySnapshot({
+        run: baseRun,
+        task_packet: {
+          version: 1, status: 'draft_review', title: 'Order Export Architecture',
+          goal: 'Freeze backend/frontend CSV contract before Wave 1',
+          file_ownership: { 'coder-api': ['src/api/orders.py'], 'coder-ui': ['src/web/export.js'] },
+          acceptance_criteria: ['Contract green', 'UI download green'],
+        },
+        packet_contracts: {
+          has_contracts: true, version: 1, status: 'draft_review', plan_gate_pending: true,
+          plan_gate: { status: 'awaiting_confirmation', pending: true, required: true },
+          locked_decisions: ['Empty export emits UTF-8 BOM header'],
+          non_goals: ['No historical import changes'],
+          shared_readonly_paths: ['src/core/auth.py', 'migrations/0001.sql'],
+          readonly_clean: true, readonly_violations: [],
+          interface_contracts: contracts,
+        },
+        wave_handoffs: { has_waves: false, waves: [], pipeline: [], packs: [], blocking_contract_step_ids: [] },
+        workers: [], messages: [], workflow: { steps: [], artifacts: [], verifications: [], blockers: [] },
+      });
+      state.loadState = 'ready';
+      renderAll();
+
+      const draftFront = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(draftFront.includes('ag-plan-gate-card') && draftFront.includes('待确认架构契约与文件归属矩阵'));
+      assert.ok(draftFront.includes('PLAN GATE · v1') && draftFront.includes('draft_review'));
+      assert.ok(draftFront.indexOf('ag-plan-gate-card') < draftFront.indexOf('ag-goal-card'), 'plan_gate banner must sit above goal card');
+
+      // 2) Frozen contract + Wave 1 candidate PASS (ready_to_merge, NOT yet merged) blocking Wave 2
+      const stepsBeforeMerge = [
+        { id: 'st-1', step_key: 'm1_backend_export', kind: 'milestone', state: 'ready_to_merge', owner: 'coder-api', verifier: 'verifier', workspace_id: 'ws-1', criteria: ['Contract green'], dependencies: [], checkpoint: {} },
+        { id: 'st-2', step_key: 'm2_frontend_download', kind: 'milestone', state: 'planned', owner: 'coder-ui', verifier: 'verifier', criteria: ['UI download green'], dependencies: ['st-1'], checkpoint: {} },
+      ];
+      applySnapshot({
+        run: baseRun,
+        task_packet: {
+          version: 2, status: 'frozen', title: 'Order Export Architecture',
+          goal: 'Freeze backend/frontend CSV contract before Wave 1',
+          file_ownership: { 'coder-api': ['src/api/orders.py'], 'coder-ui': ['src/web/export.js'] },
+          acceptance_criteria: ['Contract green', 'UI download green'],
+        },
+        packet_contracts: {
+          has_contracts: true, version: 2, status: 'frozen', plan_gate_pending: false,
+          plan_gate: { status: 'confirmed', pending: false, required: false },
+          locked_decisions: ['Empty export emits UTF-8 BOM header'],
+          non_goals: ['No historical import changes'],
+          shared_readonly_paths: ['src/core/auth.py', 'migrations/0001.sql'],
+          readonly_clean: true, readonly_violations: [],
+          interface_contracts: contracts,
+        },
+        wave_handoffs: {
+          has_waves: true,
+          waves: [
+            { wave: 1, wave_index: 1, label: 'Wave 1', status: 'active', done_count: 0, total_count: 1, steps: [{ step_id: 'st-1', step_key: 'm1_backend_export', state: 'ready_to_merge' }] },
+            { wave: 2, wave_index: 2, label: 'Wave 2', status: 'pending', done_count: 0, total_count: 1, steps: [{ step_id: 'st-2', step_key: 'm2_frontend_download', state: 'planned' }] },
+          ],
+          pipeline: [
+            { wave: 1, label: 'Wave 1', kind: 'wave', status: 'active' },
+            { wave: 2, label: 'Wave 2', kind: 'wave', status: 'pending' },
+            { wave: 3, label: '整树终验', kind: 'final_verify', status: 'pending', done: false },
+          ],
+          packs: [],
+          blocking_contract_step_ids: ['st-1'],
+        },
+        workers: [
+          { id: 'w1', name: 'coder-api', role: 'coder', status: 'waiting', workspace_id: 'ws-1' },
+          { id: 'w2', name: 'coder-ui', role: 'coder', status: 'waiting' },
+        ],
+        workspaces: [{ id: 'ws-1', worker_name: 'coder-api', status: 'active' }],
+        messages: [],
+        workflow: { steps: stepsBeforeMerge, artifacts: [], verifications: [], blockers: [] },
+        progress_status: { classification: 'normal_wait', dependency_waits: [{ step_id: 'st-2', dependencies: ['st-1'] }], blockers: [], potential_candidates: [] },
+      });
+      renderAll();
+
+      const preMergeFront = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(!preMergeFront.includes('ag-plan-gate-card'), 'frozen packet hides draft_review banner');
+      assert.ok(preMergeFront.includes('ag-teamwork-contracts-card') && preMergeFront.includes('架构契约与波次门禁卡'));
+      assert.ok(preMergeFront.includes('契约已冻结'));
+      assert.ok(preMergeFront.includes('锁定决策 1') && preMergeFront.includes('Non-goals 1'));
+      assert.ok(preMergeFront.includes('Empty export emits UTF-8 BOM header'));
+      assert.ok(preMergeFront.includes('跨模块接口契约表') && preMergeFront.includes('GET /api/orders/export'));
+      assert.ok(preMergeFront.includes('m1_backend_export') && preMergeFront.includes('m2_frontend_download, m2_worker_audit'));
+      assert.ok(preMergeFront.includes('等待上游合入'), 'ready_to_merge step is NOT yet merged and must show 等待上游合入');
+      assert.ok(preMergeFront.includes('shared_readonly_paths · 零越界（2 处受保护）'));
+      assert.ok(preMergeFront.includes('Wave 1') && preMergeFront.includes('Wave 2') && preMergeFront.includes('整树终验'));
+
+      // Teamwork default relationship graph is Dependency DAG (tasks), highlighting blocking upstream contract node st-1
+      assert.equal(state.swarmGraphView, 'tasks');
+      switchTab('graph');
+      assert.equal(el.swarmGraphTasksBtn.textContent, '依赖与波次');
+      assert.equal(el.swarmTaskGraph.classList.contains('hidden'), false);
+      assert.equal(el.swarmHiveGraph.classList.contains('hidden'), true);
+      const dagHtml = el.swarmTaskGraph.innerHTML;
+      assert.ok(dagHtml.includes('is-contract-blocker') && dagHtml.includes('data-contract-blocker="true"'));
+      assert.ok(dagHtml.includes('阻塞下游') && dagHtml.includes('当前阻塞下游契约节点 · 1'));
+
+      // 3) Wave 1 merged with SHA-256 wave_handoff_pack -> shows fingerprint & 上游合入就绪, clears DAG blocker
+      const sha = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+      state.packetContracts.interface_contracts[0].upstream_merged_ready = true;
+      state.packetContracts.interface_contracts[0].contract_file_digests = { 'src/api/orders.py': sha };
+      state.packetContracts.readonly_violations = [{ kind: 'modified_readonly_path', owner: 'coder-ui', path: 'src/core/auth.py' }];
+      state.waveHandoffs.blocking_contract_step_ids = [];
+      state.waveHandoffs.waves[0].status = 'done';
+      state.waveHandoffs.waves[0].done_count = 1;
+      state.workflow.steps[0].state = 'done';
+      state.progressStatus.dependency_waits = [];
+      renderAll();
+
+      const postMergeFront = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(postMergeFront.includes('上游合入就绪'));
+      assert.ok(postMergeFront.includes('orders.py:9f86d081884c'));
+      assert.ok(postMergeFront.includes('只读保护越界 1 处'));
+      assert.ok(el.swarmTaskGraph.innerHTML.includes('上游契约节点均已畅通'));
+    })()''', path='/teamwork')
+
+
+@pytest.mark.parametrize('mode_path', ['/boost', '/teamwork', '/swarm'])
+def test_legacy_runs_graceful_fallback_and_swarm_isolation_across_viewports_and_themes(mode_path):
+    css = (APP.parent / "styles.css").read_text(encoding="utf-8")
+    # Guard responsive & theme CSS contracts for 1440x900, 1024x768, 390x844 and light/dark themes
+    assert '#dashboardShell[data-mode="boost"] #channelTabs' in css
+    assert "@media (max-width: 640px)" in css
+    assert ".ag-table-scroll" in css and "overflow-x: auto" in css
+    assert '[data-theme="dark"] .ag-plan-gate-card' in css
+    assert '[data-theme="dark"] .swarm-task-node.is-contract-blocker' in css
+
+    run_dashboard(r'''(() => {
+      bindEvents();
+      const mode = window.location.pathname.slice(1);
+      // Historical legacy snapshot: omits boost_evidence, packet_contracts, wave_handoffs completely
+      const legacySnapshot = {
+        run: { id: 'legacy-1', project_id: 'p-old', mode, status: 'completed', workflow_version: 4, title: 'Historical Legacy Run' },
+        task_packet: {
+          version: 1, status: 'active', title: 'Legacy Packet',
+          goal: 'Complete legacy work cleanly without new metadata keys',
+          file_ownership: { worker1: ['src/app.py'] },
+          acceptance_criteria: ['Legacy tests pass'],
+        },
+        workers: [
+          { id: 'w1', name: 'worker1', role: mode === 'swarm' ? 'swarm_worker' : 'coder', status: 'stopped' },
+          { id: 'w2', name: 'verifier', role: 'verifier', status: 'stopped' },
+        ],
+        channels: ['main', '#backend', 'human'],
+        messages: [
+          { seq: 1, run_id: 'legacy-1', sender: 'worker1', channel: 'main', msg_type: 'info', summary: 'Legacy delivery complete' },
+        ],
+        workflow: {
+          steps: [
+            { id: 's1', step_key: 'legacy_slice', kind: 'task', state: 'done', owner: 'worker1', verifier: 'verifier', criteria: ['Legacy tests pass'], dependencies: [], checkpoint: {} },
+          ],
+          artifacts: [], verifications: [], blockers: [],
+        },
+      };
+
+      for (const [width, height] of [[1440, 900], [1024, 768], [390, 844]]) {
+        window.innerWidth = width;
+        window.innerHeight = height;
+        for (const theme of ['light', 'dark']) {
+          applyTheme(theme);
+          state.selectedProjectId = 'p-old';
+          state.selectedRunId = 'legacy-1';
+          applySnapshot(legacySnapshot);
+          state.loadState = 'ready';
+          renderAll();
+
+          const front = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+          assert.ok(front.includes('ag-goal-card') && front.includes('Legacy Packet'));
+          assert.ok(front.includes('ag-progress-card') && front.includes('legacy_slice'));
+          // Legacy runs without new metadata must gracefully fallback without rendering empty v2 focal shells
+          assert.ok(!front.includes('ag-boost-evidence-card'), `unexpected boost card on legacy ${mode}`);
+          assert.ok(!front.includes('ag-teamwork-contracts-card'), `unexpected teamwork card on legacy ${mode}`);
+          assert.ok(!front.includes('ag-plan-gate-card'), `unexpected plan_gate card on legacy ${mode}`);
+          assert.ok(!front.includes('undefined') && !front.includes('NaN'));
+
+          if (mode === 'swarm') {
+            assert.equal(el.channelTabs.classList.contains('hidden'), false, 'swarm preserves multi-channel bar');
+            assert.equal(state.swarmGraphView, 'hive', 'swarm preserves default hive graph');
+          } else {
+            assert.equal(state.swarmGraphView, 'tasks');
+          }
+
+          switchTab('graph');
+          switchTab('members');
+          switchTab('board');
+          switchTab('overview');
+        }
+      }
+    })()''', path=mode_path)
+
+
+def test_live_rpc_boost_begin_and_teamwork_waves_project_cleanly_into_v2_dashboard(
+    tmp_path: pathlib.Path,
+):
+    import asyncio
+    import json
+    import sys
+    import httpx
+
+    from orchestrator.board import BoardService
+    from orchestrator.config import Settings
+    from orchestrator.daemon import create_app
+    from orchestrator.db import Database
+    from orchestrator.rpc_handlers import RpcDispatcher
+    from orchestrator.verify_runner import collect
+    from orchestrator.workspace_mgr import WorkspaceManager
+
+    project = tmp_path / "live_proj"
+    project.mkdir()
+    (project / "api.py").write_text("SCHEMA_VER = 1\n", encoding="utf-8")
+    (project / "ui.py").write_text("CONSUMES = 1\n", encoding="utf-8")
+    (project / "readonly.py").write_text("FROZEN = True\n", encoding="utf-8")
+
+    settings = Settings(data_dir=tmp_path / "live_data", port_range=(29410, 29450))
+    db = Database(settings=settings)
+    board = BoardService(db, settings)
+    ws_mgr = WorkspaceManager(db, settings)
+    rpc = RpcDispatcher(db, board, ws_mgr)
+
+    try:
+        # 1) Real boost_begin (bakeoff_variants=["coder-a", "coder-b"]) -> snapshot -> /boost DOM
+        b_res = rpc.dispatch(
+            "workflow_prepare_dispatch",
+            {
+                "dispatch_action": "boost_begin",
+                "project_root": str(project),
+                "title": "Live Boost Bakeoff",
+                "goal": "Pick fastest verified implementation",
+                "file_ownership": {"coder-a": ["api.py"], "coder-b": ["api.py"]},
+                "acceptance_criteria": ["API schema upgraded"],
+                "execution_kind": "native",
+                "bakeoff_variants": ["coder-a", "coder-b"],
+                "message_key": "boost-begin-live-1",
+                "session_id": "sess-live-boost",
+            },
+        )
+        boost_run_id = b_res["run_id"]
+
+        # 2) Real Teamwork Wave 1 -> merge (auto wave_handoff_pack) -> Wave 2 prepare_wave -> snapshot -> /teamwork DOM
+        tw_run = rpc.dispatch(
+            "run_create",
+            {
+                "mode": "teamwork",
+                "title": "Live Teamwork Wave Pipeline",
+                "project_root": str(project),
+            },
+        )
+        tw_run_id = tw_run["id"]
+        rpc.dispatch(
+            "task_packet_save",
+            {
+                "run_id": tw_run_id,
+                "title": "Wave Contract Delivery",
+                "goal": "Upgrade api.py in Wave 1 and consume in Wave 2 without touching readonly.py",
+                "file_ownership": {"coder-1": ["api.py"], "coder-2": ["ui.py"]},
+                "acceptance_criteria": ["AC-API", "AC-UI"],
+                "status": "frozen",
+                "locked_decisions": ["Keep SCHEMA_VER integer"],
+                "non_goals": ["No CLI changes"],
+                "shared_readonly_paths": ["readonly.py"],
+                "interface_contracts": [
+                    {
+                        "id": "ic_api",
+                        "kind": "python_module",
+                        "title": "api.SCHEMA_VER contract",
+                        "signature": "SCHEMA_VER: int == 2",
+                        "producer_step_key": "w1_api",
+                        "consumer_step_keys": ["w2_ui"],
+                        "contract_files": ["api.py"],
+                    }
+                ],
+            },
+        )
+        w1_prep = rpc.dispatch(
+            "workflow_prepare_dispatch",
+            {
+                "run_id": tw_run_id,
+                "dispatch_action": "dispatch",
+                "step_key": "w1_api",
+                "owner": "coder-1",
+                "task_name": "coder_1",
+                "verifier": "verifier",
+                "verifier_task_name": "verifier_1",
+                "create_workspace": True,
+                "criteria": ["AC-API"],
+                "instruction": "Upgrade SCHEMA_VER to 2",
+                "message_key": "tw-w1-dispatch",
+                "options": {"step_kind": "milestone"},
+            },
+        )
+        rpc.dispatch(
+            "native_action_record_call",
+            {
+                "run_id": tw_run_id,
+                "action_id": w1_prep["action_id"],
+                "claim_token": w1_prep["claim_token"],
+                "expected_revision": w1_prep["expected_revision"],
+                "outcome": "confirmed",
+                "raw_response": {"agent_id": "/root/coder_1"},
+            },
+        )
+        w1_step_id = w1_prep["step"]["id"]
+        w1_ws_id = w1_prep["workspace"]["id"]
+        w1_ws_path = pathlib.Path(w1_prep["workspace"]["path"])
+        w1_msg_id = w1_prep["message_id"]
+        rpc.dispatch(
+            "workflow_author_turn",
+            {"run_id": tw_run_id, "step_id": w1_step_id, "message_id": w1_msg_id, "phase": "accept"},
+        )
+        (w1_ws_path / "api.py").write_text("SCHEMA_VER = 2\n", encoding="utf-8")
+        rpc.dispatch(
+            "workflow_author_turn",
+            {
+                "run_id": tw_run_id,
+                "step_id": w1_step_id,
+                "message_id": w1_msg_id,
+                "phase": "submit",
+                "summary": "Upgraded SCHEMA_VER to 2",
+            },
+        )
+        req_ver = rpc.dispatch(
+            "workflow_prepare_dispatch",
+            {
+                "run_id": tw_run_id,
+                "dispatch_action": "request_verify",
+                "step_id": w1_step_id,
+                "task_name": "verifier_1",
+                "message_key": "tw-w1-verify",
+            },
+        )
+        rpc.dispatch(
+            "native_action_record_call",
+            {
+                "run_id": tw_run_id,
+                "action_id": req_ver["action_id"],
+                "claim_token": req_ver["claim_token"],
+                "expected_revision": req_ver["expected_revision"],
+                "outcome": "confirmed",
+                "raw_response": {"agent_id": "/root/verifier_1"},
+            },
+        )
+        ver_prep = rpc.dispatch(
+            "workflow_verifier_turn",
+            {
+                "run_id": tw_run_id,
+                "step_id": w1_step_id,
+                "phase": "prepare",
+                "scope": "candidate",
+                "env_profile": "windows_minimal_py",
+                "verification_commands": [
+                    {
+                        "id": "chk_api",
+                        "argv": [
+                            sys.executable,
+                            "-c",
+                            "from pathlib import Path; assert 'SCHEMA_VER = 2' in Path('api.py').read_text()",
+                        ],
+                        "cwd": str(w1_ws_path),
+                        "timeout_sec": 15,
+                        "criteria": ["AC-API"],
+                    }
+                ],
+            },
+        )
+        rec_dir = tmp_path / "w1_receipt"
+        collect(ver_prep["artifact"]["manifest_path"], rec_dir)
+        rpc.dispatch(
+            "workflow_verifier_turn",
+            {
+                "run_id": tw_run_id,
+                "step_id": w1_step_id,
+                "phase": "record",
+                "scope": "candidate",
+                "verdict": "PASS",
+                "artifact_id": ver_prep["artifact"]["id"],
+                "receipt_files": [str(rec_dir / "receipt.json")],
+                "criteria_results": [{"criterion": "AC-API", "status": "PASS"}],
+                "summary": "Wave 1 candidate verified",
+            },
+        )
+        rpc.dispatch(
+            "workspace_merge",
+            {"workspace_id": w1_ws_id, "complete_step": True},
+        )
+        rpc.dispatch(
+            "workflow_prepare_dispatch",
+            {
+                "run_id": tw_run_id,
+                "dispatch_action": "prepare_wave",
+                "verifier": "verifier",
+                "verifier_task_name": "verifier_1",
+                "wave_items": [
+                    {
+                        "step_key": "w2_ui",
+                        "owner": "coder-2",
+                        "task_name": "coder_2",
+                        "criteria": ["AC-UI"],
+                        "dependencies": ["w1_api"],
+                        "instruction": "Consume SCHEMA_VER == 2",
+                        "message_key": "tw-w2-ui",
+                    }
+                ],
+            },
+        )
+
+        async def fetch_live_snapshots():
+            app = create_app(settings, db=db, start_watchdog=False, manage_pid_file=False, start_gc=False)
+            async with app.router.lifespan_context(app):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    rb = await client.get(f"/api/runs/{boost_run_id}/snapshot")
+                    rt = await client.get(f"/api/runs/{tw_run_id}/snapshot")
+                    assert rb.status_code == 200 and rt.status_code == 200
+                    return rb.json(), rt.json()
+
+        live_boost_snap, live_tw_snap = asyncio.run(fetch_live_snapshots())
+        boost_snap_file = tmp_path / "live_boost_snap.json"
+        tw_snap_file = tmp_path / "live_tw_snap.json"
+        boost_snap_file.write_text(json.dumps(live_boost_snap), encoding="utf-8")
+        tw_snap_file.write_text(json.dumps(live_tw_snap), encoding="utf-8")
+
+        # Render real RPC-produced snapshots directly in web/app.js VM!
+        run_dashboard(
+            f"""(() => {{
+              const snap = readTestJson({json.dumps(str(boost_snap_file))});
+              state.selectedProjectId = snap.run.project_id;
+              state.selectedRunId = snap.run.id;
+              applySnapshot(snap);
+              state.loadState = 'ready';
+              renderAll();
+              const front = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+              assert.ok(front.includes('ag-boost-evidence-card'));
+              assert.ok(front.includes('ag-bakeoff-table'));
+              assert.ok(front.includes('coder-a') && front.includes('coder-b'));
+            }})()""",
+            path="/boost",
+        )
+        run_dashboard(
+            f"""(() => {{
+              const snap = readTestJson({json.dumps(str(tw_snap_file))});
+              state.selectedProjectId = snap.run.project_id;
+              state.selectedRunId = snap.run.id;
+              applySnapshot(snap);
+              state.loadState = 'ready';
+              renderAll();
+              const front = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+              assert.ok(front.includes('ag-teamwork-contracts-card'));
+              assert.ok(front.includes('api.SCHEMA_VER contract'));
+              assert.ok(front.includes('上游合入就绪'));
+              assert.ok(front.includes('api.py:'));
+              assert.ok(front.includes('shared_readonly_paths · 零越界（1 处受保护）'));
+              assert.ok(front.includes('Wave 1') && front.includes('Wave 2') && front.includes('整树终验'));
+            }})()""",
+            path="/teamwork",
+        )
+    finally:
+        db.close()
+
+
 
 
 

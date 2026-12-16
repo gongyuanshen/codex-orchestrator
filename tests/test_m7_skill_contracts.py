@@ -348,3 +348,438 @@ def test_documented_m6_m8_fields_align_with_public_tool_catalog() -> None:
     assert {"none", "windows_minimal_py", "posix_minimal_py"} <= env_enum
     assert schemas["board_status"]["properties"]["compact"]["type"] == "boolean"
     assert "session_id" in schemas["run_create"]["properties"]
+
+
+EXPECTED_CORE_TOOL_NAMES: tuple[str, ...] = (
+    "run_create",
+    "run_list",
+    "task_packet_save",
+    "task_packet_get",
+    "board_post",
+    "board_read",
+    "board_status",
+    "worker_control_ack",
+    "workspace_diff",
+    "workspace_status",
+    "workspace_merge_preview",
+    "workspace_merge",
+    "inbox_get",
+    "inbox_wait",
+    "workflow_prepare_dispatch",
+    "native_action_record_call",
+    "workflow_author_turn",
+    "workflow_verifier_turn",
+    "workflow_closeout_run",
+    "tool_advanced",
+)
+EC0142A_CORE_TOOLS_COMPACT_BYTES = 12_904
+EC0142A_LIST_TOOLS_WIRE_BYTES = 12_914
+MAX_TOOLS_LIST_GROWTH_RATIO = 0.05
+
+
+def _compact_json_bytes(payload: object) -> int:
+    import json
+
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _load_ec0142a_baseline_core_tools() -> tuple[list[dict] | None, int, int]:
+    """Load baseline core tool definitions from git commit ec0142a when available."""
+    import subprocess
+    import mcp.types as types
+
+    repo_root = ROOT.parent
+    try:
+        proc = subprocess.run(
+            ["git", "show", "ec0142a:plugin/src/orchestrator/rpc_handlers.py"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except OSError:
+        proc = None
+
+    if proc is None or proc.returncode != 0 or "class RpcDispatcher" not in proc.stdout:
+        return None, EC0142A_CORE_TOOLS_COMPACT_BYTES, EC0142A_LIST_TOOLS_WIRE_BYTES
+
+    ns: dict[str, object] = {}
+    exec(proc.stdout[: proc.stdout.index("class RpcDispatcher")], ns)
+    baseline_fn = ns["get_mcp_tool_definitions"]
+    assert callable(baseline_fn)
+    baseline_core = baseline_fn("core")
+    core_bytes = _compact_json_bytes(baseline_core)
+    wire_json = types.ListToolsResult(
+        tools=[
+            types.Tool(
+                name=td["name"],
+                description=td.get("description", ""),
+                input_schema=td["inputSchema"],
+            )
+            for td in baseline_core
+        ]
+    ).model_dump_json(by_alias=True, exclude_unset=True)
+    wire_bytes = len(wire_json.encode("utf-8"))
+    assert core_bytes == EC0142A_CORE_TOOLS_COMPACT_BYTES
+    assert wire_bytes == EC0142A_LIST_TOOLS_WIRE_BYTES
+    return baseline_core, core_bytes, wire_bytes
+
+
+def test_mcp_core_tool_count_stays_20_and_tools_list_byte_growth_within_5_percent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import mcp.types as types
+    import orchestrator.rpc_handlers as rpc_handlers
+    from orchestrator.mcp_shim import create_mcp_server
+
+    monkeypatch.delenv(rpc_handlers.TOOL_TIER_ENV, raising=False)
+    assert len(EXPECTED_CORE_TOOL_NAMES) == 20
+
+    core_defs = rpc_handlers.get_mcp_tool_definitions("core")
+    core_names = [tool["name"] for tool in core_defs]
+    assert len(core_defs) == 20, f"CORE_TOOL_NAMES count drifted from 20: {len(core_defs)} ({core_names})"
+    assert core_names == list(EXPECTED_CORE_TOOL_NAMES)
+
+    assert hasattr(rpc_handlers, "CORE_TOOL_NAMES"), "rpc_handlers must export CORE_TOOL_NAMES"
+    exported_core = rpc_handlers.CORE_TOOL_NAMES
+    assert len(exported_core) == 20
+    assert list(exported_core) == list(EXPECTED_CORE_TOOL_NAMES)
+
+    # Verify live MCP Server tools/list wire response under default tier.
+    server = create_mcp_server()
+    entry = server.get_request_handler("tools/list")
+    assert entry is not None
+    list_tools_result = asyncio.run(entry.handler(None, None))
+    assert isinstance(list_tools_result, types.ListToolsResult)
+    assert len(list_tools_result.tools) == 20
+    assert [tool.name for tool in list_tools_result.tools] == list(EXPECTED_CORE_TOOL_NAMES)
+
+    baseline_core, baseline_core_bytes, baseline_wire_bytes = _load_ec0142a_baseline_core_tools()
+    if baseline_core is not None:
+        assert [tool["name"] for tool in baseline_core] == list(EXPECTED_CORE_TOOL_NAMES)
+
+    current_core_bytes = _compact_json_bytes(core_defs)
+    current_wire_bytes = len(
+        list_tools_result.model_dump_json(by_alias=True, exclude_unset=True).encode("utf-8")
+    )
+    core_growth = (current_core_bytes - baseline_core_bytes) / baseline_core_bytes
+    wire_growth = (current_wire_bytes - baseline_wire_bytes) / baseline_wire_bytes
+    assert core_growth <= MAX_TOOLS_LIST_GROWTH_RATIO, (
+        f"core tools/list compact JSON grew by {core_growth:.2%} "
+        f"({current_core_bytes} B vs ec0142a {baseline_core_bytes} B; limit +5.0% = {int(baseline_core_bytes * 1.05)} B)"
+    )
+    assert wire_growth <= MAX_TOOLS_LIST_GROWTH_RATIO, (
+        f"MCP ListToolsResult wire JSON grew by {wire_growth:.2%} "
+        f"({current_wire_bytes} B vs ec0142a {baseline_wire_bytes} B; limit +5.0% = {int(baseline_wire_bytes * 1.05)} B)"
+    )
+
+
+def test_compact_board_status_omits_challenge_findings_long_prose_and_diff_archive_body(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from orchestrator.board import BoardService
+    from orchestrator.config import Settings
+    from orchestrator.db import Database
+    from orchestrator.rpc_handlers import RpcDispatcher
+    from orchestrator.workspace_mgr import WorkspaceManager
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "calc.py").write_text("def divide(a, b):\n    return a / b\n", encoding="utf-8")
+    settings = Settings(data_dir=tmp_path / "data", port_range=(29210, 29240))
+    db = Database(settings=settings)
+    board = BoardService(db, settings)
+    ws_mgr = WorkspaceManager(db, settings)
+    dispatcher = RpcDispatcher(db, board, ws_mgr)
+
+    diff_body_marker = "DIFF_ARCHIVE_UNIFIED_PATCH_BODY_MARKER_9911"
+    finding_evidence_marker = "CHALLENGE_FINDING_LONG_EVIDENCE_PROSE_MARKER_9922"
+    finding_counterexample_marker = "CHALLENGE_FINDING_LONG_COUNTEREXAMPLE_MARKER_9933"
+    challenge_prose_marker = "CHALLENGE_CHECKPOINT_LONG_BODY_PROSE_MARKER_9944"
+
+    try:
+        run = dispatcher.dispatch(
+            "run_create",
+            {
+                "mode": "boost",
+                "title": "Compact Challenge & Diff Archive Guard",
+                "project_root": str(project),
+            },
+        )
+        run_id = run["id"]
+        dispatcher.dispatch(
+            "task_packet_save",
+            {
+                "run_id": run_id,
+                "title": "Guard compact board_status payload",
+                "goal": "Ensure compact=True never leaks challenge long prose or diff_archive patches",
+                "file_ownership": {"coder-a": ["calc.py"], "coder-b": ["calc.py"]},
+                "acceptance_criteria": ["Zero division guarded cleanly"],
+            },
+        )
+        board.worker_register(run_id, "coder-a", "coder", agent_id="/root/coder_a")
+        board.worker_register(run_id, "coder-b", "coder", agent_id="/root/coder_b")
+        board.worker_register(run_id, "verifier", "verifier", agent_id="/root/verifier")
+
+        ws_a = ws_mgr.workspace_create(run_id, "coder-a", copy_env=False)
+        ws_b = ws_mgr.workspace_create(run_id, "coder-b", copy_env=False)
+        (Path(ws_b["path"]) / "calc.py").write_text(
+            f"def divide(a, b):\n    # {diff_body_marker}\n    return 0 if b == 0 else a / b\n",
+            encoding="utf-8",
+        )
+        if hasattr(ws_mgr, "archive_bakeoff_runner_up"):
+            ws_mgr.archive_bakeoff_runner_up(ws_b["id"], winning_workspace_id=ws_a["id"])
+        else:
+            ws_b_row = db.get_workspace(ws_b["id"])
+            manifest = dict((ws_b_row or {}).get("snapshot_manifest") or {})
+            manifest["diff_archive"] = {
+                "source": "bakeoff_runner_up",
+                "patch": f"--- a/calc.py\n+++ b/calc.py\n+{diff_body_marker}\n" * 40,
+            }
+            db.update_workspace(ws_b["id"], snapshot_manifest=manifest)
+
+        # Also attach a synthetic large diff_archive on active ws_a to ensure active workspaces strip it too.
+        ws_a_row = db.get_workspace(ws_a["id"])
+        ws_a_manifest = dict((ws_a_row or {}).get("snapshot_manifest") or {})
+        ws_a_manifest["diff_archive"] = {
+            "source": "merge",
+            "patch": f"--- a/calc.py\n+++ b/calc.py\n+{diff_body_marker}\n" * 40,
+            "files": [{"path": "calc.py", "patch": diff_body_marker * 10}],
+        }
+        db.update_workspace(ws_a["id"], snapshot_manifest=ws_a_manifest)
+
+        step = dispatcher.workflow.step_save(
+            run_id, "fix-divide", "coder-a", "verifier", workspace_id=ws_a["id"]
+        )
+        long_evidence = (
+            "Detailed stack trace and AST dataflow proof showing division by zero on empty batch. " * 20
+        ) + finding_evidence_marker
+        long_counterexample = (
+            "divide(10, 0.0) -> ZeroDivisionError when denominator rounds to 0.0 under decimal quantization. " * 16
+        ) + finding_counterexample_marker
+        long_challenge_note = (
+            "Full multi-slice challenge transcript body that belongs only in snapshot/report files. " * 20
+        ) + challenge_prose_marker
+
+        cp = dict(step.get("checkpoint") or {})
+        challenge_entry = {
+            "agent_id": "/root/verifier",
+            "report_file": str(tmp_path / "challenge_report.json"),
+            "evidence_level": "challenge_fanout_v1",
+            "evidence": long_challenge_note,
+        }
+        cp["challenge"] = challenge_entry
+        cp["challenge_history"] = [challenge_entry]
+        cp["findings"] = [
+            {
+                "id": "chf_edge0001",
+                "source": "challenge_fanout_v1",
+                "slice_id": "spec_and_edge_cases",
+                "severity": "high",
+                "blocking": True,
+                "category": "edge_case",
+                "file": "calc.py",
+                "line": 2,
+                "criterion_id": "C1",
+                "criterion": "Zero division guarded cleanly",
+                "title": "Zero denominator crashes divide()",
+                "evidence": long_evidence,
+                "counterexample": long_counterexample,
+                "dismissal_reason": long_challenge_note,
+                "status": "open",
+            },
+            {
+                "id": "chf_med0002",
+                "source": "challenge_fanout_v1",
+                "slice_id": "regression_and_resource_safety",
+                "severity": "medium",
+                "blocking": False,
+                "category": "precision",
+                "file": "calc.py",
+                "line": 2,
+                "criterion_id": "C1",
+                "criterion": "Zero division guarded cleanly",
+                "title": "Subnormal float denominator overflow",
+                "evidence": long_evidence,
+                "counterexample": long_counterexample,
+                "status": "noted",
+            },
+        ]
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE workflow_steps SET checkpoint_json = ? WHERE id = ?",
+                (json.dumps(cp), step["id"]),
+            )
+
+        compact_default = dispatcher.dispatch("board_status", {"run_id": run_id, "compact": True})
+        compact_with_ws = dispatcher.dispatch(
+            "board_status", {"run_id": run_id, "compact": True, "include_workspaces": True}
+        )
+
+        for label, payload in (("compact", compact_default), ("compact+ws", compact_with_ws)):
+            raw = json.dumps(payload, ensure_ascii=False)
+            assert diff_body_marker not in raw, f"{label} leaked diff_archive patch body"
+            assert '"diff_archive"' not in raw, f"{label} exposed diff_archive payload"
+            assert finding_evidence_marker not in raw, f"{label} leaked challenge finding long evidence prose"
+            assert finding_counterexample_marker not in raw, (
+                f"{label} leaked challenge finding long counterexample prose"
+            )
+            assert challenge_prose_marker not in raw, f"{label} leaked challenge long body prose"
+    finally:
+        db.close()
+
+
+def test_boost_skill_4_step_fastpath_red_green_challenge_and_equivalence_contract() -> None:
+    boost = _skill_text("boost")
+    for required in (
+        "boost_begin",
+        'dispatch_action="boost_begin"',
+        "message_key",
+        "session_id",
+        "bakeoff_variants",
+        "Red-to-Green",
+        "fail_before_fix",
+        "repro_baseline",
+        "challenge_argv_template",
+        "challenge_report_file",
+        "dismissed_finding_ids",
+        "complete_step=True",
+        "discard_bakeoff_peers=True",
+        "single_workspace_equivalence_proof",
+        "workflow_closeout_run",
+        "dirty_main_repo=true",
+        "has_conflicts=false",
+    ):
+        assert required in boost, f"boost/SKILL.md missing required fastpath contract term: {required}"
+
+    # Single-workspace clean equivalence skips redundant request_final_verify, while drift falls back to it.
+    assert "skips `request_final_verify`" in boost
+    # Explicit prohibition against multi-channel ceremony / social chatter in $boost.
+    assert "#backend" in boost and "#ui" in boost
+    assert "NEVER open `#backend`/`#ui` channels" in boost or "Forbidden" in boost
+
+
+def test_teamwork_skill_and_planner_structured_contracts_and_wave_pipeline() -> None:
+    teamwork = _skill_text("teamwork")
+    planner = tomllib.loads((ROOT / "agents/planner.toml").read_text(encoding="utf-8"))[
+        "developer_instructions"
+    ]
+    interviewer = tomllib.loads((ROOT / "agents/interviewer.toml").read_text(encoding="utf-8"))[
+        "developer_instructions"
+    ]
+
+    for doc_name, text in (("teamwork/SKILL.md", teamwork), ("agents/planner.toml", planner)):
+        for required in (
+            "locked_decisions",
+            "non_goals",
+            "shared_readonly_paths",
+            "interface_contracts",
+            "producer_step_key",
+            "consumer_step_keys",
+            "contract_files",
+            "draft_review",
+            "frozen",
+            "plan_gate",
+            "readonly_path_conflict",
+            "unmet_interface_producer_dependency",
+            "prepare_wave",
+            "wave_items",
+            "record_group",
+            "wave_handoff_pack",
+            "upstream_handoffs",
+            "handoff_required=False",
+            "request_final_verify",
+            "workflow_closeout_run",
+        ):
+            assert required in text, f"{doc_name} missing required Teamwork contract term: {required}"
+
+    for required in (
+        "locked_decisions",
+        "non_goals",
+        "shared_readonly_paths",
+        "interface_contracts",
+        "draft_review",
+        "frozen",
+    ):
+        assert required in interviewer, f"agents/interviewer.toml missing contract term: {required}"
+
+
+def test_verifier_toml_absolute_cwd_minimal_criteria_results_and_challenge_report_contract() -> None:
+    verifier = tomllib.loads((ROOT / "agents/verifier.toml").read_text(encoding="utf-8"))[
+        "developer_instructions"
+    ]
+    shared = shared_text()
+
+    for required in (
+        "absolute path",
+        "cwd",
+        'expectation="fail_before_fix"',
+        "repro_baseline",
+        "challenge_manifest.json",
+        "challenge_argv_template",
+        "spec_and_edge_cases",
+        "regression_and_resource_safety",
+        "challenge_report_file",
+        'evidence_level="challenge_fanout_v1"',
+        "dismissed_finding_ids",
+        "criteria_results",
+        '"criterion"',
+        '"status"',
+        "dirty_main_repo=true",
+        "has_conflicts=false",
+        "shared_readonly_paths",
+    ):
+        assert required in verifier, f"agents/verifier.toml missing required verifier contract term: {required}"
+
+    # Strict prohibition on extra fields inside criteria_results items.
+    assert "ONLY" in verifier and "NEVER add `evidence`, `notes`, `receipt`, or extra fields" in verifier
+    # Shared Route A workflow also reinforces absolute cwd, minimal criteria_results, and challenge_report_file.
+    for shared_term in ("absolute `cwd`", "criteria_results", "challenge_report_file", "fail_before_fix"):
+        assert shared_term in shared, f"route-a-workflow.md missing term: {shared_term}"
+
+
+def test_phase1_phase2_public_tool_catalog_schema_extensions() -> None:
+    from orchestrator.rpc_handlers import get_mcp_tool_definitions, get_tool_definitions
+
+    full_schemas = {tool["name"]: tool["inputSchema"] for tool in get_tool_definitions()}
+    core_schemas = {tool["name"]: tool["inputSchema"] for tool in get_mcp_tool_definitions("core")}
+
+    prep_props = full_schemas["workflow_prepare_dispatch"]["properties"]
+    core_prep_props = set(core_schemas["workflow_prepare_dispatch"]["properties"])
+    dispatch_actions = set(prep_props["dispatch_action"]["enum"])
+    assert {"boost_begin", "prepare_wave"} <= dispatch_actions
+    # Core MCP schema (additionalProperties=False) must accept top-level boost_begin & prepare_wave fields
+    # documented in boost/SKILL.md and teamwork/SKILL.md without jsonschema rejection.
+    assert {
+        "project_root",
+        "title",
+        "goal",
+        "file_ownership",
+        "acceptance_criteria",
+        "execution_kind",
+        "bakeoff_variants",
+        "wave_items",
+        "message_key",
+        "session_id",
+    } <= core_prep_props
+
+    packet_props = set(full_schemas["task_packet_save"]["properties"])
+    assert {
+        "locked_decisions",
+        "non_goals",
+        "shared_readonly_paths",
+        "interface_contracts",
+        "status",
+    } <= packet_props
+
+    merge_props = set(full_schemas["workspace_merge"]["properties"])
+    assert {"complete_step", "discard_bakeoff_peers"} <= merge_props
+
+    ver_props = set(full_schemas["workflow_verifier_turn"]["properties"])
+    assert {"challenge_report_file", "dismissed_finding_ids"} <= ver_props
+    assert set(core_schemas) == set(EXPECTED_CORE_TOOL_NAMES)
+

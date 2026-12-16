@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping, Sequence
 import ctypes as C
 from ctypes import wintypes as W
 from datetime import datetime, timezone
@@ -15,7 +16,8 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import signal
 import subprocess
@@ -49,7 +51,63 @@ CODEX_WORKER_ISOLATION_ARGS: tuple[str, ...] = (
     'web_search="disabled"',
 )
 ALLOWED_SEVERITIES = ("critical", "high", "medium", "low", "info")
+BLOCKING_CHALLENGE_SEVERITIES = frozenset({"critical", "high"})
+NON_BLOCKING_CHALLENGE_SEVERITIES = frozenset({"medium", "low", "info"})
 ALLOWED_VERDICTS = ("PASS", "FAIL")
+
+DEFAULT_CHALLENGE_SLICE_SPECS: tuple[dict[str, str], ...] = (
+    {
+        "slice_id": "spec_and_edge_cases",
+        "title": "Specification Compliance & Boundary Counterexamples",
+        "focus": (
+            "Specification deviations, off-by-one/rounding errors, empty/null/malformed "
+            "inputs, and unguarded boundary conditions."
+        ),
+        "prompt": (
+            "Construct concrete input counterexamples that pass happy-path tests yet violate "
+            "acceptance criteria or fail on empty, null, zero, negative, Unicode, or boundary values."
+        ),
+    },
+    {
+        "slice_id": "regression_and_resource_safety",
+        "title": "Call-Chain Regressions, Concurrency & Resource Safety",
+        "focus": (
+            "Caller/callee contract regressions, shared-state side effects, concurrency/reentrancy "
+            "hazards, and resource/handle cleanup."
+        ),
+        "prompt": (
+            "Trace callers, error paths, and concurrent/reentrant execution to uncover regressions, "
+            "partial-write corruption, leaked handles/locks, or unhandled exceptions."
+        ),
+    },
+)
+
+HIGH_COMPLEXITY_EXTRA_SLICE_SPECS: tuple[dict[str, str], ...] = (
+    {
+        "slice_id": "security_and_isolation_boundaries",
+        "title": "Security, Path/Input Trust & Isolation Boundaries",
+        "focus": (
+            "Path traversal, ownership/readonly escapes, injection vectors, trust-boundary "
+            "violations, and unauthorized state transitions."
+        ),
+        "prompt": (
+            "Audit path canonicalization, ownership/readonly guards, untrusted input parsing, "
+            "and error recovery for any bypass or injection vector."
+        ),
+    },
+    {
+        "slice_id": "state_invariants_and_idempotency",
+        "title": "State Machine Invariants, Retry Idempotency & Recovery",
+        "focus": (
+            "Cross-step invariants, interrupted operation recovery, retry idempotency, "
+            "and stale/cached state divergence."
+        ),
+        "prompt": (
+            "Check whether retries, partial failures, out-of-order operations, or stale "
+            "snapshots can violate state invariants or leave orphan side effects."
+        ),
+    },
+)
 _FINDING_FIELDS = (
     "severity",
     "category",
@@ -1109,10 +1167,18 @@ async def run_challenge_async(
 
     consolidated_findings: list[dict[str, Any]] = []
     by_severity = {sev: 0 for sev in ALLOWED_SEVERITIES}
+    bound_artifact_id = str(validated["bindings"].get("artifact_id") or "")
     for item in slice_results:
         for finding in item["findings"]:
             by_severity[finding["severity"]] += 1
-            consolidated_findings.append({"slice_id": item["slice_id"], **finding})
+            f_idx = len(consolidated_findings)
+            finding_id = _deterministic_finding_id(
+                artifact_id=bound_artifact_id,
+                slice_id=item["slice_id"],
+                index=f_idx,
+                finding=finding,
+            )
+            consolidated_findings.append({"id": finding_id, "slice_id": item["slice_id"], **finding})
 
     if source_tree_mutated:
         overall_status = "invalidated_dirty_tree"
@@ -1345,6 +1411,659 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     return 0 if result["status"] == "completed" and not result["source_tree_mutated"] else 1
+
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _deterministic_finding_id(
+    *,
+    artifact_id: str,
+    slice_id: str,
+    index: int,
+    finding: Mapping[str, Any],
+) -> str:
+    seed = {
+        "artifact_id": artifact_id,
+        "slice_id": slice_id,
+        "index": int(index),
+        "severity": finding.get("severity"),
+        "file": finding.get("file"),
+        "line": finding.get("line"),
+        "criterion_id": finding.get("criterion_id"),
+        "title": finding.get("title"),
+    }
+    return f"chf_{digest(seed)[:12]}"
+
+
+def should_prepare_challenge(
+    mode: str | None,
+    complexity: str | None = "normal",
+) -> bool:
+    """Return True when verifier ``prepare`` should emit ``challenge_manifest.json``."""
+    return bool(mode == "boost" or complexity == "high")
+
+
+def _discover_challenge_cli_exe(explicit_executable: str | None = None) -> str:
+    if isinstance(explicit_executable, str) and explicit_executable.strip():
+        return explicit_executable.strip()
+    ext = ".exe" if os.name == "nt" else ""
+    sibling = Path(sys.executable).parent / f"tri-orchestrator-challenge{ext}"
+    if sibling.is_file():
+        return str(sibling)
+    which_hit = shutil.which("tri-orchestrator-challenge")
+    return which_hit or "tri-orchestrator-challenge"
+
+
+def _resolve_challenge_scoped_paths(
+    target_dir: Path,
+    *,
+    scoped_paths: Sequence[str] | None = None,
+    artifact_descriptor: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Resolve existing, non-excluded relative paths inside ``target_dir`` for challenge slices."""
+    raw_candidates: Sequence[Any] | None = scoped_paths
+    if not raw_candidates and isinstance(artifact_descriptor, Mapping):
+        desc_paths = artifact_descriptor.get("paths")
+        req_paths = artifact_descriptor.get("required_paths")
+        if isinstance(desc_paths, Sequence) and not isinstance(desc_paths, (str, bytes)):
+            raw_candidates = desc_paths
+        elif isinstance(req_paths, Sequence) and not isinstance(req_paths, (str, bytes)):
+            raw_candidates = req_paths
+
+    valid_paths: list[str] = []
+    need_whole_tree = not raw_candidates
+
+    if raw_candidates:
+        for raw in raw_candidates:
+            if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+                continue
+            cleaned = raw.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            cleaned = cleaned.rstrip("/")
+            if cleaned in ("", "."):
+                need_whole_tree = True
+                continue
+            win_parts = list(PureWindowsPath(cleaned).parts)
+            if PureWindowsPath(cleaned).is_absolute() or PureWindowsPath(cleaned).drive or ".." in win_parts:
+                continue
+            prefix_parts: list[str] = []
+            for part in win_parts:
+                if any(ch in part for ch in "*?["):
+                    break
+                prefix_parts.append(part)
+            if not prefix_parts:
+                need_whole_tree = True
+                continue
+            rel_candidate = "/".join(prefix_parts)
+            if not (target_dir / Path(rel_candidate)).exists():
+                continue
+            try:
+                snap = capture_content(target_dir, paths=[rel_candidate])
+            except ValueError:
+                continue
+            valid_paths.extend(snap["paths"] or [rel_candidate])
+
+    if need_whole_tree or not valid_paths:
+        manifest_map: Mapping[str, Any] | None = None
+        if isinstance(artifact_descriptor, Mapping) and isinstance(
+            artifact_descriptor.get("manifest"), Mapping
+        ):
+            manifest_map = artifact_descriptor["manifest"]
+        if not manifest_map:
+            manifest_map = capture_content(target_dir)["manifest"]
+        existing_files = sorted(
+            rel
+            for rel, f_hash in manifest_map.items()
+            if isinstance(rel, str)
+            and f_hash is not None
+            and (target_dir / Path(rel)).exists()
+        )
+        if len(existing_files) > 24:
+            top_entries = sorted({rel.split("/", 1)[0] for rel in existing_files if rel})
+            top_valid: list[str] = []
+            top_all_ok = True
+            for top in top_entries:
+                try:
+                    capture_content(target_dir, paths=[top])
+                    top_valid.append(top)
+                except ValueError:
+                    top_all_ok = False
+                    break
+            if top_all_ok and top_valid:
+                valid_paths.extend(top_valid)
+            else:
+                for rel in existing_files:
+                    try:
+                        capture_content(target_dir, paths=[rel])
+                        valid_paths.append(rel)
+                    except ValueError:
+                        continue
+        else:
+            for rel in existing_files:
+                try:
+                    capture_content(target_dir, paths=[rel])
+                    valid_paths.append(rel)
+                except ValueError:
+                    continue
+
+    return sorted(set(valid_paths))
+
+
+def prepare_challenge_turn(
+    *,
+    state_dir: Path | str,
+    target_dir: Path | str,
+    artifact_id: str,
+    criteria: Sequence[str],
+    run_id: str | None = None,
+    step_id: str | None = None,
+    packet_version: int | None = None,
+    attempt: int | None = None,
+    contract_revision: int | None = None,
+    mode: str | None = "boost",
+    complexity: str | None = "normal",
+    scoped_paths: Sequence[str] | None = None,
+    artifact_descriptor: Mapping[str, Any] | None = None,
+    challenge_executable: str | None = None,
+    timeout_sec: float = 120.0,
+    high_complexity_slice_count: int = 4,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Persist ``challenge_manifest.json`` and build ``challenge_argv_template`` for verifier prepare.
+
+    Emits 2 focused slices (``spec_and_edge_cases``, ``regression_and_resource_safety``) by default
+    for ``mode == "boost"``, expanding to 3-4 slices when ``complexity == "high"``.
+    Returns ``None`` when neither ``force`` nor ``should_prepare_challenge(mode, complexity)`` holds,
+    or when ``target_dir`` contains zero scannable source files.
+    """
+    if not force and not should_prepare_challenge(mode, complexity):
+        return None
+
+    clean_artifact_id = _validate_nonempty_str(artifact_id, "artifact_id")
+    if "/" in clean_artifact_id or "\\" in clean_artifact_id or ".." in clean_artifact_id:
+        raise ChallengeValidationError(f"Invalid artifact_id for challenge directory: {artifact_id!r}")
+
+    target_candidate = Path(target_dir)
+    if target_candidate.is_symlink():
+        raise ChallengeValidationError(f"target_dir must not be a symbolic link: {target_dir}")
+    try:
+        resolved_target = target_candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ChallengeValidationError(f"target_dir does not exist: {target_dir}") from exc
+    if not resolved_target.is_dir():
+        raise ChallengeValidationError(f"target_dir is not a directory: {resolved_target}")
+
+    if not isinstance(criteria, Sequence) or isinstance(criteria, (str, bytes)):
+        raise ChallengeValidationError("criteria must be a non-empty sequence of strings")
+    criteria_ids: list[str] = []
+    seen_cids: set[str] = set()
+    for idx, raw_c in enumerate(criteria):
+        cid = _validate_nonempty_str(raw_c, f"criteria[{idx}]")
+        if cid not in seen_cids:
+            seen_cids.add(cid)
+            criteria_ids.append(cid)
+    if not criteria_ids:
+        raise ChallengeValidationError("criteria must contain at least one non-empty criterion")
+
+    resolved_paths = _resolve_challenge_scoped_paths(
+        resolved_target,
+        scoped_paths=scoped_paths,
+        artifact_descriptor=artifact_descriptor,
+    )
+    if not resolved_paths:
+        return None
+
+    validated_timeout = _validate_positive_timeout(timeout_sec, "timeout_sec")
+    slice_templates = list(DEFAULT_CHALLENGE_SLICE_SPECS)
+    if complexity == "high":
+        extra_needed = max(1, min(len(HIGH_COMPLEXITY_EXTRA_SLICE_SPECS), int(high_complexity_slice_count) - len(slice_templates)))
+        slice_templates.extend(HIGH_COMPLEXITY_EXTRA_SLICE_SPECS[:extra_needed])
+
+    slices: list[dict[str, Any]] = [
+        {
+            "slice_id": tpl["slice_id"],
+            "title": tpl["title"],
+            "paths": list(resolved_paths),
+            "criteria_ids": list(criteria_ids),
+            "focus": tpl["focus"],
+            "prompt": tpl["prompt"],
+            "timeout_sec": validated_timeout,
+        }
+        for tpl in slice_templates
+    ]
+
+    manifest_dict: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "target_dir": str(resolved_target),
+        "max_workers": min(MAX_WORKERS_CAP, len(slices)),
+        "timeout_sec": validated_timeout,
+        "artifact_id": clean_artifact_id,
+        "slices": slices,
+    }
+    if isinstance(mode, str) and mode.strip():
+        manifest_dict["mode"] = mode.strip()
+    if run_id is not None:
+        manifest_dict["run_id"] = _validate_nonempty_str(run_id, "run_id")
+    if step_id is not None:
+        manifest_dict["step_id"] = _validate_nonempty_str(step_id, "step_id")
+    for int_key, int_val in (
+        ("packet_version", packet_version),
+        ("attempt", attempt),
+        ("contract_revision", contract_revision),
+    ):
+        if int_val is not None:
+            if isinstance(int_val, bool) or not isinstance(int_val, int) or int_val < 0:
+                raise ChallengeValidationError(f"{int_key} must be a non-negative integer")
+            manifest_dict[int_key] = int_val
+
+    validate_challenge_manifest(manifest_dict)
+
+    out_dir = (Path(state_dir).resolve(strict=False) / "challenge-receipts" / clean_artifact_id).resolve(
+        strict=False
+    )
+    manifest_path = out_dir / "challenge_manifest.json"
+    report_path = out_dir / "challenge_report.json"
+    digest_path = out_dir / "challenge_report.json.sha256"
+    _validate_output_outside_target(manifest_path, resolved_target, "challenge_manifest_path")
+    _validate_output_outside_target(report_path, resolved_target, "challenge_report_path")
+    _validate_output_outside_target(digest_path, resolved_target, "challenge_digest_path")
+
+    _atomic_write_bytes(manifest_path, _pretty_json_bytes(manifest_dict))
+    exe = _discover_challenge_cli_exe(challenge_executable)
+    argv_template = [
+        exe,
+        "--manifest",
+        str(manifest_path),
+        "--output",
+        str(report_path),
+    ]
+    command_hint = f'"{exe}" --manifest "{manifest_path}" --output "{report_path}"'
+    resolved_exe: str | None = challenge_executable
+    if resolved_exe is None and Path(exe).is_file():
+        resolved_exe = exe
+
+    return {
+        "challenge_manifest": manifest_dict,
+        "challenge_manifest_path": str(manifest_path),
+        "challenge_manifest_digest": digest(manifest_dict),
+        "challenge_report_path": str(report_path),
+        "challenge_digest_path": str(digest_path),
+        "challenge_executable": resolved_exe,
+        "challenge_argv_template": argv_template,
+        "challenge_command_hint": command_hint,
+    }
+
+
+def _map_finding_criterion(
+    criterion_id: str,
+    step_criteria: Sequence[str] | None,
+) -> str:
+    if not step_criteria:
+        return criterion_id
+    clean_criteria = [c for c in step_criteria if isinstance(c, str) and c.strip()]
+    if not clean_criteria:
+        return criterion_id
+    if criterion_id in clean_criteria:
+        return criterion_id
+    folded = criterion_id.casefold()
+    for candidate in clean_criteria:
+        if candidate.casefold() == folded:
+            return candidate
+    for candidate in clean_criteria:
+        cand_folded = candidate.casefold()
+        if cand_folded.startswith(folded) or folded in cand_folded:
+            return candidate
+    return clean_criteria[0]
+
+
+def validate_challenge_report_file(
+    report_path: Path | str,
+    *,
+    expected_target_dir: Path | str | None = None,
+    expected_artifact_id: str | None = None,
+    expected_artifact_digest: str | None = None,
+    artifact_descriptor: Mapping[str, Any] | None = None,
+    expected_run_id: str | None = None,
+    expected_step_id: str | None = None,
+    expected_packet_version: int | None = None,
+    expected_attempt: int | None = None,
+    expected_contract_revision: int | None = None,
+    step_criteria: Sequence[str] | None = None,
+    check_live_tree: bool = True,
+) -> dict[str, Any]:
+    """Validate ``challenge_report_file`` integrity, binding, and source-tree digest consistency.
+
+    Verifies ``evidence_level == "challenge_fanout_v1"``, checks that the scanned target source
+    digest matches the current candidate ``artifact_id`` / target source tree (preventing stale
+    or pre-edit reports from standing in), and exports normalized findings tagged with
+    ``source="challenge_fanout_v1"``.
+    """
+    if not isinstance(report_path, (str, Path)) or not str(report_path).strip():
+        raise ChallengeValidationError("challenge_report_file must be a non-empty path")
+    candidate_report = Path(report_path)
+    if not candidate_report.is_absolute():
+        raise ChallengeValidationError(
+            f"challenge_report_file must be an absolute path (got {str(report_path)!r})"
+        )
+    try:
+        resolved_report = candidate_report.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ChallengeValidationError(
+            f"challenge_report_file not found: {candidate_report}"
+        ) from exc
+    if not resolved_report.is_file():
+        raise ChallengeValidationError(
+            f"challenge_report_file is not a regular file: {resolved_report}"
+        )
+
+    try:
+        raw_bytes = resolved_report.read_bytes()
+        report = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ChallengeValidationError(
+            f"Malformed challenge_report_file ({resolved_report}): {exc}"
+        ) from exc
+
+    if not isinstance(report, dict):
+        raise ChallengeValidationError("Challenge report root must be a JSON object")
+    if report.get("schema_version") != SCHEMA_VERSION:
+        raise ChallengeValidationError(
+            f"Unsupported challenge report schema_version: {report.get('schema_version')!r}"
+        )
+    if report.get("evidence_level") != EVIDENCE_LEVEL:
+        raise ChallengeValidationError(
+            f"Challenge report evidence_level must be {EVIDENCE_LEVEL!r} "
+            f"(got {report.get('evidence_level')!r})"
+        )
+
+    report_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    companion_candidates: list[Path] = [Path(f"{resolved_report}.sha256")]
+    recorded_digest_path = report.get("digest_path")
+    if isinstance(recorded_digest_path, str) and recorded_digest_path.strip():
+        rec_dp = Path(recorded_digest_path)
+        if rec_dp.is_absolute():
+            companion_candidates.append(rec_dp)
+    verified_digest_file: Path | None = None
+    for dp in companion_candidates:
+        if dp.is_file():
+            recorded_hex = dp.read_text(encoding="utf-8", errors="replace").strip().lower()
+            if recorded_hex != report_sha256:
+                raise ChallengeValidationError(
+                    f"Challenge report SHA-256 mismatch against {dp}: "
+                    f"expected {recorded_hex!r}, actual {report_sha256!r}"
+                )
+            verified_digest_file = dp.resolve(strict=False)
+            break
+    if verified_digest_file is None:
+        raise ChallengeValidationError(
+            f"Challenge report companion SHA-256 file missing for {resolved_report} "
+            f"(expected {companion_candidates[0]})"
+        )
+
+    if report.get("source_tree_mutated") is True or report.get("status") == "invalidated_dirty_tree":
+        raise ChallengeValidationError(
+            "Challenge report was invalidated by source tree mutation during scan"
+        )
+    if report.get("status") != "completed" or report.get("valid") is not True:
+        raise ChallengeValidationError(
+            f"Challenge report is not a valid completed run "
+            f"(status={report.get('status')!r}, valid={report.get('valid')!r})"
+        )
+
+    pre_digest = report.get("pre_scan_digest")
+    post_digest = report.get("post_scan_digest")
+    if (
+        not isinstance(pre_digest, str)
+        or not _HEX64_RE.fullmatch(pre_digest)
+        or not isinstance(post_digest, str)
+        or not _HEX64_RE.fullmatch(post_digest)
+    ):
+        raise ChallengeValidationError(
+            "Challenge report missing valid 64-hex pre_scan_digest / post_scan_digest"
+        )
+    if pre_digest != post_digest:
+        raise ChallengeValidationError(
+            f"Challenge report pre/post scan digest mismatch ({pre_digest[:12]}.. vs {post_digest[:12]}..)"
+        )
+
+    scoped_pre = report.get("scoped_pre_digest")
+    scoped_post = report.get("scoped_post_digest")
+    if scoped_pre is not None or scoped_post is not None:
+        if scoped_pre != scoped_post:
+            raise ChallengeValidationError("Challenge report scoped pre/post digest mismatch")
+
+    raw_bindings = report.get("bindings")
+    if raw_bindings is not None and not isinstance(raw_bindings, Mapping):
+        raise ChallengeValidationError("Challenge report bindings must be an object")
+    bindings: Mapping[str, Any] = raw_bindings or {}
+
+    for b_key, expected_val in (
+        ("artifact_id", expected_artifact_id),
+        ("run_id", expected_run_id),
+        ("step_id", expected_step_id),
+        ("packet_version", expected_packet_version),
+        ("attempt", expected_attempt),
+        ("contract_revision", expected_contract_revision),
+    ):
+        if expected_val is not None and bindings.get(b_key) != expected_val:
+            raise ChallengeValidationError(
+                f"Challenge report binding {b_key} mismatch: report has {bindings.get(b_key)!r}, "
+                f"expected {expected_val!r}"
+            )
+
+    target_ref = (
+        expected_target_dir
+        if expected_target_dir is not None
+        else (
+            artifact_descriptor.get("root")
+            if isinstance(artifact_descriptor, Mapping) and artifact_descriptor.get("root")
+            else report.get("target_dir")
+        )
+    )
+    if not isinstance(target_ref, (str, Path)) or not str(target_ref).strip():
+        raise ChallengeValidationError("Challenge report missing target_dir")
+    try:
+        resolved_target = Path(target_ref).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ChallengeValidationError(f"Challenge target_dir does not exist: {target_ref}") from exc
+    if not resolved_target.is_dir():
+        raise ChallengeValidationError(f"Challenge target_dir is not a directory: {resolved_target}")
+
+    report_target_raw = report.get("target_dir")
+    if report_target_raw is not None:
+        if not isinstance(report_target_raw, str) or not report_target_raw.strip():
+            raise ChallengeValidationError("Challenge report target_dir must be a non-empty string")
+        if Path(report_target_raw).resolve(strict=False) != resolved_target:
+            raise ChallengeValidationError(
+                f"Challenge report target_dir mismatch: report scanned {report_target_raw!r}, "
+                f"expected {str(resolved_target)!r}"
+            )
+
+    _validate_output_outside_target(resolved_report, resolved_target, "challenge_report_file")
+
+    if expected_artifact_digest is not None:
+        if not isinstance(expected_artifact_digest, str) or not _HEX64_RE.fullmatch(
+            expected_artifact_digest
+        ):
+            raise ChallengeValidationError(
+                f"expected_artifact_digest must be a 64-character lowercase hex SHA-256 "
+                f"(got {expected_artifact_digest!r})"
+            )
+
+    if check_live_tree:
+        live_snapshot = capture_content(resolved_target)
+        live_digest = digest(live_snapshot)
+        if post_digest != live_digest:
+            raise ChallengeValidationError(
+                f"Challenge report source digest mismatch for artifact "
+                f"{expected_artifact_id or bindings.get('artifact_id') or ''}: "
+                f"report post_scan_digest={post_digest!r} != current live target digest={live_digest!r}"
+            )
+        if isinstance(artifact_descriptor, Mapping) and isinstance(
+            artifact_descriptor.get("manifest"), Mapping
+        ):
+            art_manifest = artifact_descriptor["manifest"]
+            if artifact_descriptor.get("paths") is None:
+                if dict(art_manifest) != live_snapshot["manifest"]:
+                    raise ChallengeValidationError(
+                        "Source tree differs from captured candidate artifact manifest"
+                    )
+            else:
+                for rel_p, recorded_hash in art_manifest.items():
+                    if live_snapshot["manifest"].get(rel_p) != recorded_hash:
+                        raise ChallengeValidationError(
+                            f"Source path {rel_p!r} differs from captured candidate artifact"
+                        )
+        if expected_artifact_digest is not None:
+            valid_expected = {live_digest}
+            if isinstance(artifact_descriptor, Mapping):
+                valid_expected.add(digest(dict(artifact_descriptor)))
+            if expected_artifact_digest not in valid_expected:
+                raise ChallengeValidationError(
+                    f"Challenge report expected_artifact_digest mismatch: "
+                    f"{expected_artifact_digest!r} does not match current candidate artifact/source digest"
+                )
+    else:
+        if (
+            isinstance(artifact_descriptor, Mapping)
+            and isinstance(artifact_descriptor.get("manifest"), Mapping)
+            and artifact_descriptor.get("paths") is None
+        ):
+            synthetic_snap = {
+                "root": str(resolved_target),
+                "mode": "snapshot",
+                "paths": None,
+                "manifest": dict(sorted(artifact_descriptor["manifest"].items())),
+                "baseline_digest": digest({}),
+            }
+            expected_snap_digest = digest(synthetic_snap)
+            if post_digest != expected_snap_digest:
+                raise ChallengeValidationError(
+                    f"Challenge report post_scan_digest={post_digest!r} does not match "
+                    f"frozen candidate manifest digest={expected_snap_digest!r}"
+                )
+        if expected_artifact_digest is not None:
+            valid_offline = {post_digest}
+            if isinstance(artifact_descriptor, Mapping):
+                valid_offline.add(digest(dict(artifact_descriptor)))
+            if expected_artifact_digest not in valid_offline:
+                raise ChallengeValidationError(
+                    f"Challenge report expected_artifact_digest={expected_artifact_digest!r} "
+                    f"does not match report/artifact digest"
+                )
+
+    raw_findings = report.get("findings")
+    if not isinstance(raw_findings, list):
+        raise ChallengeValidationError("Challenge report findings must be a JSON array")
+
+    effective_artifact_id = expected_artifact_id or (
+        str(bindings["artifact_id"]) if bindings.get("artifact_id") is not None else None
+    )
+    effective_attempt = (
+        expected_attempt
+        if expected_attempt is not None
+        else (int(bindings["attempt"]) if isinstance(bindings.get("attempt"), int) else 0)
+    )
+    created_ts = time.time()
+    normalized_findings: list[dict[str, Any]] = []
+    seen_finding_ids: set[str] = set()
+
+    for idx, item in enumerate(raw_findings):
+        prefix = f"findings[{idx}]"
+        if not isinstance(item, Mapping):
+            raise ChallengeValidationError(f"{prefix} must be a JSON object")
+        for req_field in _FINDING_FIELDS:
+            if req_field not in item:
+                raise ChallengeValidationError(f"{prefix} missing required field {req_field!r}")
+        severity = item["severity"]
+        if not isinstance(severity, str) or severity not in ALLOWED_SEVERITIES:
+            raise ChallengeValidationError(
+                f"{prefix}.severity must be one of {list(ALLOWED_SEVERITIES)} (got {severity!r})"
+            )
+        category = _validate_nonempty_str(item["category"], f"{prefix}.category")
+        file_ref = _validate_nonempty_str(item["file"], f"{prefix}.file")
+        line = item["line"]
+        if line is not None and (isinstance(line, bool) or not isinstance(line, int) or line < 1):
+            raise ChallengeValidationError(
+                f"{prefix}.line must be a positive integer or null (got {line!r})"
+            )
+        criterion_id = _validate_nonempty_str(item["criterion_id"], f"{prefix}.criterion_id")
+        title = _validate_nonempty_str(item["title"], f"{prefix}.title")
+        evidence = _validate_nonempty_str(item["evidence"], f"{prefix}.evidence")
+        counterexample = item["counterexample"]
+        if counterexample is not None and (
+            not isinstance(counterexample, str) or "\0" in counterexample
+        ):
+            raise ChallengeValidationError(f"{prefix}.counterexample must be a string or null")
+
+        raw_slice_id = item.get("slice_id")
+        slice_id = (
+            _validate_nonempty_str(raw_slice_id, f"{prefix}.slice_id")
+            if raw_slice_id is not None
+            else "challenge"
+        )
+        raw_fid = item.get("id")
+        if isinstance(raw_fid, str) and raw_fid.strip() and "\0" not in raw_fid:
+            finding_id = raw_fid.strip()
+        else:
+            finding_id = _deterministic_finding_id(
+                artifact_id=effective_artifact_id or "",
+                slice_id=slice_id,
+                index=idx,
+                finding=item,
+            )
+        if finding_id in seen_finding_ids:
+            finding_id = f"{finding_id}_{idx}"
+        seen_finding_ids.add(finding_id)
+
+        is_blocking = severity in BLOCKING_CHALLENGE_SEVERITIES
+        mapped_criterion = _map_finding_criterion(criterion_id, step_criteria)
+        normalized_findings.append(
+            {
+                "id": finding_id,
+                "source": EVIDENCE_LEVEL,
+                "slice_id": slice_id,
+                "severity": severity,
+                "blocking": is_blocking,
+                "category": category,
+                "file": file_ref,
+                "line": line,
+                "criterion_id": criterion_id,
+                "criterion": mapped_criterion,
+                "title": title,
+                "evidence": evidence,
+                "counterexample": counterexample,
+                "artifact_id": effective_artifact_id,
+                "attempt": effective_attempt,
+                "status": "open" if is_blocking else "noted",
+                "created_at": created_ts,
+            }
+        )
+
+    evidence_files = [str(resolved_report)]
+    if verified_digest_file is not None:
+        evidence_files.append(str(verified_digest_file))
+
+    blocking_findings = [f for f in normalized_findings if f["blocking"]]
+    advisory_findings = [f for f in normalized_findings if not f["blocking"]]
+    return {
+        "report": report,
+        "report_path": str(resolved_report),
+        "digest_path": str(verified_digest_file) if verified_digest_file is not None else None,
+        "report_sha256": report_sha256,
+        "evidence_files": evidence_files,
+        "evidence_level": EVIDENCE_LEVEL,
+        "target_dir": str(resolved_target),
+        "source_digest": post_digest,
+        "findings": normalized_findings,
+        "blocking_findings": blocking_findings,
+        "advisory_findings": advisory_findings,
+        "counts": report.get("counts"),
+        "summary": report.get("summary"),
+        "verdict": report.get("verdict"),
+    }
 
 
 if __name__ == "__main__":

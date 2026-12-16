@@ -717,30 +717,152 @@ def _classify_rpc_invalidation(
     return False, False
 
 
+def _nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _dispatch_arg(arguments: dict[str, Any], key: str, default: Any = None) -> Any:
+    if key in arguments and arguments[key] is not None:
+        return arguments[key]
+    options = arguments.get("options")
+    if isinstance(options, dict) and key in options and options[key] is not None:
+        return options[key]
+    return default
+
+
+def _dispatch_action_name(arguments: dict[str, Any]) -> str:
+    return str(_dispatch_arg(arguments, "dispatch_action", "dispatch") or "dispatch").strip()
+
+
 def _is_local_dispatch(arguments: dict[str, Any]) -> bool:
-    return str(arguments.get("dispatch_action") or "").strip() == "accept_local"
+    action = _dispatch_action_name(arguments)
+    if action == "accept_local":
+        return True
+    if action == "boost_begin":
+        exec_kind = str(_dispatch_arg(arguments, "execution_kind", "native") or "native").strip()
+        return exec_kind == "coordinator_local" and not bool(_dispatch_arg(arguments, "bakeoff_variants"))
+    return False
+
+
+def _is_group_dispatch(arguments: dict[str, Any]) -> bool:
+    action = _dispatch_action_name(arguments)
+    if action == "prepare_wave":
+        return True
+    if action == "boost_begin":
+        exec_kind = str(_dispatch_arg(arguments, "execution_kind", "native") or "native").strip()
+        return exec_kind != "coordinator_local" and bool(_dispatch_arg(arguments, "bakeoff_variants"))
+    return False
 
 
 def _valid_dispatch_result(arguments: dict[str, Any], result: Any) -> bool:
     if not isinstance(result, dict):
         return False
+    action = _dispatch_action_name(arguments)
     if _is_local_dispatch(arguments):
         step = result.get("step")
-        return (isinstance(step, dict) and isinstance(step.get("id"), str)
-                and bool(step["id"].strip()) and step.get("state") == "implementing")
-    return all(isinstance(result.get(key), str) and result[key].strip() for key in ("action_id", "message_id"))
+        if not (isinstance(step, dict) and _nonempty_str(step.get("id"))):
+            return False
+        if action == "boost_begin":
+            if not _nonempty_str(result.get("run_id")):
+                return False
+            if result.get("idempotent_replay") is True:
+                return _nonempty_str(step.get("state"))
+        return step.get("state") == "implementing"
+    if _is_group_dispatch(arguments):
+        spawn_plan = result.get("spawn_plan")
+        return (
+            _nonempty_str(result.get("run_id"))
+            and _nonempty_str(result.get("group_id"))
+            and isinstance(spawn_plan, list)
+            and bool(spawn_plan)
+            and all(
+                isinstance(item, dict)
+                and _nonempty_str(item.get("action_id"))
+                and _nonempty_str(item.get("message_id"))
+                for item in spawn_plan
+            )
+        )
+    if action == "boost_begin" and not _nonempty_str(result.get("run_id")):
+        return False
+    return all(_nonempty_str(result.get(key)) for key in ("action_id", "message_id"))
 
 
 def _dispatch_recovery(arguments: dict[str, Any], outcome: str) -> dict[str, Any]:
-    if _is_local_dispatch(arguments):
-        return {"dispatch_outcome": outcome, "dispatch_context": {"run_id": arguments.get("run_id"), "step_key": arguments.get("step_key")},
-                "recovery_instructions": "Inspect board_status for this step_key before continuing; do not replay accept_local."}
-    raw_run_id = arguments.get("run_id")
+    action = _dispatch_action_name(arguments)
+    if action == "accept_local":
+        return {
+            "dispatch_outcome": outcome,
+            "dispatch_context": {
+                "run_id": _dispatch_arg(arguments, "run_id"),
+                "step_key": _dispatch_arg(arguments, "step_key"),
+            },
+            "recovery_instructions": "Inspect board_status for this step_key before continuing; do not replay accept_local.",
+        }
+    raw_run_id = _dispatch_arg(arguments, "run_id")
     run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
-    sender = str(arguments.get("sender") or "coordinator").strip()
-    options = arguments.get("options")
-    raw_key = arguments.get("message_key") or arguments.get("key") or (options.get("key") if isinstance(options, dict) else None)
+    sender = str(_dispatch_arg(arguments, "sender", "coordinator") or "coordinator").strip()
+    raw_key = _dispatch_arg(arguments, "message_key") or _dispatch_arg(arguments, "key")
     key = raw_key.strip() if isinstance(raw_key, str) else ""
+
+    if action == "boost_begin":
+        raw_session_id = _dispatch_arg(arguments, "session_id")
+        session_id = raw_session_id.strip() if isinstance(raw_session_id, str) else ""
+        raw_step_key = _dispatch_arg(arguments, "step_key")
+        step_key = raw_step_key.strip() if isinstance(raw_step_key, str) else ""
+        ctx: dict[str, Any] = {"dispatch_action": "boost_begin", "run_id": run_id, "sender": sender}
+        if session_id:
+            ctx["session_id"] = session_id
+        if key:
+            ctx["message_key"] = key
+        if step_key:
+            ctx["step_key"] = step_key
+        if run_id:
+            recovery = {
+                "tool": "board_status",
+                "arguments": {"run_id": run_id, "compact": True, "include_workspaces": True},
+            }
+        else:
+            recovery = {
+                "tool": "run_list",
+                "arguments": {"mode": "boost", "status": "active", "limit": 5},
+            }
+        if key and (session_id or run_id or _dispatch_arg(arguments, "project_root")):
+            instructions = (
+                "Reconcile by retrying boost_begin idempotently with the same (session_id, message_key) "
+                "or inspect active boost runs via run_list / board_status before invoking any native action."
+            )
+        else:
+            instructions = (
+                "Inspect active boost runs with run_list and board_status before retrying boost_begin "
+                "or invoking any native action."
+            )
+        return {
+            "dispatch_outcome": outcome,
+            "dispatch_context": ctx,
+            "recovery": recovery,
+            "recovery_instructions": instructions,
+        }
+
+    if action == "prepare_wave":
+        result_wave: dict[str, Any] = {
+            "dispatch_outcome": outcome,
+            "dispatch_context": {
+                "dispatch_action": "prepare_wave",
+                "run_id": run_id,
+                "sender": sender,
+            },
+            "recovery_instructions": (
+                "Inspect board_status (steps, workspaces, and native_actions) to reconcile the wave before continuing; "
+                "do not invoke native actions or replay prepare_wave blindly."
+            ),
+        }
+        if run_id:
+            result_wave["recovery"] = {
+                "tool": "board_status",
+                "arguments": {"run_id": run_id, "compact": True, "include_workspaces": True},
+            }
+        return result_wave
+
     instructions = "Do not invoke the native action or repeat workflow_prepare_dispatch before reconciliation."
     result: dict[str, Any] = {"dispatch_outcome": outcome}
     if run_id and sender and key:
@@ -753,10 +875,15 @@ def _dispatch_recovery(arguments: dict[str, Any], outcome: str) -> dict[str, Any
             + instructions
         )
     else:
+        extra_fields: dict[str, Any] = {}
+        for field in ("step_id", "step_key"):
+            val = _dispatch_arg(arguments, field)
+            if val is not None:
+                extra_fields[field] = val
         result["dispatch_context"] = {
             "run_id": run_id,
             "sender": sender,
-            **{field: arguments[field] for field in ("step_id", "step_key") if field in arguments},
+            **extra_fields,
         }
         instructions = "No usable explicit message key; inspect the original run and step. " + instructions
     result["recovery_instructions"] = instructions
@@ -986,9 +1113,12 @@ def create_mcp_server(settings: Settings | None = None) -> Server[Any]:
             }
             if params.name == "workflow_prepare_dispatch":
                 if not is_error:
-                    recovery_args = arguments
-                    if isinstance(payload, dict) and payload.get("message_key"):
-                        recovery_args = arguments | {"message_key": payload["message_key"]}
+                    recovery_args = dict(arguments)
+                    if isinstance(payload, dict):
+                        if payload.get("message_key") and not _dispatch_arg(recovery_args, "message_key"):
+                            recovery_args["message_key"] = payload["message_key"]
+                        if payload.get("run_id") and not _dispatch_arg(recovery_args, "run_id"):
+                            recovery_args["run_id"] = payload["run_id"]
                     error_payload.update(_dispatch_recovery(recovery_args, "prepared"))
                 elif outcome.get("dispatch_outcome") == "unknown":
                     error_payload.update(_dispatch_recovery(arguments, "unknown"))

@@ -247,6 +247,7 @@ _RUN_STATUS_LABELS: dict[str, str] = {
 _TASK_PACKET_STATUS_LABELS: dict[str, str] = {
     "active": "生效中",
     "frozen": "已冻结",
+    "draft_review": "待确认（规划门）",
     "completed": "已完成",
     "archived": "已归档",
     "superseded": "已替换",
@@ -1287,6 +1288,8 @@ def _build_archived_workspace_diff(ws: dict[str, Any]) -> dict[str, Any]:
     )
     if archive_source == "discarded_clean":
         summary = "Workspace discarded (clean)"
+    elif archive_source == "bakeoff_runner_up":
+        summary = f"Bake-off runner-up archived diff ({total_files} file(s), +{added_lines}/-{deleted_lines})"
     else:
         summary = f"Archived diff ({total_files} file(s), +{added_lines}/-{deleted_lines})"
 
@@ -1321,6 +1324,1255 @@ def _build_archived_workspace_diff(ws: dict[str, Any]) -> dict[str, Any]:
     if archive.get("capture_error") is not None:
         payload["capture_error"] = str(archive["capture_error"])
     return payload
+
+
+_SEVERITY_RANK: dict[str, int] = {
+    "critical": 0,
+    "high": 1,
+    "medium": 2,
+    "low": 3,
+    "info": 4,
+}
+
+
+def _norm_rel_path_key(raw: Any) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.strip("/").casefold()
+
+
+def _paths_overlap_readonly(candidate: Any, readonly_pattern: Any) -> bool:
+    cand = _norm_rel_path_key(candidate)
+    ro = _norm_rel_path_key(readonly_pattern)
+    if not cand or not ro:
+        return False
+    if ro in {"*", "**"} or cand in {"*", "**"}:
+        return True
+    for suffix in ("/**", "/*"):
+        if ro.endswith(suffix):
+            ro = ro[: -len(suffix)].rstrip("/")
+            if not ro:
+                return True
+        if cand.endswith(suffix):
+            cand = cand[: -len(suffix)].rstrip("/")
+            if not cand:
+                return True
+    if "*" in ro or "?" in ro:
+        import fnmatch
+        if fnmatch.fnmatchcase(cand, ro):
+            return True
+    if "*" in cand or "?" in cand:
+        import fnmatch
+        if fnmatch.fnmatchcase(ro, cand):
+            return True
+    return cand == ro or cand.startswith(ro + "/") or ro.startswith(cand + "/")
+
+
+def _query_workspace_diff_archives_light(
+    database: Database, run_id: str
+) -> dict[str, dict[str, Any]]:
+    """Read compact diff_archive metadata per workspace without scanning disk or decoding $.files."""
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with database.read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id,
+                       CASE WHEN json_valid(snapshot_manifest_json)
+                            THEN json_extract(snapshot_manifest_json, '$.diff_archive')
+                            ELSE NULL END AS archive_json
+                FROM workspaces
+                WHERE run_id = ?;
+                """,
+                (run_id,),
+            ).fetchall()
+    except Exception:
+        return out
+    for row in rows:
+        raw = row["archive_json"]
+        if not raw:
+            continue
+        try:
+            arch = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(arch, dict) or not arch:
+            continue
+        raw_fs = arch.get("file_statuses")
+        file_statuses: list[dict[str, str]] = []
+        if isinstance(raw_fs, list):
+            for item in raw_fs[:50]:
+                if isinstance(item, dict) and item.get("path"):
+                    file_statuses.append({
+                        "path": str(item["path"]),
+                        "status": str(item.get("status") or item.get("code") or "M"),
+                    })
+        total_files = arch.get("total_files")
+        if not isinstance(total_files, int) or isinstance(total_files, bool):
+            total_files = len(raw_fs) if isinstance(raw_fs, list) else len(file_statuses)
+        diff_str = arch.get("diff") if isinstance(arch.get("diff"), str) else ""
+        out[str(row["id"])] = {
+            "workspace_id": str(row["id"]),
+            "available": True,
+            "source": arch.get("source"),
+            "total_files": int(total_files),
+            "added_lines": int(arch.get("added_lines") or 0),
+            "deleted_lines": int(arch.get("deleted_lines") or 0),
+            "commits_ahead": int(arch.get("commits_ahead") or 0),
+            "truncated": bool(arch.get("truncated", False)),
+            "captured_at": arch.get("captured_at"),
+            "has_diff": bool(diff_str.strip()),
+            "file_statuses": file_statuses,
+        }
+    return out
+
+
+def _parse_iso_duration_ms(started_at: Any, ended_at: Any) -> int | None:
+    if not isinstance(started_at, str) or not isinstance(ended_at, str):
+        return None
+    try:
+        s_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        e_dt = datetime.fromisoformat(ended_at.replace("Z", "+00:00"))
+        delta_ms = round((e_dt - s_dt).total_seconds() * 1000.0)
+        return max(0, int(delta_ms))
+    except (TypeError, ValueError):
+        return None
+
+
+def _inspect_verification_receipt_light(record: dict[str, Any]) -> dict[str, Any]:
+    """Extract duration_ms and per-command exit codes from a persisted verification_receipt JSON if present."""
+    info: dict[str, Any] = {
+        "receipt_file": None,
+        "duration_ms": None,
+        "commands": {},
+    }
+    raw_dur = record.get("duration_ms")
+    if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur):
+        info["duration_ms"] = max(0, int(round(raw_dur)))
+    manifest = record.get("evidence_manifest")
+    if not isinstance(manifest, list):
+        return info
+    for item in manifest:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") != "verification_receipt":
+            continue
+        p_str = str(item.get("path") or "").strip()
+        if not p_str:
+            continue
+        info["receipt_file"] = p_str
+        try:
+            p = Path(p_str)
+            if not p.is_file() or p.stat().st_size > 262_144:
+                continue
+            receipt = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(receipt, dict):
+            continue
+        total_ms = 0
+        has_cmd_dur = False
+        for cmd in receipt.get("commands") or []:
+            if not isinstance(cmd, dict):
+                continue
+            cid = str(cmd.get("command_id") or cmd.get("id") or "").strip()
+            cmd_dur = cmd.get("duration_ms")
+            if isinstance(cmd_dur, (int, float)) and not isinstance(cmd_dur, bool) and math.isfinite(cmd_dur):
+                c_ms: int | None = max(0, int(round(cmd_dur)))
+            else:
+                c_ms = _parse_iso_duration_ms(cmd.get("started_at"), cmd.get("ended_at"))
+            if c_ms is not None:
+                total_ms += c_ms
+                has_cmd_dur = True
+            if cid:
+                info["commands"][cid] = {
+                    "exit_code": cmd.get("exit_code"),
+                    "status": cmd.get("status"),
+                    "duration_ms": c_ms,
+                }
+        if info["duration_ms"] is None:
+            if has_cmd_dur:
+                info["duration_ms"] = total_ms
+            else:
+                info["duration_ms"] = _parse_iso_duration_ms(receipt.get("started_at"), receipt.get("ended_at"))
+        break
+    return info
+
+
+def _build_boost_evidence_projection(
+    run: dict[str, Any],
+    workflow: dict[str, Any] | None,
+    workers: list[dict[str, Any]],
+    workspaces: list[dict[str, Any]],
+    diff_archives: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Read-only projection of Boost repro_baseline, challenge findings, merge equivalence, and bakeoff."""
+    wf = workflow if isinstance(workflow, dict) else {}
+    steps = [s for s in (wf.get("steps") or []) if isinstance(s, dict)]
+    verifications = [v for v in (wf.get("verifications") or []) if isinstance(v, dict)]
+    stage_timings = wf.get("stage_timings") if isinstance(wf.get("stage_timings"), dict) else {}
+    timing_by_step_id: dict[str, int] = {}
+    for t_entry in stage_timings.get("steps") or []:
+        if isinstance(t_entry, dict) and t_entry.get("step_id") and isinstance(t_entry.get("stages_sec"), dict):
+            sec_sum = sum(
+                float(val)
+                for val in t_entry["stages_sec"].values()
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            )
+            if sec_sum > 0:
+                timing_by_step_id[str(t_entry["step_id"])] = int(round(sec_sum * 1000.0))
+
+    ver_by_step: dict[str, list[dict[str, Any]]] = {}
+    for rec in verifications:
+        sid = str(rec.get("step_id") or "")
+        if sid:
+            ver_by_step.setdefault(sid, []).append(rec)
+
+    ws_by_id = {str(ws["id"]): ws for ws in workspaces if isinstance(ws, dict) and ws.get("id")}
+    ws_by_worker: dict[str, dict[str, Any]] = {}
+    for ws in workspaces:
+        if isinstance(ws, dict) and ws.get("worker_name"):
+            wname = str(ws["worker_name"])
+            if wname not in ws_by_worker or ws.get("status") != "cleaned":
+                ws_by_worker[wname] = ws
+    worker_by_name = {
+        str(w["name"]): w for w in workers if isinstance(w, dict) and w.get("name")
+    }
+
+    repro_baselines: list[dict[str, Any]] = []
+    challenge_findings: list[dict[str, Any]] = []
+    challenge_slices: list[str] = []
+    has_fanout_report = False
+    merge_equivalence: dict[str, Any] | None = None
+
+    for step in steps:
+        sid = str(step.get("id") or "")
+        skey = str(step.get("step_key") or sid)
+        cp = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+        step_vers = ver_by_step.get(sid) or []
+        latest_ver = step_vers[-1] if step_vers else None
+        latest_pass = next((v for v in reversed(step_vers) if v.get("verdict") == "PASS"), None)
+        pass_receipt_info = _inspect_verification_receipt_light(latest_pass) if latest_pass else None
+        latest_receipt_info = (
+            pass_receipt_info
+            if latest_ver is not None and latest_ver is latest_pass
+            else (_inspect_verification_receipt_light(latest_ver) if latest_ver else None)
+        )
+
+        # 1) Red -> Green repro_baseline
+        raw_repro = cp.get("repro_baseline")
+        repro_items: list[dict[str, Any]] = []
+        if isinstance(raw_repro, dict) and raw_repro:
+            if isinstance(raw_repro.get("commands"), list) and raw_repro["commands"]:
+                for sub_cmd in raw_repro["commands"]:
+                    if isinstance(sub_cmd, dict):
+                        repro_items.append({**raw_repro, **sub_cmd})
+            else:
+                repro_items.append(raw_repro)
+        elif isinstance(raw_repro, list):
+            repro_items.extend(x for x in raw_repro if isinstance(x, dict) and x)
+
+        for entry in repro_items:
+            cmd_id = str(entry.get("command_id") or entry.get("id") or "repro").strip() or "repro"
+            red_exit = (
+                entry.get("exit_code")
+                if entry.get("exit_code") is not None
+                else (
+                    entry.get("red_exit_code")
+                    if entry.get("red_exit_code") is not None
+                    else entry.get("before_exit_code")
+                )
+            )
+            green_exit = (
+                entry.get("green_exit_code")
+                if entry.get("green_exit_code") is not None
+                else entry.get("after_exit_code")
+            )
+            green_receipt = entry.get("green_receipt_file") or entry.get("after_receipt_file")
+            green_dur = entry.get("green_duration_ms")
+            green_ver_id = entry.get("green_verification_id")
+
+            if green_exit is None and pass_receipt_info is not None:
+                matched_cmd = pass_receipt_info["commands"].get(cmd_id)
+                if matched_cmd and matched_cmd.get("exit_code") is not None:
+                    green_exit = matched_cmd["exit_code"]
+                    green_dur = green_dur if green_dur is not None else matched_cmd.get("duration_ms")
+                else:
+                    green_exit = 0
+                green_receipt = green_receipt or pass_receipt_info.get("receipt_file")
+                green_dur = green_dur if green_dur is not None else pass_receipt_info.get("duration_ms")
+                green_ver_id = green_ver_id or (latest_pass.get("id") if latest_pass else None)
+            elif green_exit is None and latest_receipt_info is not None and latest_ver is not None:
+                matched_cmd = latest_receipt_info["commands"].get(cmd_id)
+                if matched_cmd and matched_cmd.get("exit_code") is not None:
+                    green_exit = matched_cmd["exit_code"]
+                green_receipt = green_receipt or latest_receipt_info.get("receipt_file")
+                green_ver_id = green_ver_id or latest_ver.get("id")
+
+            if green_exit == 0 or (
+                green_exit is None
+                and step.get("state") in {"ready_to_merge", "integrating", "integrated_review", "handoff", "done"}
+                and latest_pass is not None
+            ):
+                green_exit = 0
+                repro_status = "green"
+            elif (isinstance(green_exit, int) and green_exit != 0) or (
+                latest_ver is not None and latest_ver.get("verdict") == "FAIL"
+            ):
+                repro_status = "fail"
+            else:
+                repro_status = "pending"
+
+            repro_baselines.append({
+                "step_id": sid,
+                "step_key": skey,
+                "command_id": cmd_id,
+                "red_command_id": cmd_id,
+                "red_exit_code": red_exit,
+                "red_receipt_file": entry.get("receipt_file") or entry.get("red_receipt_file"),
+                "red_sha256": entry.get("sha256") or entry.get("receipt_sha256"),
+                "red_summary": str(entry.get("summary") or entry.get("command") or "").strip(),
+                "captured_at": entry.get("captured_at"),
+                "green_passed": repro_status == "green",
+                "green_exit_code": green_exit,
+                "green_command_id": cmd_id if repro_status == "green" else None,
+                "green_receipt_file": green_receipt,
+                "green_verification_id": green_ver_id,
+                "green_duration_ms": green_dur,
+                "status": repro_status,
+            })
+
+        # 2) Challenge findings & slices
+        raw_challenge = cp.get("challenge")
+        if isinstance(raw_challenge, dict):
+            if raw_challenge.get("evidence_level") == "challenge_fanout_v1" or raw_challenge.get("source") == "challenge_fanout_v1" or raw_challenge.get("report_file"):
+                has_fanout_report = True
+            for sl in raw_challenge.get("slices") or []:
+                sl_id = str(sl.get("slice_id") if isinstance(sl, dict) else sl).strip()
+                if sl_id and sl_id not in challenge_slices:
+                    challenge_slices.append(sl_id)
+
+        raw_findings = cp.get("findings")
+        if isinstance(raw_findings, list):
+            for idx, f in enumerate(raw_findings):
+                if not isinstance(f, dict):
+                    continue
+                src = str(
+                    f.get("source")
+                    or ("challenge_fanout_v1" if ("severity" in f or "counterexample" in f or "file" in f) else "challenger")
+                )
+                if src == "challenge_fanout_v1":
+                    has_fanout_report = True
+                sl_id = str(f.get("slice_id") or "").strip() or None
+                if sl_id and sl_id not in challenge_slices:
+                    challenge_slices.append(sl_id)
+                sev_raw = str(f.get("severity") or ("high" if src != "challenge_fanout_v1" else "medium")).strip().lower()
+                sev = sev_raw if sev_raw in _SEVERITY_RANK else "medium"
+                st_raw = str(f.get("status") or "open").strip().lower()
+                if st_raw in {"resolved", "fixed", "closed"}:
+                    norm_st = "resolved"
+                elif st_raw in {"dismissed", "rejected"}:
+                    norm_st = "dismissed"
+                else:
+                    norm_st = "open"
+                line_val = f.get("line")
+                line_num = int(line_val) if isinstance(line_val, int) and not isinstance(line_val, bool) and line_val >= 1 else None
+                dismiss_reason = str(
+                    f.get("dismissal_reason")
+                    or f.get("dismiss_reason")
+                    or f.get("rebuttal")
+                    or f.get("rationale")
+                    or ""
+                ).strip()
+                challenge_findings.append({
+                    "id": str(f.get("id") or f"{sid}_finding_{idx + 1}"),
+                    "step_id": sid,
+                    "step_key": skey,
+                    "source": src,
+                    "slice_id": sl_id,
+                    "slice": sl_id or str(f.get("slice") or f.get("category") or "").strip(),
+                    "severity": sev,
+                    "category": str(f.get("category") or "").strip(),
+                    "file": str(f.get("file") or f.get("path") or "").strip(),
+                    "line": line_num,
+                    "criterion": str(f.get("criterion_id") or f.get("criterion") or "").strip(),
+                    "title": str(f.get("title") or f.get("summary") or f.get("message") or "").strip(),
+                    "evidence": str(f.get("evidence") or "").strip(),
+                    "counterexample": (
+                        str(f["counterexample"])
+                        if f.get("counterexample") is not None and str(f.get("counterexample")).strip() != ""
+                        else None
+                    ),
+                    "status": norm_st,
+                    "dismissal_reason": dismiss_reason or None,
+                    "dismiss_reason": dismiss_reason or None,
+                    "attempt": f.get("attempt"),
+                })
+
+        # 3) Single-workspace merge equivalence proof
+        raw_eq = cp.get("merge_equivalence")
+        raw_reuse = cp.get("integrated_reuse") if isinstance(cp.get("integrated_reuse"), dict) else None
+        if isinstance(raw_eq, dict) and raw_eq:
+            if "single_workspace_equivalence_proof" in raw_eq:
+                eq_ok = bool(raw_eq.get("single_workspace_equivalence_proof"))
+            elif "equivalent" in raw_eq:
+                eq_ok = bool(raw_eq.get("equivalent"))
+            elif "eligible" in raw_eq:
+                eq_ok = bool(raw_eq.get("eligible"))
+            else:
+                eq_ok = False
+            checks = {
+                k: v
+                for k, v in raw_eq.items()
+                if isinstance(v, bool) and k != "single_workspace_equivalence_proof"
+            }
+            merge_equivalence = {
+                **raw_eq,
+                "step_id": sid,
+                "step_key": skey,
+                "single_workspace_equivalence_proof": eq_ok,
+                "mode": raw_eq.get("mode"),
+                "basis": str(raw_eq.get("basis") or (raw_reuse.get("basis") if raw_reuse else "") or "").strip(),
+                "reason": str(raw_eq.get("reason") or "").strip(),
+                "checks": checks,
+            }
+        elif merge_equivalence is None and raw_reuse and "single-workspace" in str(raw_reuse.get("basis") or ""):
+            merge_equivalence = {
+                "step_id": sid,
+                "step_key": skey,
+                "single_workspace_equivalence_proof": True,
+                "mode": None,
+                "basis": str(raw_reuse.get("basis") or ""),
+                "reason": "",
+                "checks": {},
+            }
+
+    challenge_findings.sort(
+        key=lambda item: (
+            item["status"] != "open",
+            _SEVERITY_RANK.get(item["severity"], 99),
+            item["step_key"],
+            item["id"],
+        )
+    )
+    by_severity = {k: 0 for k in _SEVERITY_RANK}
+    by_status = {"open": 0, "resolved": 0, "dismissed": 0}
+    blocking_open = 0
+    for item in challenge_findings:
+        by_severity[item["severity"]] = by_severity.get(item["severity"], 0) + 1
+        by_status[item["status"]] = by_status.get(item["status"], 0) + 1
+        if item["status"] == "open" and item["severity"] in {"critical", "high"}:
+            blocking_open += 1
+
+    challenge_summary = {
+        "total": len(challenge_findings),
+        "by_severity": by_severity,
+        "by_status": by_status,
+        "blocking_open_count": blocking_open,
+        "slices": challenge_slices,
+        "has_fanout_report": has_fanout_report,
+    }
+
+    # 4) Best-of-2 Bake-off projection
+    meta = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+    raw_bakeoff = meta.get("boost_bakeoff")
+    runner_up_ws_ids = {
+        ws_id
+        for ws_id, arch in diff_archives.items()
+        if arch.get("source") == "bakeoff_runner_up"
+    }
+    superseded_steps = [s for s in steps if s.get("kind") != "integration" and s.get("state") == "superseded"]
+    bakeoff_enabled = bool(
+        raw_bakeoff
+        or runner_up_ws_ids
+        or (str(run.get("mode") or "") == "boost" and superseded_steps)
+    )
+    bakeoff_proj: dict[str, Any] | None = None
+    if bakeoff_enabled:
+        bo_dict = raw_bakeoff if isinstance(raw_bakeoff, dict) else {}
+        variant_Hints: list[str] = []
+        if isinstance(raw_bakeoff, list):
+            variant_Hints = [str(v) for v in raw_bakeoff if str(v).strip()]
+        elif isinstance(bo_dict.get("variants"), list):
+            variant_Hints = [str(v) for v in bo_dict["variants"] if str(v).strip()]
+        elif isinstance(bo_dict.get("bakeoff_variants"), list):
+            variant_Hints = [str(v) for v in bo_dict["bakeoff_variants"] if str(v).strip()]
+
+        explicit_step_ids = {
+            str(x)
+            for x in (bo_dict.get("step_ids") or [])
+            if x is not None and str(x).strip()
+        }
+        explicit_step_keys = {
+            str(x)
+            for x in (bo_dict.get("step_keys") or [])
+            if x is not None and str(x).strip()
+        }
+        candidate_steps: list[dict[str, Any]] = []
+        for s in steps:
+            if s.get("kind") == "integration":
+                continue
+            if explicit_step_ids and str(s.get("id")) in explicit_step_ids:
+                candidate_steps.append(s)
+            elif explicit_step_keys and str(s.get("step_key")) in explicit_step_keys:
+                candidate_steps.append(s)
+            elif variant_Hints and str(s.get("owner") or "") in variant_Hints:
+                candidate_steps.append(s)
+            elif not (explicit_step_ids or explicit_step_keys or variant_Hints):
+                candidate_steps.append(s)
+        if not candidate_steps:
+            candidate_steps = [s for s in steps if s.get("kind") != "integration"]
+
+        winner_step_id = str(bo_dict.get("winner_step_id") or "").strip() or None
+        winner_ws_id = str(bo_dict.get("winner_workspace_id") or "").strip() or None
+        winner_owner = str(bo_dict.get("winner_owner") or bo_dict.get("winner") or "").strip() or None
+        superseded_step_ids = {
+            str(x)
+            for x in (bo_dict.get("superseded_step_ids") or [])
+            if x is not None and str(x).strip()
+        }
+
+        candidates_out: list[dict[str, Any]] = []
+        any_decided = bool(
+            winner_step_id or winner_ws_id or winner_owner or runner_up_ws_ids or superseded_steps or superseded_step_ids
+        )
+        for s in candidate_steps:
+            sid = str(s.get("id") or "")
+            skey = str(s.get("step_key") or sid)
+            owner = str(s.get("owner") or "")
+            cp = s.get("checkpoint") if isinstance(s.get("checkpoint"), dict) else {}
+            ws_id = str(s.get("workspace_id") or "").strip() or None
+            ws_obj = ws_by_id.get(ws_id) if ws_id else ws_by_worker.get(owner)
+            if ws_obj and not ws_id:
+                ws_id = str(ws_obj["id"])
+            worker_obj = worker_by_name.get(owner)
+            ws_status = str(ws_obj.get("status") or "") if ws_obj else None
+            arch_info = diff_archives.get(ws_id) if ws_id else None
+
+            s_vers = ver_by_step.get(sid) or []
+            s_latest_ver = s_vers[-1] if s_vers else None
+            c_results = s_latest_ver.get("criteria_results") if isinstance(s_latest_ver, dict) else None
+            criteria_list = s.get("criteria") if isinstance(s.get("criteria"), list) else []
+            total_crit = len(c_results) if isinstance(c_results, list) and c_results else len(criteria_list)
+            passed_crit = (
+                sum(1 for c in c_results if isinstance(c, dict) and str(c.get("status") or "").upper() == "PASS")
+                if isinstance(c_results, list) and c_results
+                else (total_crit if s.get("state") == "done" else 0)
+            )
+
+            dur_ms: int | None = None
+            for dur_key in ("duration_ms", "verification_duration_ms"):
+                raw_d = cp.get(dur_key)
+                if isinstance(raw_d, (int, float)) and not isinstance(raw_d, bool) and math.isfinite(raw_d):
+                    dur_ms = max(0, int(round(raw_d)))
+                    break
+            if dur_ms is None and s_latest_ver is not None:
+                r_info = _inspect_verification_receipt_light(s_latest_ver)
+                dur_ms = r_info.get("duration_ms")
+            if dur_ms is None and sid in timing_by_step_id:
+                dur_ms = timing_by_step_id[sid]
+
+            s_findings = [f for f in challenge_findings if f["step_id"] == sid]
+            s_high_findings = [f for f in s_findings if f["severity"] in {"critical", "high"} and f["status"] == "open"]
+
+            is_merged = bool(
+                ws_status == "merged"
+                or (ws_status == "cleaned" and arch_info and arch_info.get("source") not in {"bakeoff_runner_up", "discarded_clean"})
+                or cp.get("merge")
+            )
+            is_runner_up = bool(
+                s.get("state") == "superseded"
+                or sid in superseded_step_ids
+                or bool(cp.get("superseded"))
+                or (ws_id and ws_id in runner_up_ws_ids)
+                or (arch_info and arch_info.get("source") == "bakeoff_runner_up")
+            )
+            is_winner = bool(
+                (winner_step_id and sid == winner_step_id)
+                or (winner_ws_id and ws_id == winner_ws_id)
+                or (winner_owner and owner == winner_owner)
+                or (not is_runner_up and (is_merged or (any_decided and s.get("state") == "done")))
+            )
+            if is_winner:
+                outcome = "winner"
+                winner_step_id = winner_step_id or sid
+                winner_ws_id = winner_ws_id or ws_id
+                winner_owner = winner_owner or owner
+                any_decided = True
+            elif is_runner_up:
+                outcome = "runner_up"
+                any_decided = True
+            else:
+                outcome = "competing"
+
+            variant_label = str(cp.get("bakeoff_variant") or owner or skey)
+            candidates_out.append({
+                "candidate_id": sid or variant_label,
+                "variant": variant_label,
+                "label": variant_label,
+                "step_id": sid,
+                "step_key": skey,
+                "step_state": s.get("state"),
+                "owner": owner,
+                "worker_name": owner,
+                "worker_id": str(worker_obj["id"]) if worker_obj and worker_obj.get("id") else None,
+                "workspace_id": ws_id,
+                "state": s.get("state"),
+                "workspace_status": ws_status,
+                "verdict": s_latest_ver.get("verdict") if isinstance(s_latest_ver, dict) else None,
+                "passed_criteria": passed_crit,
+                "total_criteria": total_crit,
+                "all_criteria_passed": bool(total_crit > 0 and passed_crit >= total_crit),
+                "duration_ms": dur_ms,
+                "findings_count": len(s_findings),
+                "high_findings_count": len(s_high_findings),
+                "open_high_findings": len(s_high_findings),
+                "outcome": outcome,
+                "is_winner": outcome == "winner",
+                "merged": is_merged or (is_winner and s.get("state") == "done"),
+                "has_archived_diff": bool(arch_info),
+                "archive_source": arch_info.get("source") if isinstance(arch_info, dict) else None,
+                "diff_stats": (
+                    {
+                        "total_files": arch_info.get("total_files"),
+                        "added_lines": arch_info.get("added_lines"),
+                        "deleted_lines": arch_info.get("deleted_lines"),
+                    }
+                    if isinstance(arch_info, dict)
+                    else None
+                ),
+                "diff_archive": arch_info,
+            })
+
+        # Also include any bakeoff_runner_up workspace not linked to a step above
+        covered_ws = {c["workspace_id"] for c in candidates_out if c.get("workspace_id")}
+        for r_ws_id in sorted(runner_up_ws_ids - covered_ws):
+            ws_obj = ws_by_id.get(r_ws_id)
+            if not ws_obj:
+                continue
+            owner = str(ws_obj.get("worker_name") or "runner-up")
+            worker_obj = worker_by_name.get(owner)
+            r_arch = diff_archives.get(r_ws_id)
+            candidates_out.append({
+                "candidate_id": r_ws_id,
+                "variant": owner,
+                "label": owner,
+                "step_id": None,
+                "step_key": owner,
+                "step_state": "superseded",
+                "owner": owner,
+                "worker_name": owner,
+                "worker_id": str(worker_obj["id"]) if worker_obj and worker_obj.get("id") else None,
+                "workspace_id": r_ws_id,
+                "state": "superseded",
+                "workspace_status": str(ws_obj.get("status") or "cleaned"),
+                "verdict": None,
+                "passed_criteria": 0,
+                "total_criteria": 0,
+                "all_criteria_passed": False,
+                "duration_ms": None,
+                "findings_count": 0,
+                "high_findings_count": 0,
+                "open_high_findings": 0,
+                "outcome": "runner_up",
+                "is_winner": False,
+                "merged": False,
+                "has_archived_diff": bool(r_arch),
+                "archive_source": r_arch.get("source") if isinstance(r_arch, dict) else "bakeoff_runner_up",
+                "diff_stats": (
+                    {
+                        "total_files": r_arch.get("total_files"),
+                        "added_lines": r_arch.get("added_lines"),
+                        "deleted_lines": r_arch.get("deleted_lines"),
+                    }
+                    if isinstance(r_arch, dict)
+                    else None
+                ),
+                "diff_archive": r_arch,
+            })
+
+        if candidates_out:
+            bakeoff_proj = {
+                "enabled": True,
+                "status": "decided" if any_decided and any(c["outcome"] == "winner" for c in candidates_out) else "in_progress",
+                "variants": variant_Hints or [c["variant"] for c in candidates_out],
+                "winner_step_id": winner_step_id,
+                "winner_workspace_id": winner_ws_id,
+                "winner_owner": winner_owner,
+                "candidates": candidates_out,
+            }
+
+    has_evidence = bool(
+        repro_baselines
+        or challenge_findings
+        or has_fanout_report
+        or merge_equivalence is not None
+        or bakeoff_proj is not None
+    )
+    finding_counts = {
+        **by_severity,
+        **by_status,
+        "total": len(challenge_findings),
+        "blocking_open_count": blocking_open,
+    }
+    return {
+        "has_evidence": has_evidence,
+        "repro_baselines": repro_baselines,
+        "challenge_findings": challenge_findings,
+        "findings": challenge_findings,
+        "challenge_summary": challenge_summary,
+        "finding_counts": finding_counts,
+        "merge_equivalence": merge_equivalence,
+        "bakeoff": bakeoff_proj,
+    }
+
+
+def _extract_pack_contract_digests(pack: dict[str, Any]) -> dict[str, str]:
+    """Normalize contract file SHA-256 digests from any wave_handoff_pack layout."""
+    digests: dict[str, str] = {}
+    for dict_key in ("contract_file_digests", "contract_files_sha256", "contract_digests", "file_digests"):
+        raw_map = pack.get(dict_key)
+        if isinstance(raw_map, dict):
+            for fp, sha in raw_map.items():
+                if fp and isinstance(sha, str) and sha.strip():
+                    digests[str(fp)] = sha.strip()
+        elif isinstance(raw_map, list):
+            for item in raw_map:
+                if isinstance(item, dict) and item.get("path"):
+                    sha_val = item.get("sha256") or item.get("digest") or item.get("hash")
+                    if isinstance(sha_val, str) and sha_val.strip():
+                        digests[str(item["path"])] = sha_val.strip()
+    top_cf = pack.get("contract_files")
+    if isinstance(top_cf, dict):
+        for fp, sha in top_cf.items():
+            if fp and isinstance(sha, str) and sha.strip():
+                digests[str(fp)] = sha.strip()
+            elif fp and isinstance(sha, dict):
+                sha_val = sha.get("sha256") or sha.get("digest") or sha.get("hash")
+                if isinstance(sha_val, str) and sha_val.strip():
+                    digests[str(fp)] = sha_val.strip()
+    elif isinstance(top_cf, list):
+        for item in top_cf:
+            if isinstance(item, dict) and item.get("path"):
+                sha_val = item.get("sha256") or item.get("digest") or item.get("hash")
+                if isinstance(sha_val, str) and sha_val.strip():
+                    digests[str(item["path"])] = sha_val.strip()
+    raw_ic = pack.get("interface_contracts")
+    if isinstance(raw_ic, list):
+        for ic in raw_ic:
+            if not isinstance(ic, dict):
+                continue
+            for sub_key in ("contract_file_digests", "contract_files_sha256", "file_digests"):
+                sub_map = ic.get(sub_key)
+                if isinstance(sub_map, dict):
+                    for fp, sha in sub_map.items():
+                        if fp and isinstance(sha, str) and sha.strip():
+                            digests[str(fp)] = sha.strip()
+            cf = ic.get("contract_files")
+            if isinstance(cf, dict):
+                for fp, sha in cf.items():
+                    if fp and isinstance(sha, str) and sha.strip():
+                        digests[str(fp)] = sha.strip()
+            elif isinstance(cf, list):
+                for item in cf:
+                    if isinstance(item, dict) and item.get("path") and isinstance(item.get("sha256"), str):
+                        digests[str(item["path"])] = item["sha256"].strip()
+    return digests
+
+
+def _build_packet_contracts_and_waves_projection(
+    run: dict[str, Any],
+    latest_packet: dict[str, Any] | None,
+    packets: list[dict[str, Any]],
+    workflow: dict[str, Any] | None,
+    plan_readiness: dict[str, Any] | None,
+    progress_status: dict[str, Any] | None,
+    workspaces: list[dict[str, Any]],
+    diff_archives: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read-only projection of Teamwork packet_contracts and topological wave_handoffs."""
+    meta = run.get("metadata") if isinstance(run.get("metadata"), dict) else {}
+    raw_pc_map = meta.get("packet_contracts") if isinstance(meta.get("packet_contracts"), dict) else {}
+    wf = workflow if isinstance(workflow, dict) else {}
+    steps = [s for s in (wf.get("steps") or []) if isinstance(s, dict)]
+    pr = plan_readiness if isinstance(plan_readiness, dict) else {}
+    ps = progress_status if isinstance(progress_status, dict) else {}
+
+    ws_by_id = {str(ws["id"]): ws for ws in workspaces if isinstance(ws, dict) and ws.get("id")}
+    step_by_id = {str(s["id"]): s for s in steps if s.get("id")}
+    step_by_key = {str(s["step_key"]): s for s in steps if s.get("step_key")}
+
+    def _step_merged_ready(step: dict[str, Any]) -> bool:
+        if step.get("state") != "done":
+            return False
+        cp = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+        if isinstance(cp.get("wave_handoff_pack"), dict) and cp["wave_handoff_pack"]:
+            return True
+        ws_id = step.get("workspace_id")
+        if not ws_id:
+            return True
+        ws = ws_by_id.get(str(ws_id))
+        if ws is None:
+            return bool(cp.get("merge"))
+        return str(ws.get("status") or "") in {"merged", "cleaned"} or bool(ws.get("merged_commit")) or bool(cp.get("merge"))
+
+    # Normalize per-step wave_handoff_pack
+    packs_by_step_id: dict[str, dict[str, Any]] = {}
+    packs_list: list[dict[str, Any]] = []
+    for step in steps:
+        if step.get("kind") == "integration":
+            continue
+        cp = step.get("checkpoint") if isinstance(step.get("checkpoint"), dict) else {}
+        raw_pack = cp.get("wave_handoff_pack")
+        if not isinstance(raw_pack, dict) or not raw_pack:
+            continue
+        sid = str(step.get("id") or "")
+        skey = str(raw_pack.get("step_key") or step.get("step_key") or sid)
+        digests = _extract_pack_contract_digests(raw_pack)
+        raw_changed = (
+            raw_pack.get("changed_files")
+            or raw_pack.get("file_statuses")
+            or raw_pack.get("files")
+            or []
+        )
+        changed_files: list[dict[str, str]] = []
+        if isinstance(raw_changed, list):
+            for entry in raw_changed[:50]:
+                if isinstance(entry, dict) and entry.get("path"):
+                    changed_files.append({
+                        "path": str(entry["path"]),
+                        "status": str(entry.get("status") or entry.get("code") or "M"),
+                    })
+                elif isinstance(entry, str) and entry.strip():
+                    changed_files.append({"path": entry.strip(), "status": "M"})
+        norm_pack = {
+            **raw_pack,
+            "step_id": sid,
+            "step_key": skey,
+            "owner": str(step.get("owner") or raw_pack.get("owner") or ""),
+            "merged_commit": raw_pack.get("merged_commit") or raw_pack.get("snapshot_digest"),
+            "summary": str(raw_pack.get("summary") or "").strip(),
+            "changed_files": changed_files,
+            "contract_file_digests": digests,
+            "contract_digests": [{"path": fp, "sha256": sha} for fp, sha in digests.items()],
+            "receipt_ref": (
+                raw_pack.get("verification_id")
+                or raw_pack.get("receipt_ref")
+                or raw_pack.get("receipt_file")
+            ),
+            "merged_ready": _step_merged_ready(step),
+            "merge_ready": _step_merged_ready(step),
+        }
+        packs_by_step_id[sid] = norm_pack
+        packs_list.append(norm_pack)
+
+    # Normalize versioned (or flat) packet_contracts
+    _FLAT_CONTRACT_KEYS = {
+        "status",
+        "locked_decisions",
+        "non_goals",
+        "shared_readonly_paths",
+        "interface_contracts",
+        "version",
+        "plan_gate_required",
+        "readonly_violations",
+    }
+    is_flat_pc = bool(raw_pc_map) and any(k in _FLAT_CONTRACT_KEYS for k in raw_pc_map.keys())
+    if is_flat_pc:
+        flat_ver = str(
+            raw_pc_map.get("version")
+            or (latest_packet.get("version") if isinstance(latest_packet, dict) and latest_packet.get("version") is not None else "1")
+        )
+        versioned_pc_map: dict[str, Any] = {
+            k: v for k, v in raw_pc_map.items() if k not in _FLAT_CONTRACT_KEYS and isinstance(v, dict)
+        }
+        versioned_pc_map.setdefault(flat_ver, raw_pc_map)
+    else:
+        versioned_pc_map = raw_pc_map
+
+    by_version: dict[str, dict[str, Any]] = {}
+    pkt_by_ver = {str(p["version"]): p for p in packets if isinstance(p, dict) and p.get("version") is not None}
+    all_ver_keys = sorted(
+        set(versioned_pc_map.keys()) | set(pkt_by_ver.keys()),
+        key=lambda k: (0, int(k)) if str(k).isdigit() else (1, str(k)),
+    )
+    for vkey in all_ver_keys:
+        raw_c = versioned_pc_map.get(vkey) if isinstance(versioned_pc_map.get(vkey), dict) else {}
+        pkt_c = pkt_by_ver.get(vkey) if isinstance(pkt_by_ver.get(vkey), dict) else {}
+        by_version[str(vkey)] = {
+            "version": int(vkey) if str(vkey).isdigit() else vkey,
+            "status": str(pkt_c.get("status") or raw_c.get("status") or "frozen"),
+            "locked_decisions": [
+                str(x).strip()
+                for x in ((pkt_c.get("locked_decisions") if pkt_c.get("locked_decisions") is not None else raw_c.get("locked_decisions")) or [])
+                if str(x).strip()
+            ],
+            "non_goals": [
+                str(x).strip()
+                for x in ((pkt_c.get("non_goals") if pkt_c.get("non_goals") is not None else raw_c.get("non_goals")) or [])
+                if str(x).strip()
+            ],
+            "shared_readonly_paths": [
+                str(x).strip()
+                for x in ((pkt_c.get("shared_readonly_paths") if pkt_c.get("shared_readonly_paths") is not None else raw_c.get("shared_readonly_paths")) or [])
+                if str(x).strip()
+            ],
+            "interface_contracts": [
+                dict(ic)
+                for ic in ((pkt_c.get("interface_contracts") if pkt_c.get("interface_contracts") is not None else raw_c.get("interface_contracts")) or [])
+                if isinstance(ic, dict)
+            ],
+        }
+
+    cur_ver = (
+        str(latest_packet["version"])
+        if isinstance(latest_packet, dict) and latest_packet.get("version") is not None
+        else (all_ver_keys[-1] if all_ver_keys else None)
+    )
+    cur_base = by_version.get(cur_ver, {}) if cur_ver is not None else {}
+    cur_status = str(
+        (latest_packet.get("status") if isinstance(latest_packet, dict) else None)
+        or cur_base.get("status")
+        or ""
+    ).strip()
+    plan_gate_pending = cur_status == "draft_review"
+    locked_decisions: list[str] = list(cur_base.get("locked_decisions") or [])
+    non_goals: list[str] = list(cur_base.get("non_goals") or [])
+    shared_readonly_paths: list[str] = list(cur_base.get("shared_readonly_paths") or [])
+    raw_interfaces: list[dict[str, Any]] = list(cur_base.get("interface_contracts") or [])
+
+    # Detect shared_readonly_paths violations (read-only, 0 disk I/O)
+    readonly_violations: list[dict[str, Any]] = []
+    seen_ro_keys: set[tuple[str, str, str]] = set()
+
+    def _add_ro_violation(kind: str, actor: str, path_val: str, detail: str = "") -> None:
+        k = (kind, actor, path_val)
+        if k in seen_ro_keys:
+            return
+        seen_ro_keys.add(k)
+        readonly_violations.append({
+            "kind": kind,
+            "owner": actor,
+            "path": path_val,
+            "detail": detail,
+        })
+
+    for mm in pr.get("contract_mismatches") or []:
+        if isinstance(mm, dict) and "readonly" in str(mm.get("reason") or "").lower():
+            paths = mm.get("paths") if isinstance(mm.get("paths"), list) else ([mm["path"]] if mm.get("path") else [])
+            for p_item in paths or ["(readonly conflict)"]:
+                _add_ro_violation(
+                    str(mm.get("reason") or "readonly_path_conflict"),
+                    str(mm.get("owner") or mm.get("step_key") or ""),
+                    str(p_item),
+                )
+    for rc in (pr.get("readonly_path_conflicts") or pr.get("readonly_conflicts") or []):
+        if isinstance(rc, dict):
+            paths = rc.get("paths") if isinstance(rc.get("paths"), list) else ([rc["path"]] if rc.get("path") else [])
+            for p_item in paths or ["(readonly conflict)"]:
+                _add_ro_violation(
+                    "readonly_path_conflict",
+                    str(rc.get("owner") or rc.get("step_key") or ""),
+                    str(p_item),
+                )
+
+    if shared_readonly_paths and isinstance(latest_packet, dict):
+        from orchestrator.admission import (
+            detect_readonly_ownership_conflicts,
+            find_readonly_violations,
+        )
+
+        fo = latest_packet.get("file_ownership")
+        if fo:
+            for conflict in detect_readonly_ownership_conflicts(None, fo, shared_readonly_paths):
+                c_owner = str(conflict.get("owner") or conflict.get("step_key") or "")
+                c_ro = str(conflict.get("readonly_scope") or "")
+                for c_path in conflict.get("paths") or [conflict.get("owner_scope") or "(readonly conflict)"]:
+                    _add_ro_violation(
+                        "ownership_overlap",
+                        c_owner,
+                        str(c_path),
+                        f"overlaps {c_ro}" if c_ro else "",
+                    )
+        for ws_id, arch in diff_archives.items():
+            ws_obj = ws_by_id.get(ws_id) or {}
+            w_owner = str(ws_obj.get("worker_name") or ws_id)
+            changed_paths = [
+                str(fs["path"])
+                for fs in (arch.get("file_statuses") or [])
+                if isinstance(fs, dict) and fs.get("path")
+            ]
+            if changed_paths:
+                for v_path in find_readonly_violations(None, changed_paths, shared_readonly_paths):
+                    _add_ro_violation("modified_readonly_path", w_owner, str(v_path), "protected readonly path")
+
+    mismatches = [m for m in (pr.get("contract_mismatches") or []) if isinstance(m, dict)]
+    enriched_interfaces: list[dict[str, Any]] = []
+    contract_producer_blocking_ids: set[str] = set()
+
+    for idx, ic in enumerate(raw_interfaces):
+        cid = str(ic.get("id") or f"contract_{idx + 1}").strip()
+        p_key = str(ic.get("producer_step_key") or "").strip()
+        c_keys = [
+            str(k).strip()
+            for k in (ic.get("consumer_step_keys") or [])
+            if str(k).strip()
+        ]
+        c_files = [
+            str(f).strip()
+            for f in (ic.get("contract_files") or [])
+            if isinstance(f, str) and f.strip()
+        ]
+        p_step = step_by_key.get(p_key) or step_by_id.get(p_key) if p_key and p_key != "frozen_packet" else None
+        p_sid = str(p_step["id"]) if p_step and p_step.get("id") else None
+        p_pack = packs_by_step_id.get(p_sid) if p_sid else None
+        pack_digests = p_pack.get("contract_file_digests", {}) if isinstance(p_pack, dict) else {}
+
+        file_digests: dict[str, str] = {}
+        for cf_path in c_files:
+            if cf_path in pack_digests:
+                file_digests[cf_path] = pack_digests[cf_path]
+            else:
+                norm_cf = _norm_rel_path_key(cf_path)
+                for k_path, sha_val in pack_digests.items():
+                    if _norm_rel_path_key(k_path) == norm_cf:
+                        file_digests[cf_path] = sha_val
+                        break
+
+        if not p_key or p_key == "frozen_packet":
+            p_state = "frozen_packet"
+            merged_ready = not plan_gate_pending
+        elif p_step is not None:
+            p_state = str(p_step.get("state") or "planned")
+            merged_ready = _step_merged_ready(p_step)
+        else:
+            p_state = "unplanned"
+            merged_ready = False
+
+        dep_mismatch = any(
+            m.get("reason") == "unmet_interface_producer_dependency"
+            and (
+                m.get("contract_id") == cid
+                or m.get("id") == cid
+                or (p_key and m.get("producer_step_key") == p_key)
+            )
+            for m in mismatches
+        )
+
+        consumer_step_ids: list[str] = []
+        any_consumer_unfinished = False
+        for ck in c_keys:
+            c_step = step_by_key.get(ck) or step_by_id.get(ck)
+            if c_step and c_step.get("id"):
+                consumer_step_ids.append(str(c_step["id"]))
+                if c_step.get("state") != "done":
+                    any_consumer_unfinished = True
+            else:
+                any_consumer_unfinished = True
+
+        if p_sid and not merged_ready and (any_consumer_unfinished or not c_keys):
+            contract_producer_blocking_ids.add(p_sid)
+
+        enriched_interfaces.append({
+            "id": cid,
+            "name": str(ic.get("title") or ic.get("name") or cid).strip(),
+            "kind": str(ic.get("kind") or "interface").strip(),
+            "title": str(ic.get("title") or ic.get("name") or cid).strip(),
+            "signature": str(ic.get("signature") or "").strip(),
+            "producer_step_key": p_key or "frozen_packet",
+            "producer_step_id": p_sid,
+            "producer_state": p_state,
+            "consumer_step_keys": c_keys,
+            "consumer_step_ids": consumer_step_ids,
+            "contract_files": c_files,
+            "contract_file_digests": file_digests,
+            "contract_digests": [{"path": fp, "sha256": sha} for fp, sha in file_digests.items()],
+            "verify_hint": str(ic.get("verify_hint") or "").strip(),
+            "upstream_merged_ready": merged_ready,
+            "upstream_merge_ready": merged_ready,
+            "dependency_mismatch": dep_mismatch,
+        })
+
+    has_contracts = bool(
+        plan_gate_pending
+        or locked_decisions
+        or non_goals
+        or shared_readonly_paths
+        or enriched_interfaces
+        or readonly_violations
+    )
+    plan_gate_obj = {
+        "status": (
+            "awaiting_confirmation"
+            if plan_gate_pending
+            else ("confirmed" if cur_status in {"frozen", "active"} else (cur_status or "none"))
+        ),
+        "pending": plan_gate_pending,
+        "required": plan_gate_pending,
+    }
+    packet_contracts_proj: dict[str, Any] = {
+        "has_contracts": has_contracts,
+        "version": int(cur_ver) if cur_ver and cur_ver.isdigit() else cur_ver,
+        "status": cur_status or None,
+        "plan_gate_pending": plan_gate_pending,
+        "plan_gate": plan_gate_obj,
+        "locked_decisions": locked_decisions,
+        "non_goals": non_goals,
+        "shared_readonly_paths": shared_readonly_paths,
+        "readonly_clean": len(readonly_violations) == 0,
+        "readonly_violations": readonly_violations,
+        "interface_contracts": enriched_interfaces,
+        "by_version": by_version,
+    }
+
+    # Topological Wave grouping (Wave 1 -> Wave 2 -> ... -> 整树终验)
+    business_steps = [
+        s for s in steps if s.get("kind") != "integration" and s.get("state") != "superseded"
+    ]
+    integration_step = next((s for s in steps if s.get("kind") == "integration"), None)
+    biz_by_id = {str(s["id"]): s for s in business_steps if s.get("id")}
+    biz_by_key = {str(s["step_key"]): s for s in business_steps if s.get("step_key")}
+
+    parents_map: dict[str, list[str]] = {}
+    children_map: dict[str, list[str]] = {sid: [] for sid in biz_by_id}
+    for s in business_steps:
+        sid = str(s["id"])
+        raw_deps = s.get("dependencies") if isinstance(s.get("dependencies"), list) else []
+        resolved_parents: list[str] = []
+        for dep in raw_deps:
+            dep_str = str(dep or "")
+            target_id = dep_str if dep_str in biz_by_id else (str(biz_by_key[dep_str]["id"]) if dep_str in biz_by_key else None)
+            if target_id and target_id != sid and target_id not in resolved_parents:
+                resolved_parents.append(target_id)
+                children_map.setdefault(target_id, []).append(sid)
+        parents_map[sid] = resolved_parents
+
+    in_deg = {sid: len(parents_map.get(sid, [])) for sid in biz_by_id}
+    ready_queue = [str(s["id"]) for s in business_steps if in_deg.get(str(s["id"]), 0) == 0]
+    level_of: dict[str, int] = {sid: 0 for sid in ready_queue}
+    idx_q = 0
+    while idx_q < len(ready_queue):
+        cur_sid = ready_queue[idx_q]
+        idx_q += 1
+        for nxt_sid in children_map.get(cur_sid, []):
+            in_deg[nxt_sid] = in_deg.get(nxt_sid, 1) - 1
+            level_of[nxt_sid] = max(level_of.get(nxt_sid, 0), level_of[cur_sid] + 1)
+            if in_deg[nxt_sid] == 0:
+                ready_queue.append(nxt_sid)
+
+    max_lvl = max(level_of.values(), default=-1)
+    waves_by_lvl: dict[int, list[dict[str, Any]]] = {}
+    for s in business_steps:
+        sid = str(s["id"])
+        lvl = level_of.get(sid, max_lvl + 1)
+        waves_by_lvl.setdefault(lvl, []).append(s)
+
+    dep_wait_parents: set[str] = set()
+    for dw in ps.get("dependency_waits") or []:
+        if isinstance(dw, dict):
+            for dep_id in dw.get("dependencies") or []:
+                if dep_id:
+                    dep_wait_parents.add(str(dep_id))
+    for p_sid, c_sids in children_map.items():
+        p_step = biz_by_id.get(p_sid)
+        if p_step and not _step_merged_ready(p_step):
+            if any(biz_by_id.get(csid, {}).get("state") != "done" for csid in c_sids):
+                dep_wait_parents.add(p_sid)
+
+    blocking_step_ids = sorted(contract_producer_blocking_ids | dep_wait_parents)
+
+    waves_out: list[dict[str, Any]] = []
+    for w_idx, lvl in enumerate(sorted(waves_by_lvl.keys()), start=1):
+        w_steps = waves_by_lvl[lvl]
+        step_summaries = []
+        done_cnt = 0
+        pack_cnt = 0
+        any_active = False
+        for s in w_steps:
+            sid = str(s["id"])
+            st = str(s.get("state") or "planned")
+            merged_ok = _step_merged_ready(s)
+            has_pack = sid in packs_by_step_id
+            if st == "done" and merged_ok:
+                done_cnt += 1
+            if has_pack:
+                pack_cnt += 1
+            if st not in {"planned", "done"}:
+                any_active = True
+            ws_id = str(s.get("workspace_id") or "") or None
+            ws_obj = ws_by_id.get(ws_id) if ws_id else None
+            step_summaries.append({
+                "step_id": sid,
+                "step_key": str(s.get("step_key") or sid),
+                "owner": str(s.get("owner") or ""),
+                "state": st,
+                "workspace_id": ws_id,
+                "workspace_status": str(ws_obj.get("status") or "") if ws_obj else None,
+                "merged_ready": merged_ok,
+                "has_handoff_pack": has_pack,
+                "is_blocking_downstream": sid in blocking_step_ids,
+            })
+        if done_cnt == len(w_steps) and len(w_steps) > 0:
+            w_status = "done"
+        elif any_active or done_cnt > 0:
+            w_status = "active"
+        else:
+            w_status = "pending"
+        waves_out.append({
+            "wave": w_idx,
+            "wave_index": w_idx,
+            "label": f"Wave {w_idx}",
+            "kind": "wave",
+            "status": w_status,
+            "done_count": done_cnt,
+            "total_count": len(w_steps),
+            "handoff_pack_count": pack_cnt,
+            "steps": step_summaries,
+        })
+
+    pipeline_out: list[dict[str, Any]] = list(waves_out)
+    integration_gate_obj: dict[str, Any] | None = None
+    if waves_out or integration_step is not None:
+        if integration_step is not None:
+            ig_state = str(integration_step.get("state") or "planned")
+            ig_status = "done" if ig_state == "done" else ("active" if ig_state != "planned" else "pending")
+            ig_id = str(integration_step.get("id") or "") or None
+            ig_key = str(integration_step.get("step_key") or "final-integration")
+        else:
+            all_waves_done = bool(waves_out) and all(w["status"] == "done" for w in waves_out)
+            ig_status = "done" if str(run.get("status") or "") == "completed" and all_waves_done else "pending"
+            ig_state = "done" if ig_status == "done" else "uncreated"
+            ig_id = None
+            ig_key = "final-integration"
+        integration_gate_obj = {
+            "wave": len(waves_out) + 1,
+            "label": "整树终验",
+            "kind": "final_verify",
+            "status": ig_status,
+            "done": ig_status == "done",
+            "step_id": ig_id,
+            "step_key": ig_key,
+            "state": ig_state,
+            "done_count": 1 if ig_status == "done" else 0,
+            "total_count": 1,
+            "handoff_pack_count": 0,
+            "steps": [],
+        }
+        pipeline_out.append(integration_gate_obj)
+
+    has_cross_wave_deps = len(waves_out) >= 2
+    wave_handoffs_proj: dict[str, Any] = {
+        "has_waves": bool(has_cross_wave_deps or packs_list or blocking_step_ids),
+        "waves": waves_out,
+        "pipeline": pipeline_out,
+        "integration_gate": integration_gate_obj,
+        "packs": packs_list,
+        "handoff_packs": packs_by_step_id,
+        "blocking_contract_step_ids": blocking_step_ids,
+        "blocking_contract_nodes": blocking_step_ids,
+    }
+    return packet_contracts_proj, wave_handoffs_proj
 
 
 def create_app(
@@ -2161,6 +3413,24 @@ def create_app(
                 channels.append(default_ch)
 
         human_message_states = _build_human_message_states(database, run_id, status_summary)
+        diff_archives = _query_workspace_diff_archives_light(database, run_id)
+        boost_evidence = _build_boost_evidence_projection(
+            dashboard_run,
+            status_summary["workflow"],
+            enriched_workers,
+            workspaces,
+            diff_archives,
+        )
+        packet_contracts, wave_handoffs = _build_packet_contracts_and_waves_projection(
+            dashboard_run,
+            latest_packet,
+            packets,
+            status_summary["workflow"],
+            status_summary["plan_readiness"],
+            status_summary["progress_status"],
+            workspaces,
+            diff_archives,
+        )
 
         return {
             "run": dashboard_run,
@@ -2168,6 +3438,9 @@ def create_app(
             "project": project,
             "task_packet": latest_packet,
             "task_packets": packets,
+            "packet_contracts": packet_contracts,
+            "wave_handoffs": wave_handoffs,
+            "boost_evidence": boost_evidence,
             "workers": enriched_workers,
             "helper_subagents": helper_subagents,
             "session_subagents": session_subagents,
@@ -2367,7 +3640,11 @@ def create_app(
                 raise NotFoundError(f"Workspace not found: {workspace_id}")
             ws_path = Path(ws["path"]) if ws.get("path") else None
             dir_exists = bool(ws_path is not None and ws_path.exists())
-            if ws["status"] == "cleaned" or (ws["status"] == "merged" and not dir_exists):
+            manifest = ws.get("snapshot_manifest")
+            has_archive = isinstance(manifest, dict) and isinstance(manifest.get("diff_archive"), dict) and bool(
+                manifest.get("diff_archive")
+            )
+            if ws["status"] == "cleaned" or (not dir_exists and (ws["status"] == "merged" or has_archive)):
                 return JSONResponse(_build_archived_workspace_diff(ws))
             diff_data = await asyncio.to_thread(workspace_mgr.workspace_diff, workspace_id)
             file_statuses = diff_data.get("file_statuses", [])

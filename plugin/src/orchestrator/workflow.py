@@ -7,7 +7,7 @@ import math
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,13 +22,24 @@ from orchestrator.artifacts import (
     evidence_current,
     recapture,
 )
-from orchestrator.db import Database, NotFoundError, resolve_execution_root
+from orchestrator.db import Database, NotFoundError, extract_packet_contract, resolve_execution_root
 from orchestrator.manifest_store import ManifestBlobError, is_ref as is_manifest_ref, same_manifest
-from orchestrator.admission import ownership_scopes, overlap, contains
+from orchestrator.admission import (
+    contains,
+    detect_readonly_ownership_conflicts,
+    find_readonly_violations,
+    overlap,
+    ownership_scopes,
+    validate_interface_contract_dependencies,
+)
 from orchestrator.workspace_mgr import WorkspaceManager, snapshot_readers, watch_snapshot
 from orchestrator.native_actions import ACKED_NATIVE_FAILURE_SQL, PENDING_HUMAN_SQL, unresolved_native_failures
 
 EXECUTION_KINDS = frozenset({'native', 'coordinator_local'})
+SINGLE_WORKSPACE_EQUIVALENCE_BASIS = (
+    'single-workspace clean fast-forward: merged tree matches approved candidate artifact'
+)
+WAVE_HANDOFF_PACK_MAX_BYTES = 2048
 
 # Run-level final integration gate (integration_gate="run_final", the default for runs created by 1.0.5+).
 # Each step is accepted on its own delivery (candidate PASS; a merged workspace step reuses it with its merge
@@ -42,32 +53,70 @@ INTEGRATION_OWNER = 'coordinator'
 INTEGRATION_ACTIONS = frozenset({'complete', 'reverify', 'observe'})
 
 
-def run_integration_gate(run: Mapping[str, Any] | None) -> str:
-    """The run's frozen integration gate; anything but an explicit run_final is the legacy per-step gate."""
+def _run_metadata_dict(run: Mapping[str, Any] | None) -> dict[str, Any]:
     if not run:
-        return 'per_step'
+        return {}
     meta = run.get('metadata')
+    if meta is None and 'metadata_json' in run:
+        meta = run.get('metadata_json')
     if isinstance(meta, str):
         try:
             meta = json.loads(meta)
         except ValueError:
             meta = None
-    return 'run_final' if isinstance(meta, dict) and meta.get('integration_gate') == 'run_final' else 'per_step'
+    return dict(meta) if isinstance(meta, Mapping) else {}
+
+
+def run_integration_gate(run: Mapping[str, Any] | None) -> str:
+    """The run's frozen integration gate; anything but an explicit run_final is the legacy per-step gate."""
+    meta = _run_metadata_dict(run)
+    return 'run_final' if meta.get('integration_gate') == 'run_final' else 'per_step'
 
 
 def is_integration_step(step: Mapping[str, Any]) -> bool:
     return step.get('kind') == INTEGRATION_KIND
 
 
+def is_superseded_step(step: Mapping[str, Any]) -> bool:
+    return step.get('state') == 'superseded'
+
+
+def _is_blocking_finding(finding: Mapping[str, Any]) -> bool:
+    if finding.get('status') != 'open':
+        return False
+    if finding.get('source') == 'challenge_fanout_v1':
+        return str(finding.get('severity') or 'high').lower() in {'critical', 'high'}
+    return True
+
+
 def final_integration_required(run: Mapping[str, Any] | None, steps: list[dict]) -> bool:
     """run_final runs with more than one step, or any workspace step, close on one whole-tree verification.
 
     A single workspace-less step keeps its own gate: its candidate was already verified on the live tree.
+    In Boost mode, a single effective workspace step (with any bake-off peers marked ``superseded``) also
+    skips whole-tree re-verification when ``merge_equivalence.single_workspace_equivalence_proof`` is True;
+    closeout then re-verifies 0 post-merge drift on the live main repository.
     """
     if run is None or run.get('workflow_version') != 5 or run_integration_gate(run) != 'run_final':
         return False
-    members = [s for s in steps if not is_integration_step(s)]
-    return len(members) >= 2 or any(s.get('workspace_id') for s in members)
+    members = [s for s in steps if not is_integration_step(s) and not is_superseded_step(s)]
+    if len(members) >= 2:
+        return True
+    ws_members = [s for s in members if s.get('workspace_id')]
+    if not ws_members:
+        return False
+    if run.get('mode') == 'boost' and len(members) == 1 and len(ws_members) == 1:
+        cp = ws_members[0].get('checkpoint')
+        if isinstance(cp, str):
+            try:
+                cp = json.loads(cp)
+            except ValueError:
+                cp = None
+        if isinstance(cp, Mapping):
+            eq = cp.get('merge_equivalence')
+            if isinstance(eq, Mapping) and eq.get('single_workspace_equivalence_proof') is True:
+                return False
+    return True
 
 
 def final_verify_hint(verifier: str | None = None) -> str:
@@ -350,8 +399,8 @@ def uncovered_criteria_from(packet_row: Mapping[str, Any] | None, step_rows: lis
     packet_criteria = {c for c in raw_criteria if isinstance(c, str) and c.strip()}
     covered: set[str] = set()
     for row in step_rows:
-        if row.get('kind') == INTEGRATION_KIND:
-            continue  # the final review checks every criterion; it does not plan any of them
+        if row.get('kind') == INTEGRATION_KIND or row.get('state') == 'superseded':
+            continue  # final review checks every criterion; superseded bake-off peers cover nothing
         try:
             step_criteria = json.loads(row['criteria_json'])
             json.loads(row['dependencies_json'])
@@ -563,15 +612,412 @@ class WorkflowService:
                 or boundary['content_digest'] != digest(capture_content(self._source_root(step))['manifest'])):
             raise WorkflowConflictError('Fresh current local_revision_boundary required before revising coordinator-local work')
 
+    def _bakeoff_group(self, run_id: str, *, run: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        run_obj = self.db.get_run(run_id) if run is None else run
+        if not run_obj or run_obj.get('mode') != 'boost':
+            return None
+        meta = _run_metadata_dict(run_obj)
+        bo = meta.get('boost_bakeoff')
+        return dict(bo) if isinstance(bo, Mapping) and bo else None
+
+    def _step_in_bakeoff(self, step: Mapping[str, Any], bakeoff: Mapping[str, Any] | None) -> bool:
+        if not bakeoff or is_integration_step(step):
+            return False
+        step_ids = {str(x) for x in (bakeoff.get('step_ids') or []) if x}
+        step_keys = {str(x) for x in (bakeoff.get('step_keys') or []) if x}
+        variants = {str(x) for x in (bakeoff.get('variants') or bakeoff.get('bakeoff_variants') or []) if x}
+        if step_ids and str(step.get('id') or '') in step_ids:
+            return True
+        if step_keys and str(step.get('step_key') or '') in step_keys:
+            return True
+        if variants and str(step.get('owner') or '') in variants:
+            return True
+        return False
+
+    def _are_bakeoff_peers(
+        self,
+        run_id: str,
+        left: Mapping[str, Any],
+        right: Mapping[str, Any],
+        *,
+        bakeoff: Mapping[str, Any] | None = None,
+        run: Mapping[str, Any] | None = None,
+    ) -> bool:
+        if left.get('id') == right.get('id'):
+            return False
+        bo = self._bakeoff_group(run_id, run=run) if bakeoff is None else bakeoff
+        return self._step_in_bakeoff(left, bo) and self._step_in_bakeoff(right, bo)
+
+    def _require_bakeoff_merge_mutex(self, step: dict) -> None:
+        if is_superseded_step(step):
+            raise WorkflowConflictError(f"Step {step['step_key']} ({step['id']}) is superseded and cannot be merged")
+        bo = self._bakeoff_group(step['run_id'])
+        if not self._step_in_bakeoff(step, bo):
+            return
+        assert bo is not None
+        winner_sid = bo.get('winner_step_id')
+        if winner_sid and winner_sid != step['id']:
+            raise WorkflowConflictError(
+                f"Bake-off mutex: step {winner_sid!r} was already chosen as winner; cannot also merge {step['step_key']!r}"
+            )
+        for peer in self._steps_light(step['run_id']):
+            if peer['id'] == step['id'] or not self._step_in_bakeoff(peer, bo) or is_superseded_step(peer):
+                continue
+            peer_cp = peer.get('checkpoint') if isinstance(peer.get('checkpoint'), dict) else {}
+            peer_ws = self.db.get_workspace(peer['workspace_id']) if peer.get('workspace_id') else None
+            if (
+                peer['state'] in {'integrating', 'reconciliation_required', 'integrated_review', 'handoff', 'done'}
+                or bool(peer_cp.get('merge'))
+                or (peer_ws is not None and peer_ws.get('status') == 'merged')
+            ):
+                raise WorkflowConflictError(
+                    f"Bake-off mutex: competing candidate {peer['step_key']!r} (@{peer['owner']}) has already been merged; "
+                    "at most one bake-off workspace may be merged"
+                )
+
+    def supersede_bakeoff_peer(
+        self,
+        peer_step_id: str,
+        *,
+        winner_step_id: str,
+        winner_workspace_id: str | None = None,
+    ) -> dict:
+        """Mark a non-winning bake-off peer step ``superseded`` and settle any open tickets/actions for it."""
+        with self.db.transaction() as conn:
+            peer = self.get_step(peer_step_id)
+            if peer['id'] == winner_step_id:
+                raise ValueError('Cannot supersede the winning bake-off step itself')
+            if is_superseded_step(peer):
+                return peer
+            if peer['state'] in {'integrating', 'reconciliation_required', 'done'} or (peer['checkpoint'].get('merge') or {}).get('proof'):
+                raise WorkflowConflictError(
+                    f"Cannot supersede already-merged bake-off step {peer['step_key']!r} ({peer['state']})"
+                )
+            now = time.time()
+            # Cancel any pending/accepted inbox tickets bound to the runner-up step so settled_work passes.
+            open_msgs = conn.execute(
+                "SELECT id, recipient, receipts_json FROM inbox_messages WHERE run_id=? AND step_id=? AND status IN ('pending','accepted')",
+                (peer['run_id'], peer['id']),
+            ).fetchall()
+            for msg_row in open_msgs:
+                receipts = json.loads(msg_row['receipts_json'] or '[]')
+                receipts.append({
+                    'id': 'rcpt_' + uuid.uuid4().hex,
+                    'message_id': msg_row['id'],
+                    'recipient': msg_row['recipient'],
+                    'status': 'cancelled',
+                    'evidence': f'Superseded by bake-off winner {winner_step_id}',
+                    'created_at': now,
+                })
+                conn.execute(
+                    "UPDATE inbox_messages SET status='cancelled', receipts_json=? WHERE id=?",
+                    (json.dumps(receipts, ensure_ascii=False), msg_row['id']),
+                )
+            # Cancel any in-flight native actions for those inbox messages.
+            if open_msgs:
+                msg_ids = tuple(r['id'] for r in open_msgs)
+                placeholders = ','.join('?' for _ in msg_ids)
+                fenced_actions = conn.execute(
+                    f"SELECT action_id, history_json FROM native_actions WHERE run_id=? AND source_type='inbox' "
+                    f"AND source_id IN ({placeholders}) AND status IN ('claimed','invoking','needs_reconciliation')",
+                    (peer['run_id'], *msg_ids),
+                ).fetchall()
+                for act_row in fenced_actions:
+                    hist = json.loads(act_row['history_json'] or '[]')
+                    hist.append({
+                        'operation': 'cancel_bakeoff_peer',
+                        'outcome': 'cancelled',
+                        'reason': f'Superseded by bake-off winner {winner_step_id}',
+                        'at': now,
+                    })
+                    conn.execute(
+                        "UPDATE native_actions SET status='cancelled', outcome='not_called', claim_token=NULL, "
+                        "lease_expires_at=NULL, revision=revision+1, history_json=?, updated_at=? WHERE action_id=?",
+                        (json.dumps(hist, ensure_ascii=False), now, act_row['action_id']),
+                    )
+            # Keep runner-up worker in 'waiting' (never 'stopped' during active run, so classify_run raises 0 blockers).
+            conn.execute(
+                "UPDATE workers SET status='waiting', workspace_id=NULL, stalled_alerted=0, updated_at=? "
+                "WHERE run_id=? AND name=? AND status NOT IN ('stopped','killed')",
+                (now, peer['run_id'], peer['owner']),
+            )
+            cp = dict(peer['checkpoint'])
+            if 'native_observations' in cp:
+                cp['superseded_native_observations'] = cp.pop('native_observations')
+            cp.pop('native_observation', None)
+            cp['superseded_by'] = {
+                'winner_step_id': winner_step_id,
+                'winner_workspace_id': winner_workspace_id,
+                'superseded_at': now,
+            }
+            return self._set(peer, 'superseded', cp)
+
+    def _compute_contract_file_digests(
+        self, source_root: Path, contract_files: Iterable[str]
+    ) -> dict[str, str]:
+        out: dict[str, str] = {}
+        resolved_root = source_root.resolve(strict=False)
+        for raw_rel in contract_files:
+            if not isinstance(raw_rel, str) or not raw_rel.strip():
+                continue
+            rel = raw_rel.strip().replace('\\', '/')
+            while rel.startswith('./'):
+                rel = rel[2:]
+            target = (resolved_root / rel).resolve(strict=False)
+            if not target.is_relative_to(resolved_root) or not target.is_file():
+                out[rel] = 'MISSING'
+            else:
+                out[rel] = hashlib.sha256(target.read_bytes()).hexdigest()
+        return out
+
+    def _build_wave_handoff_pack(self, step: dict) -> dict[str, Any]:
+        """Build a compact <= 2,048 B upstream wave handoff summary when ``step`` completes."""
+        source_root = self._source_root(step)
+        packet = self.db.get_task_packet(step['run_id']) or {}
+        cp = step.get('checkpoint') if isinstance(step.get('checkpoint'), dict) else {}
+        merge_info = cp.get('merge') if isinstance(cp.get('merge'), dict) else {}
+        proof = merge_info.get('proof') if isinstance(merge_info.get('proof'), dict) else {}
+
+        ws = self.db.get_workspace(step['workspace_id']) if step.get('workspace_id') else None
+        ws_manifest = (ws.get('snapshot_manifest') if isinstance(ws, dict) and isinstance(ws.get('snapshot_manifest'), dict) else {})
+        diff_arch = ws_manifest.get('diff_archive') if isinstance(ws_manifest.get('diff_archive'), dict) else {}
+
+        merged_commit = (
+            (ws.get('merged_target_commit') or ws.get('merged_commit')) if isinstance(ws, dict) else None
+        ) or proof.get('target_commit') or diff_arch.get('merged_target_commit') or diff_arch.get('merged_commit')
+        snapshot_digest: str | None = None
+        if not merged_commit:
+            if isinstance(proof.get('target_manifest'), dict):
+                snapshot_digest = digest(proof['target_manifest'])[:16]
+            else:
+                latest_art = self._latest_verification(step, 'integrated') or self._latest_verification(step, 'candidate')
+                if latest_art:
+                    try:
+                        snapshot_digest = self._artifact(latest_art['artifact_id'])['digest'][:16]
+                    except Exception:
+                        snapshot_digest = None
+
+        raw_statuses = diff_arch.get('file_statuses')
+        file_statuses: list[dict[str, str]] = []
+        if isinstance(raw_statuses, list) and raw_statuses:
+            for item in raw_statuses:
+                if isinstance(item, dict) and item.get('path'):
+                    file_statuses.append({
+                        'path': str(item['path']),
+                        'status': str(item.get('status') or 'M'),
+                    })
+        elif isinstance(merge_info.get('operations'), list):
+            for rel_p in merge_info['operations']:
+                if isinstance(rel_p, str) and rel_p.strip():
+                    file_statuses.append({'path': rel_p.strip(), 'status': 'M'})
+
+        produced_contracts: list[dict[str, Any]] = []
+        contract_files_ordered: list[str] = []
+        for ic in packet.get('interface_contracts') or []:
+            if not isinstance(ic, Mapping):
+                continue
+            if str(ic.get('producer_step_key') or '').strip() != step['step_key']:
+                continue
+            c_files = [str(f).strip() for f in (ic.get('contract_files') or []) if isinstance(f, str) and f.strip()]
+            for cf in c_files:
+                if cf not in contract_files_ordered:
+                    contract_files_ordered.append(cf)
+            produced_contracts.append({
+                'id': ic.get('id'),
+                'kind': ic.get('kind'),
+                'title': str(ic.get('title') or '')[:80],
+                'signature': str(ic.get('signature') or '')[:160],
+                'producer_step_key': step['step_key'],
+                'consumer_step_keys': list(ic.get('consumer_step_keys') or []),
+                'contract_files': c_files,
+            })
+
+        contract_file_digests = self._compute_contract_file_digests(source_root, contract_files_ordered)
+        ver = self._latest_verification(step, 'integrated') or self._latest_verification(step, 'candidate')
+        receipt_ref = None
+        if ver is not None:
+            for ev in ver.get('evidence_manifest') or []:
+                if isinstance(ev, dict) and ev.get('kind') == 'verification_receipt':
+                    receipt_ref = ev.get('path')
+                    break
+        submission_summary = str(((cp.get('last_submission') or {}).get('summary') or '')).replace('\n', ' ').strip()[:180]
+
+        pack: dict[str, Any] = {
+            'step_id': step['id'],
+            'step_key': step['step_key'],
+            'owner': step['owner'],
+            'merged_commit': merged_commit,
+            'snapshot_digest': snapshot_digest,
+            'total_changed_files': len(file_statuses),
+            'file_statuses': list(file_statuses),
+            'interface_contracts': produced_contracts,
+            'contract_file_digests': contract_file_digests,
+            'summary': submission_summary,
+            'verification_id': ver['id'] if ver else None,
+            'artifact_id': ver['artifact_id'] if ver else None,
+            'receipt_ref': receipt_ref,
+        }
+        # Hard cap <= 2,048 UTF-8 bytes while preserving identity & contract file digests.
+        if len(_json(pack).encode('utf-8')) > WAVE_HANDOFF_PACK_MAX_BYTES:
+            pack['summary'] = submission_summary[:80]
+            pack['receipt_ref'] = Path(receipt_ref).name if receipt_ref else None
+        if len(_json(pack).encode('utf-8')) > WAVE_HANDOFF_PACK_MAX_BYTES:
+            for ic_entry in pack['interface_contracts']:
+                ic_entry.pop('title', None)
+                if 'signature' in ic_entry and isinstance(ic_entry['signature'], str):
+                    ic_entry['signature'] = ic_entry['signature'][:80]
+        while pack['file_statuses'] and len(_json(pack).encode('utf-8')) > WAVE_HANDOFF_PACK_MAX_BYTES:
+            pack['file_statuses'] = pack['file_statuses'][: max(0, len(pack['file_statuses']) // 2)]
+            pack['files_truncated'] = True
+        while pack['interface_contracts'] and len(_json(pack).encode('utf-8')) > WAVE_HANDOFF_PACK_MAX_BYTES:
+            # Keep id and contract_files only; contract_file_digests at top level stays intact.
+            slimmed = [{'id': c.get('id'), 'contract_files': c.get('contract_files', [])} for c in pack['interface_contracts']]
+            if slimmed == pack['interface_contracts']:
+                pack['interface_contracts'] = pack['interface_contracts'][:-1]
+            else:
+                pack['interface_contracts'] = slimmed
+        return pack
+
+    def _propagate_upstream_contract_staleness(
+        self, conn: sqlite3.Connection, upstream_step: dict, new_pack: dict[str, Any]
+    ) -> list[str]:
+        """Mark downstream steps ``stale`` if an upstream step re-merged with changed contract file digests."""
+        new_digests = new_pack.get('contract_file_digests')
+        if not isinstance(new_digests, dict):
+            new_digests = {}
+        marked: list[str] = []
+        now = time.time()
+        for other in self._steps(upstream_step['run_id']):
+            if other['id'] == upstream_step['id'] or is_integration_step(other) or is_superseded_step(other):
+                continue
+            other_cp = other.get('checkpoint') if isinstance(other.get('checkpoint'), dict) else {}
+            admission = other_cp.get('admission') if isinstance(other_cp.get('admission'), dict) else None
+            if not admission:
+                continue
+            uhd = admission.get('upstream_handoff_digests')
+            if not isinstance(uhd, dict) or upstream_step['id'] not in uhd:
+                continue
+            frozen_entry = uhd[upstream_step['id']]
+            recorded_digests = (
+                frozen_entry.get('contract_file_digests')
+                if isinstance(frozen_entry, dict) and isinstance(frozen_entry.get('contract_file_digests'), dict)
+                else {}
+            )
+            if not recorded_digests and not new_digests:
+                continue
+            if recorded_digests != new_digests:
+                changed = sorted(
+                    k for k in set(recorded_digests) | set(new_digests)
+                    if recorded_digests.get(k) != new_digests.get(k)
+                )
+                updated_cp = dict(other_cp)
+                updated_cp['stale'] = {
+                    'reason': 'upstream_contract_changed',
+                    'upstream_step_id': upstream_step['id'],
+                    'upstream_step_key': upstream_step['step_key'],
+                    'changed_files': changed,
+                    'marked_at': now,
+                }
+                conn.execute(
+                    'UPDATE workflow_steps SET checkpoint_json=?, updated_at=? WHERE id=?',
+                    (self.db.dump_checkpoint(conn, updated_cp), now, other['id']),
+                )
+                marked.append(other['id'])
+        return marked
+
+    def _upstream_contract_drift(
+        self, step: dict, *, steps_by_id: Mapping[str, dict] | None = None
+    ) -> list[dict[str, Any]]:
+        """Detect whether any upstream step's contract file SHA-256 digests drifted since ``step`` admission."""
+        cp = step.get('checkpoint') if isinstance(step.get('checkpoint'), dict) else {}
+        drifts: list[dict[str, Any]] = []
+        explicit_stale = cp.get('stale')
+        if isinstance(explicit_stale, dict) and explicit_stale.get('reason') == 'upstream_contract_changed':
+            drifts.append(dict(explicit_stale))
+        admission = cp.get('admission') if isinstance(cp.get('admission'), dict) else None
+        uhd = admission.get('upstream_handoff_digests') if isinstance(admission, dict) else None
+        if not isinstance(uhd, dict) or not uhd:
+            return drifts
+        already_up_ids = {d.get('upstream_step_id') for d in drifts}
+        for up_id, frozen_entry in uhd.items():
+            if up_id in already_up_ids or not isinstance(frozen_entry, dict):
+                continue
+            recorded = frozen_entry.get('contract_file_digests')
+            if not isinstance(recorded, dict) or not recorded:
+                continue
+            parent = steps_by_id.get(up_id) if steps_by_id is not None else None
+            if parent is None:
+                try:
+                    parent = self.get_step(up_id)
+                except NotFoundError:
+                    continue
+            parent_cp = parent.get('checkpoint') if isinstance(parent.get('checkpoint'), dict) else {}
+            latest_pack = parent_cp.get('wave_handoff_pack')
+            current_digests: dict[str, str] | None = None
+            if isinstance(latest_pack, dict) and isinstance(latest_pack.get('contract_file_digests'), dict):
+                current_digests = latest_pack['contract_file_digests']
+            if current_digests is not None and current_digests != recorded:
+                changed = sorted(
+                    k for k in set(recorded) | set(current_digests)
+                    if recorded.get(k) != current_digests.get(k)
+                )
+                drifts.append({
+                    'reason': 'upstream_contract_changed',
+                    'upstream_step_id': up_id,
+                    'upstream_step_key': parent.get('step_key'),
+                    'changed_files': changed,
+                })
+        return drifts
+
+    def upstream_handoffs_for_step(self, step: dict) -> list[dict[str, Any]]:
+        """Collect ``wave_handoff_pack`` payloads for direct upstream dependencies of ``step``."""
+        packs: list[dict[str, Any]] = []
+        for dep_id in step.get('dependencies') or []:
+            parent = self.get_step(dep_id)
+            pack = (parent.get('checkpoint') or {}).get('wave_handoff_pack')
+            if not isinstance(pack, dict) or not pack:
+                pack = self._build_wave_handoff_pack(parent)
+            packs.append(dict(pack))
+        return packs
+
     def _admit(self, step: dict, *, first: bool) -> None:
         """Called only inside step_advance's BEGIN IMMEDIATE admission transaction."""
         source_root = self._source_root(step)
         if first and step['workspace_id'] and self._frozen_source_root(step) is None:
             self._require_workspace_source(source_root, self.workspaces.run_source_root(step['run_id']))
+        packet = self._packet(step)
+        if packet.get('status') == 'draft_review':
+            raise WorkflowConflictError(
+                'Task packet is in status="draft_review" (plan_gate pending confirmation); '
+                'freeze with task_packet_save(..., status="frozen") before dispatching coding steps'
+            )
+        ro_conflicts = detect_readonly_ownership_conflicts(
+            source_root,
+            {step['owner']: packet['file_ownership'][step['owner']]},
+            packet.get('shared_readonly_paths'),
+            steps=[step],
+        )
+        if ro_conflicts:
+            raise WorkflowConflictError(
+                f"readonly_path_conflict: owner {step['owner']!r} file_ownership overlaps shared_readonly_paths ({ro_conflicts[0]})"
+            )
+        all_steps = self._steps(step['run_id'])
+        active_steps = [s for s in all_steps if not is_superseded_step(s)]
+        ic_mismatches = [
+            m for m in validate_interface_contract_dependencies(packet.get('interface_contracts'), active_steps)
+            if m.get('step_id') == step['id'] or m.get('consumer_step_key') == step['step_key']
+        ]
+        if ic_mismatches:
+            raise WorkflowConflictError(
+                f"unmet_interface_producer_dependency for step {step['step_key']!r}: {ic_mismatches[0]}"
+            )
+        bakeoff = self._bakeoff_group(step['run_id'])
         scopes = self._scopes(step)
         ancestors = self._ancestors(step)
-        for other in self._steps(step['run_id']):
+        for other in active_steps:
             if other['id'] == step['id'] or is_integration_step(other):
+                continue
+            if self._are_bakeoff_peers(step['run_id'], step, other, bakeoff=bakeoff):
                 continue
             if other['state'] == 'planned':
                 # A revised contract may no longer describe the old native writer's scope.
@@ -596,10 +1042,19 @@ class WorkflowService:
             self._quiescent(other, other['checkpoint'].get('completion_at', other['created_at']))
         if first:
             dependencies = {}
+            upstream_handoff_digests: dict[str, dict[str, Any]] = {}
             for identity in sorted(ancestors):
                 parent = self.get_step(identity)
                 if parent['state'] != 'done':
                     raise WorkflowConflictError('A dependency is not complete')
+                if parent.get('workspace_id'):
+                    parent_ws = self.db.get_workspace(parent['workspace_id'])
+                    has_merge_proof = bool(((parent.get('checkpoint') or {}).get('merge') or {}).get('proof'))
+                    if not has_merge_proof or parent_ws is None or parent_ws.get('status') not in {'merged', 'cleaned'}:
+                        raise WorkflowConflictError(
+                            f"Upstream workspace dependency {parent['step_key']!r} ({parent['id']}) has not completed "
+                            "formal workspace_merge into the main repository"
+                        )
                 artifact = self._valid_verification(parent, 'integrated')
                 with self.db.read_connection() as conn:
                     record = conn.execute('SELECT id FROM verification_records WHERE artifact_id=? AND verdict=\'PASS\' ORDER BY created_at DESC LIMIT 1', (artifact['id'],)).fetchone()
@@ -607,12 +1062,23 @@ class WorkflowService:
                     **{key: parent[key] for key in ('packet_version', 'contract_revision', 'attempt', 'owner_agent_id', 'verifier_agent_id')},
                     'artifact_id': artifact['id'], 'verification_id': record['id'],
                     'handoff_digest': digest(parent['checkpoint'].get('handoff'))}
+                pack = (parent.get('checkpoint') or {}).get('wave_handoff_pack')
+                if not isinstance(pack, dict) or not pack:
+                    pack = self._build_wave_handoff_pack(parent)
+                upstream_handoff_digests[identity] = {
+                    'step_key': parent['step_key'],
+                    'pack_digest': digest(pack),
+                    'merged_commit': pack.get('merged_commit') or pack.get('snapshot_digest'),
+                    'contract_file_digests': dict(pack.get('contract_file_digests') or {}),
+                }
+            step['checkpoint'].pop('stale', None)
             step['checkpoint']['admission'] = {
                 'packet_version': step['packet_version'], 'contract_revision': step['contract_revision'],
                 'execution_kind': step['checkpoint'].get('execution_kind', 'native'),
                 'dependencies': dependencies, 'allowed_scopes': scopes,
                 'source_root': str(source_root), 'base_manifest': self._live_manifest(source_root),
-                'prior_merge_ids': sorted(merge['merge_id'] for current in self._steps(step['run_id'])
+                'upstream_handoff_digests': upstream_handoff_digests,
+                'prior_merge_ids': sorted(merge['merge_id'] for current in all_steps
                     for merge in current['checkpoint'].get('merge_history', []))}
         else:
             admission = step['checkpoint'].get('admission')
@@ -621,6 +1087,8 @@ class WorkflowService:
                     or ('source_root' in admission and Path(admission['source_root']) != source_root)
                     or admission['allowed_scopes'] != scopes or set(admission['dependencies']) != ancestors):
                 raise WorkflowConflictError('Missing or changed dependency admission; reconciliation required')
+            if step['checkpoint'].get('stale') or self._upstream_contract_drift(step):
+                raise WorkflowConflictError('Upstream interface contract files changed; reverify/reconcile step')
             for identity, frozen in admission['dependencies'].items():
                 parent = self.get_step(identity)
                 self._packet(parent)
@@ -726,8 +1194,27 @@ class WorkflowService:
         packet: dict[str, Any] | None = None
         packet_criteria: list[str] = []
         file_ownership: dict[str, Any] | None = None
+        packet_contract_ext: dict[str, Any] = {
+            'status': 'frozen',
+            'locked_decisions': [],
+            'non_goals': [],
+            'shared_readonly_paths': [],
+            'interface_contracts': [],
+        }
         if packet_row is not None:
             packet = dict(packet_row)
+            packet_contract_ext = extract_packet_contract(
+                run.get('metadata_json'),
+                int(packet['version']),
+                fallback_status=packet.get('status'),
+            )
+            packet.update(packet_contract_ext)
+            if packet.get('status') == 'draft_review':
+                contract_mismatches.append({
+                    'reason': 'packet_draft_review',
+                    'status': 'draft_review',
+                    'packet_version': packet['version'],
+                })
             try:
                 raw_criteria = json.loads(packet.get('acceptance_criteria_json') or '[]')
             except (TypeError, ValueError):
@@ -766,9 +1253,10 @@ class WorkflowService:
             workspaces_by_id[ws_dict['id']] = ws_dict
 
         steps_by_id = {step['id']: step for step in steps}
+        active_steps = [step for step in steps if not is_superseded_step(step)]
         packet_criteria_set = set(packet_criteria)
 
-        for step in steps:
+        for step in active_steps:
             step_criteria = step.get('criteria') if isinstance(step.get('criteria'), list) else []
             if packet is None:
                 entry = {
@@ -832,10 +1320,17 @@ class WorkflowService:
                         'reason': 'missing_dependency',
                     })
 
+            for drift in self._upstream_contract_drift(step, steps_by_id=steps_by_id):
+                stale_steps.append({
+                    'step_id': step['id'],
+                    'step_key': step['step_key'],
+                    **drift,
+                })
+
         uncovered = uncovered_criteria_from(packet_row, [dict(row) for row in step_rows])
         conflicts: list[dict[str, Any]] = []
 
-        if len(steps) > 1 and run['workflow_version'] in {4, 5}:
+        if run['workflow_version'] in {4, 5}:
             run_root_cache: list[Path | None] = []
 
             def _snapshot_run_root() -> Path | None:
@@ -855,125 +1350,149 @@ class WorkflowService:
                 run_root_cache.append(resolved)
                 return resolved
 
-            def _snapshot_source_root(step: dict[str, Any]) -> Path | None:
-                cp = step['checkpoint'] if isinstance(step.get('checkpoint'), dict) else {}
-                admission = cp.get('admission') if isinstance(cp.get('admission'), dict) else None
-                frozen: Path | None = None
-                if 'source_root' in cp and cp['source_root']:
-                    frozen = Path(cp['source_root'])
-                elif admission is not None and admission.get('source_root'):
-                    frozen = Path(admission['source_root'])
-                elif not step.get('workspace_id') and (admission is not None or 'original_bindings' in cp):
-                    frozen = project_root
+            if packet is not None:
+                ro_paths = packet_contract_ext.get('shared_readonly_paths') or []
+                if ro_paths and file_ownership is not None:
+                    ro_items = detect_readonly_ownership_conflicts(
+                        _snapshot_run_root(),
+                        file_ownership,
+                        ro_paths,
+                        steps=active_steps,
+                        capture_invalid_paths=True,
+                    )
+                    for item in ro_items:
+                        contract_mismatches.append(dict(item))
+                        if item.get('reason') == 'readonly_path_conflict':
+                            conflicts.append(dict(item))
+                ic_list = packet_contract_ext.get('interface_contracts') or []
+                if ic_list and active_steps:
+                    contract_mismatches.extend(
+                        validate_interface_contract_dependencies(ic_list, active_steps)
+                    )
 
-                if step.get('workspace_id'):
-                    ws = workspaces_by_id.get(step['workspace_id'])
-                    if ws is None:
-                        return None
-                    manifest = ws.get('snapshot_manifest') or {}
-                    if isinstance(manifest, dict) and manifest.get('project_root'):
-                        source = Path(manifest['project_root']).resolve(strict=False)
-                    elif project_root is not None:
-                        source = project_root
-                        if ws.get('mode') == 'git_clone':
-                            try:
-                                is_git, repo_root, _, _ = self.workspaces._detect_git_repo(project_root)
-                                if is_git:
-                                    source = repo_root
-                            except OSError:
-                                pass
-                    else:
+            if len(active_steps) > 1:
+                def _snapshot_source_root(step: dict[str, Any]) -> Path | None:
+                    cp = step['checkpoint'] if isinstance(step.get('checkpoint'), dict) else {}
+                    admission = cp.get('admission') if isinstance(cp.get('admission'), dict) else None
+                    frozen: Path | None = None
+                    if 'source_root' in cp and cp['source_root']:
+                        frozen = Path(cp['source_root'])
+                    elif admission is not None and admission.get('source_root'):
+                        frozen = Path(admission['source_root'])
+                    elif not step.get('workspace_id') and (admission is not None or 'original_bindings' in cp):
+                        frozen = project_root
+
+                    if step.get('workspace_id'):
+                        ws = workspaces_by_id.get(step['workspace_id'])
+                        if ws is None:
+                            return None
+                        manifest = ws.get('snapshot_manifest') or {}
+                        if isinstance(manifest, dict) and manifest.get('project_root'):
+                            source = Path(manifest['project_root']).resolve(strict=False)
+                        elif project_root is not None:
+                            source = project_root
+                            if ws.get('mode') == 'git_clone':
+                                try:
+                                    is_git, repo_root, _, _ = self.workspaces._detect_git_repo(project_root)
+                                    if is_git:
+                                        source = repo_root
+                                except OSError:
+                                    pass
+                        else:
+                            contract_mismatches.append({
+                                'step_id': step['id'],
+                                'step_key': step['step_key'],
+                                'workspace_id': step['workspace_id'],
+                                'reason': 'missing_project_root',
+                            })
+                            return None
+                        if frozen is not None and source != frozen:
+                            contract_mismatches.append({
+                                'step_id': step['id'],
+                                'step_key': step['step_key'],
+                                'reason': 'workspace_source_root_mismatch',
+                                'workspace_source_root': str(source),
+                                'frozen_source_root': str(frozen),
+                            })
+                            return None
+                        return source
+
+                    if frozen is not None:
+                        return frozen
+                    resolved = _snapshot_run_root()
+                    if resolved is None:
                         contract_mismatches.append({
                             'step_id': step['id'],
                             'step_key': step['step_key'],
-                            'workspace_id': step['workspace_id'],
-                            'reason': 'missing_project_root',
+                            'reason': 'missing_source_root',
                         })
-                        return None
-                    if frozen is not None and source != frozen:
+                    return resolved
+
+                def _snapshot_ancestors(step_id: str) -> set[str]:
+                    result: set[str] = set()
+                    pending = list(steps_by_id[step_id].get('dependencies') or [])
+                    while pending:
+                        dep_id = pending.pop()
+                        if dep_id in result:
+                            continue
+                        result.add(dep_id)
+                        dep_step = steps_by_id.get(dep_id)
+                        if dep_step is not None:
+                            pending.extend(dep_step.get('dependencies') or [])
+                    return result
+
+                bakeoff = self._bakeoff_group(run_id, run=run)
+                roots: dict[str, Path | None] = {step['id']: _snapshot_source_root(step) for step in active_steps}
+                ancestors_map: dict[str, set[str]] = {step['id']: _snapshot_ancestors(step['id']) for step in active_steps}
+                scopes_map: dict[str, list[str] | None] = {}
+
+                for step in active_steps:
+                    root = roots[step['id']]
+                    owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
+                    if (
+                        is_integration_step(step)
+                        or root is None
+                        or not isinstance(owner_paths, list)
+                        or not owner_paths
+                        or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
+                    ):
+                        scopes_map[step['id']] = None
+                        continue
+                    try:
+                        scopes_map[step['id']] = ownership_scopes(root, owner_paths)
+                    except (OSError, ValueError) as exc:
+                        scopes_map[step['id']] = None
                         contract_mismatches.append({
                             'step_id': step['id'],
                             'step_key': step['step_key'],
-                            'reason': 'workspace_source_root_mismatch',
-                            'workspace_source_root': str(source),
-                            'frozen_source_root': str(frozen),
+                            'owner': step['owner'],
+                            'reason': 'invalid_ownership_scope',
+                            'detail': str(exc),
                         })
-                        return None
-                    return source
 
-                if frozen is not None:
-                    return frozen
-                resolved = _snapshot_run_root()
-                if resolved is None:
-                    contract_mismatches.append({
-                        'step_id': step['id'],
-                        'step_key': step['step_key'],
-                        'reason': 'missing_source_root',
-                    })
-                return resolved
-
-            def _snapshot_ancestors(step_id: str) -> set[str]:
-                result: set[str] = set()
-                pending = list(steps_by_id[step_id].get('dependencies') or [])
-                while pending:
-                    dep_id = pending.pop()
-                    if dep_id in result:
-                        continue
-                    result.add(dep_id)
-                    dep_step = steps_by_id.get(dep_id)
-                    if dep_step is not None:
-                        pending.extend(dep_step.get('dependencies') or [])
-                return result
-
-            roots: dict[str, Path | None] = {step['id']: _snapshot_source_root(step) for step in steps}
-            ancestors_map: dict[str, set[str]] = {step['id']: _snapshot_ancestors(step['id']) for step in steps}
-            scopes_map: dict[str, list[str] | None] = {}
-
-            for step in steps:
-                root = roots[step['id']]
-                owner_paths = file_ownership.get(step['owner']) if isinstance(file_ownership, dict) else None
-                if (
-                    is_integration_step(step)
-                    or root is None
-                    or not isinstance(owner_paths, list)
-                    or not owner_paths
-                    or any(not isinstance(p, str) or not p.strip() for p in owner_paths)
-                ):
-                    scopes_map[step['id']] = None
-                    continue
-                try:
-                    scopes_map[step['id']] = ownership_scopes(root, owner_paths)
-                except (OSError, ValueError) as exc:
-                    scopes_map[step['id']] = None
-                    contract_mismatches.append({
-                        'step_id': step['id'],
-                        'step_key': step['step_key'],
-                        'owner': step['owner'],
-                        'reason': 'invalid_ownership_scope',
-                        'detail': str(exc),
-                    })
-
-            for index, step in enumerate(steps):
-                for other in steps[index + 1:]:
-                    root, other_root = roots[step['id']], roots[other['id']]
-                    if root is None or other_root is None:
-                        continue
-                    if root != other_root:
-                        conflicts.append({'step_id': step['id'], 'other_step_id': other['id'],
-                                          'paths': [str(root), str(other_root)], 'reason': 'different_source_roots'})
-                        continue
-                    if other['id'] in ancestors_map[step['id']] or step['id'] in ancestors_map[other['id']]:
-                        continue
-                    left_scopes = scopes_map[step['id']]
-                    right_scopes = scopes_map[other['id']]
-                    if left_scopes is None or right_scopes is None:
-                        continue
-                    conflict = overlap(left_scopes, right_scopes)
-                    if conflict:
-                        conflicts.append({'step_id': step['id'], 'other_step_id': other['id'], 'paths': list(conflict)})
+                for index, step in enumerate(active_steps):
+                    for other in active_steps[index + 1:]:
+                        if self._are_bakeoff_peers(run_id, step, other, bakeoff=bakeoff, run=run):
+                            continue
+                        root, other_root = roots[step['id']], roots[other['id']]
+                        if root is None or other_root is None:
+                            continue
+                        if root != other_root:
+                            conflicts.append({'step_id': step['id'], 'other_step_id': other['id'],
+                                              'paths': [str(root), str(other_root)], 'reason': 'different_source_roots'})
+                            continue
+                        if other['id'] in ancestors_map[step['id']] or step['id'] in ancestors_map[other['id']]:
+                            continue
+                        left_scopes = scopes_map[step['id']]
+                        right_scopes = scopes_map[other['id']]
+                        if left_scopes is None or right_scopes is None:
+                            continue
+                        conflict = overlap(left_scopes, right_scopes)
+                        if conflict:
+                            conflicts.append({'step_id': step['id'], 'other_step_id': other['id'], 'paths': list(conflict)})
 
         ready = (
-            bool(steps)
+            bool(active_steps)
             and packet is not None
             and not uncovered
             and not conflicts
@@ -1016,8 +1535,12 @@ class WorkflowService:
         steps = self._steps_light(run_id)
         facts = self._handoff_facts(run_id, steps=steps)
         workers = {worker['name']: worker for worker in self.db.list_workers(run_id=run_id)}
+        workspaces = {ws['id']: ws for ws in self.db.list_workspaces(run_id=run_id, include_files=False)}
         binding_issues = []
+        merge_status: list[dict[str, Any]] = []
         for step in steps:
+            if is_superseded_step(step):
+                continue
             for role in ('verifier',) if is_integration_step(step) else ('owner', 'verifier'):
                 worker = workers.get(step[role])
                 expected_aid = step[role + '_agent_id']
@@ -1031,11 +1554,78 @@ class WorkflowService:
                         or observation and observation['state'] == 'ended'):
                     binding_issues.append({'step_id': step['id'], 'agent_id': expected_aid,
                         'role': role, 'decision_required': True})
+            ws_id = step.get('workspace_id')
+            if ws_id:
+                ws = workspaces.get(ws_id)
+                cp_merge = (step.get('checkpoint') or {}).get('merge') if isinstance(step.get('checkpoint'), dict) else None
+                entry: dict[str, Any] = {
+                    'step_id': step['id'],
+                    'step_key': step['step_key'],
+                    'workspace_id': ws_id,
+                    'step_state': step['state'],
+                    'workspace_status': ws['status'] if ws else None,
+                }
+                if (ws and ws['status'] in {'merged', 'cleaned'}) or (isinstance(cp_merge, dict) and cp_merge.get('proof')):
+                    entry.update(merge_state='merged', mergeable=False, already_merged=True)
+                elif step['state'] in {'integrating', 'reconciliation_required'}:
+                    if ws and ws.get('mode') == 'git_clone' and hasattr(self.workspaces, 'inspect_merge_reconciliation'):
+                        try:
+                            rec_info = self.workspaces.inspect_merge_reconciliation(ws_id)
+                            entry.update(
+                                merge_state=rec_info.get('state') or 'reconciliation_required',
+                                mergeable=False,
+                                can_reconcile=bool(rec_info.get('can_reconcile')),
+                                reason=rec_info.get('reason'),
+                            )
+                        except Exception as exc:
+                            entry.update(merge_state='reconciliation_required', mergeable=False, reason=str(exc))
+                    else:
+                        entry.update(
+                            merge_state='reconciliation_required',
+                            mergeable=False,
+                            reason='Inspect actual target content with workspace_merge(reconcile=True); do not replay writes blindly',
+                        )
+                elif step['state'] == 'ready_to_merge' and ws and ws.get('mode') == 'git_clone' and Path(ws['path']).is_dir():
+                    try:
+                        preview = self.workspaces.workspace_merge_preview(ws_id)
+                        has_conflicts = bool(preview.get('has_conflicts'))
+                        dirty_main = bool(preview.get('dirty_main_repo'))
+                        dirty_ws = bool(preview.get('dirty_workspace'))
+                        ro_violations = list(preview.get('readonly_violations') or [])
+                        mergeable = bool(
+                            preview.get('can_merge', not has_conflicts and not dirty_main and not dirty_ws and not ro_violations)
+                        )
+                        if has_conflicts:
+                            m_state = 'blocked_conflict'
+                        elif ro_violations:
+                            m_state = 'blocked_readonly_path'
+                        elif dirty_main:
+                            m_state = 'blocked_dirty_main_repo'
+                        elif dirty_ws:
+                            m_state = 'blocked_dirty_workspace'
+                        else:
+                            m_state = 'ready_to_merge'
+                        entry.update(
+                            merge_state=m_state,
+                            mergeable=mergeable,
+                            has_conflicts=has_conflicts,
+                            dirty_main_repo=dirty_main,
+                            dirty_workspace=dirty_ws,
+                            summary=preview.get('summary'),
+                        )
+                        if preview.get('blocking_reasons'):
+                            entry['blocking_reasons'] = preview['blocking_reasons']
+                    except Exception as exc:
+                        entry.update(merge_state='preview_unavailable', mergeable=False, reason=str(exc))
+                else:
+                    entry.update(merge_state=step['state'], mergeable=step['state'] == 'ready_to_merge')
+                merge_status.append(entry)
         return {'facts_digest': digest(facts), 'frozen_packet_id': facts['packet_id'],
             'binding_issues': binding_issues,
             'milestones': [{'step_id': s['id'], 'step_key': s['step_key'], 'state': s['state'],
                 'owner_agent_id': s['owner_agent_id'], 'verifier_agent_id': s['verifier_agent_id'],
                 'attempt': s['attempt']} for s in steps],
+            'merge_status': merge_status,
             'artifact_refs': facts['artifacts'], 'verification_refs': facts['verifications'],
             'unresolved': {key: facts[key] for key in ('inbox', 'controls', 'native_actions')},
             'handoffs': [{'step_id': s['id'], 'digest': s['checkpoint']['handoff']['digest'],
@@ -1409,7 +1999,9 @@ class WorkflowService:
             now = time.time()
             # Revise explicitly, retaining retry budget and old immutable verification records.
             if handoff_required is None:
-                handoff_required = bool(run['mode'] == 'teamwork' and kind == 'milestone')
+                handoff_required = bool(
+                    run['workflow_version'] < 5 and run['mode'] == 'teamwork' and kind == 'milestone'
+                )
             values = (kind, owner, verifier, author_aid, gate_aid, workspace_id,
                       packet['version'], _json(dependencies), _json(criteria), int(handoff_required), now)
             if old:
@@ -1617,9 +2209,16 @@ class WorkflowService:
                 self._valid_verification(step, 'integrated')
                 if run['workflow_version'] in {4, 5}:
                     checkpoint['completion_at'] = time.time()
-                return self._set(step, 'handoff' if step['handoff_required'] else 'done', checkpoint)
+                target_state = 'handoff' if step['handoff_required'] else 'done'
+                if target_state == 'done' and run['workflow_version'] == 5 and not is_integration_step(step):
+                    wave_pack = self._build_wave_handoff_pack(step)
+                    checkpoint['wave_handoff_pack'] = wave_pack
+                    with self.db.transaction() as p_conn:
+                        self._propagate_upstream_contract_staleness(p_conn, step, wave_pack)
+                return self._set(step, target_state, checkpoint)
             if action == 'reverify' and state == 'done':
                 checkpoint.pop('integrated_reuse', None)
+                checkpoint.pop('stale', None)
                 # A fresh capture is required even when an earlier integrated PASS is byte-identical.
                 checkpoint['integrated_generation'] = checkpoint.get('integrated_generation', 0) + 1
                 return self._set(step, 'integrated_review', checkpoint)
@@ -1667,6 +2266,11 @@ class WorkflowService:
                     self._valid_verification(step, 'integrated')
                     checkpoint['handoff_ack'] = {'digest': handoff_digest, 'agent_id': agent_id, 'evidence': evidence}
                     checkpoint.setdefault('handoff_ack_history', []).append(checkpoint['handoff_ack'])
+                    if run['workflow_version'] == 5 and not is_integration_step(step):
+                        wave_pack = self._build_wave_handoff_pack(step)
+                        checkpoint['wave_handoff_pack'] = wave_pack
+                        with self.db.transaction() as p_conn:
+                            self._propagate_upstream_contract_staleness(p_conn, step, wave_pack)
                     return self._set(step, 'done', checkpoint)
                 if not handoff or agent_id == handoff['sender_agent_id']:
                     raise WorkflowConflictError('Handoff requires confirmation by a different actual coordinator')
@@ -1699,6 +2303,7 @@ class WorkflowService:
         if max_parallel is not None and (type(max_parallel) is not int or max_parallel < 1):
             raise ValueError('max_parallel must be a positive integer')
         resolved_commands: list[dict] | None = None
+        is_repro_only = False
         if verification_commands is not None:
             if not isinstance(verification_commands, list):
                 raise ValueError('commands must be nonempty')
@@ -1716,11 +2321,15 @@ class WorkflowService:
                     if isinstance(raw_keys, list):
                         cmd_copy['env_keys'] = list(dict.fromkeys([*raw_keys, *profile_keys]))
                 resolved_commands.append(cmd_copy)
+            is_repro_only = bool(resolved_commands) and all(
+                isinstance(c, dict) and c.get('expectation') == 'fail_before_fix'
+                for c in resolved_commands
+            )
         with self.db.transaction() as conn:
             step = self.get_step(step_id)
             run = self._run(step['run_id'])
             self._packet(step)
-            self._bindings(step)
+            self._bindings(step, allow_lazy_verifier=is_repro_only)
             paths = self.default_capture_paths(step, scope, paths)
             root, ws = self.verification_target(step, scope)
             mode, baseline = 'snapshot', {}
@@ -1755,7 +2364,12 @@ class WorkflowService:
                 if max_parallel is not None:
                     manifest['max_parallel'] = max_parallel
                 validate_manifest(manifest)
-                if {criterion for cmd in resolved_commands for criterion in cmd['criteria']} != set(step['criteria']):
+                covered_criteria = {criterion for cmd in resolved_commands for criterion in cmd['criteria']}
+                if is_repro_only:
+                    if not covered_criteria <= set(step['criteria']):
+                        raise ValueError('verification_commands criteria must belong to the step criteria')
+                    descriptor['repro_baseline_only'] = True
+                elif covered_criteria != set(step['criteria']):
                     raise ValueError('verification_commands must cover exactly the step criteria')
                 manifest_path.parent.mkdir(parents=True, exist_ok=True)
                 with manifest_path.open('x', encoding='utf-8') as stream:
@@ -1835,7 +2449,7 @@ class WorkflowService:
             current['integrated_generation'] = descriptor['integrated_generation']
         if 'merge_proof_digest' in descriptor:
             current['merge_proof_digest'] = descriptor['merge_proof_digest']
-        for key in ('verification_manifest', 'verification_manifest_path', 'verification_manifest_digest'):
+        for key in ('verification_manifest', 'verification_manifest_path', 'verification_manifest_digest', 'repro_baseline_only'):
             if key in descriptor:
                 current[key] = descriptor[key]
         if 'verification_manifest' in descriptor:
@@ -1868,18 +2482,137 @@ class WorkflowService:
         *,
         require_success: bool,
         recapture_fn: Any = None,
+        forbid_fail_before_fix: bool = False,
     ) -> list[str]:
         from orchestrator.verify_runner import validate_receipt
         if not isinstance(receipt_files, list) or not receipt_files or any(not isinstance(p, str) for p in receipt_files):
             raise ValueError('workflow3 requires receipt_files')
+        if forbid_fail_before_fix and artifact['descriptor'].get('repro_baseline_only'):
+            raise ValueError('Repro fail_before_fix baseline artifact cannot be recorded as a PASS verification gate')
         manifest = self._frozen_manifest(artifact)
         if self._commit_reads and recapture_fn is None:
             recapture_fn = self._recapture
         paths = [artifact['descriptor']['verification_manifest_path']]
         for receipt in receipt_files:
             paths.extend(str(p) for p in validate_receipt(
-                manifest, Path(receipt), require_success=require_success, recapture_fn=recapture_fn))
+                manifest,
+                Path(receipt),
+                require_success=require_success,
+                recapture_fn=recapture_fn,
+                forbid_fail_before_fix=forbid_fail_before_fix,
+            ))
         return list(dict.fromkeys(paths))
+
+    def record_repro_baseline(
+        self,
+        step_id: str,
+        receipt_file: str,
+        *,
+        artifact_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate and persist a Red-to-Green ``fail_before_fix`` repro receipt on ``step``."""
+        from orchestrator.verify_runner import extract_repro_baseline
+        if not isinstance(receipt_file, str) or not receipt_file.strip():
+            raise ValueError('repro_baseline_receipt must be a non-empty file path')
+        manifest = None
+        if artifact_id is not None:
+            artifact = self._artifact(artifact_id)
+            if artifact['step_id'] != step_id:
+                raise WorkflowConflictError('Repro baseline artifact belongs to another step')
+            if 'verification_manifest' in artifact['descriptor']:
+                manifest = self._frozen_manifest(artifact)
+        baseline = extract_repro_baseline(
+            Path(receipt_file.strip()),
+            manifest=manifest,
+            check_current_tree=False,
+        )
+        if artifact_id is not None:
+            baseline['artifact_id'] = artifact_id
+        baseline['recorded_at'] = time.time()
+        with self.db.transaction():
+            step = self.get_step(step_id)
+            self._run(step['run_id'])
+            step['checkpoint']['repro_baseline'] = baseline
+            step['checkpoint'].setdefault('repro_baseline_history', []).append(baseline)
+            self._set(step, step['state'])
+        return baseline
+
+    def ingest_challenge_report(
+        self,
+        step_id: str,
+        artifact_id: str,
+        challenge_report_file: str,
+        *,
+        challenge_evidence: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate a ``challenge_fanout_v1`` report against ``artifact_id`` and persist its findings."""
+        from orchestrator.challenge_runner import ChallengeValidationError, validate_challenge_report_file
+        step = self.get_step(step_id)
+        self._run(step['run_id'])
+        self._packet(step)
+        self._bindings(step)
+        artifact = self._artifact(artifact_id)
+        if (artifact['step_id'] != step_id or artifact['packet_version'] != step['packet_version']
+                or artifact['attempt'] != step['attempt'] or artifact['contract_revision'] != step['contract_revision']):
+            raise WorkflowConflictError('Challenge report artifact belongs to another delivery')
+        target_dir, _ = self.verification_target(step, artifact['scope'])
+        try:
+            validated = validate_challenge_report_file(
+                challenge_report_file,
+                expected_target_dir=target_dir,
+                expected_artifact_id=artifact_id,
+                artifact_descriptor=artifact['descriptor'],
+                expected_run_id=step['run_id'],
+                expected_step_id=step_id,
+                expected_packet_version=step['packet_version'],
+                expected_attempt=step['attempt'],
+                expected_contract_revision=step['contract_revision'],
+                step_criteria=step['criteria'],
+                check_live_tree=True,
+            )
+        except ChallengeValidationError as exc:
+            raise WorkflowConflictError(f'Invalid or stale challenge_report_file: {exc}') from exc
+
+        with self.db.transaction():
+            step = self.get_step(step_id)
+            if (artifact['packet_version'] != step['packet_version']
+                    or artifact['attempt'] != step['attempt']
+                    or artifact['contract_revision'] != step['contract_revision']):
+                raise WorkflowConflictError('Step delivery changed while validating challenge_report_file')
+            existing_findings: list[dict] = step['checkpoint'].setdefault('findings', [])
+            new_source_digest = validated['source_digest']
+            existing_pairs = {(f.get('id'), f.get('artifact_id')) for f in existing_findings}
+            for f in validated['findings']:
+                f_entry = dict(f)
+                f_entry['source_digest'] = new_source_digest
+                f_entry['agent_id'] = step['verifier_agent_id']
+                if (f_entry['id'], f_entry.get('artifact_id')) not in existing_pairs:
+                    existing_findings.append(f_entry)
+                    existing_pairs.add((f_entry['id'], f_entry.get('artifact_id')))
+
+            ev_summary = (
+                challenge_evidence.strip()
+                if isinstance(challenge_evidence, str) and challenge_evidence.strip()
+                else (validated.get('summary') or f"challenge_fanout_v1 ({validated['report_sha256'][:12]})")
+            )
+            challenge_entry = {
+                'agent_id': step['verifier_agent_id'],
+                'evidence': ev_summary,
+                'artifact_id': artifact_id,
+                'packet_version': step['packet_version'],
+                'attempt': step['attempt'],
+                'contract_revision': step['contract_revision'],
+                'evidence_level': validated['evidence_level'],
+                'report_file': validated['report_path'],
+                'report_sha256': validated['report_sha256'],
+                'source_digest': new_source_digest,
+                'counts': validated.get('counts'),
+                'verdict': validated.get('verdict'),
+            }
+            step['checkpoint']['challenge'] = challenge_entry
+            step['checkpoint'].setdefault('challenge_history', []).append(challenge_entry)
+            self._set(step, step['state'])
+        return validated
 
     def review(self, step_id: str, expected_revision: int, agent_id: str, criterion: str, evidence: str) -> dict:
         with self.db.transaction():
@@ -1911,10 +2644,67 @@ class WorkflowService:
             self._set(step, state)
             return finding
 
+    @staticmethod
+    def validate_criteria_results_payload(criteria_results: Any, expected_criteria: Sequence[str]) -> None:
+        """Strict P1-1 pre-write validator for ``record`` stage ``criteria_results``."""
+        if not isinstance(criteria_results, list):
+            raise ValueError(
+                'Invalid criteria results in record stage: criteria_results must be a list of '
+                '{"criterion": "<str>", "status": "PASS|FAIL|NOT_RUN"} objects'
+            )
+        seen: list[str] = []
+        duplicates: list[str] = []
+        for idx, item in enumerate(criteria_results):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f'Invalid criteria results in record stage at criteria_results[{idx}]: '
+                    'expected object {"criterion": "<str>", "status": "PASS|FAIL|NOT_RUN"}'
+                )
+            extra_keys = sorted(set(item) - {'criterion', 'status'})
+            missing_keys = sorted({'criterion', 'status'} - set(item))
+            if extra_keys or missing_keys:
+                detail = (
+                    f'unexpected field(s) {extra_keys}' if extra_keys else f'missing required field(s) {missing_keys}'
+                )
+                raise ValueError(
+                    f'Invalid criteria results in record stage at criteria_results[{idx}] ({detail}); '
+                    'only {"criterion", "status"} are permitted'
+                )
+            crit = item.get('criterion')
+            st = item.get('status')
+            if not isinstance(crit, str) or not crit.strip():
+                raise ValueError(
+                    f'Invalid criteria results in record stage at criteria_results[{idx}].criterion: '
+                    'expected non-empty criterion string'
+                )
+            if st not in {'PASS', 'FAIL', 'NOT_RUN'}:
+                raise ValueError(
+                    f'Invalid criteria results in record stage at criteria_results[{idx}].status: '
+                    f'got {st!r}, expected one of PASS|FAIL|NOT_RUN'
+                )
+            if crit in seen and crit not in duplicates:
+                duplicates.append(crit)
+            seen.append(crit)
+        expected_set = set(expected_criteria)
+        seen_set = set(seen)
+        missing_c = [c for c in expected_criteria if c not in seen_set]
+        unknown_c = [c for c in seen if c not in expected_set]
+        if len(criteria_results) != len(expected_criteria) or seen_set != expected_set or duplicates:
+            parts: list[str] = []
+            if missing_c:
+                parts.append(f'missing={missing_c}')
+            if duplicates:
+                parts.append(f'duplicated={duplicates}')
+            if unknown_c:
+                parts.append(f'unknown={unknown_c}')
+            suffix = f" ({'; '.join(parts)})" if parts else ''
+            raise ValueError(f'Verification criteria are missing or duplicated in record stage criteria_results{suffix}')
+
     def record(self, step_id: str, artifact_id: str, verifier: str, verdict: str,
                 criteria_results: list[dict], evidence_files: list[str], key: str, receipt_files: list[str] | None = None,
                 review_dimensions: dict | None = None, resolved_finding_ids: list[str] | None = None,
-                dismissed_finding_ids: list[str] | None = None) -> dict:
+                dismissed_finding_ids: list[str] | None = None,
+                dismissal_reasons: dict[str, str] | str | None = None) -> dict:
         if verdict not in {'PASS', 'FAIL'} or not isinstance(key, str) or not key.strip():
             raise ValueError('Verification requires PASS/FAIL and a nonempty stable key')
         request = {'artifact_id': artifact_id, 'verifier': verifier, 'verdict': verdict,
@@ -1927,6 +2717,8 @@ class WorkflowService:
             request['resolved_finding_ids'] = resolved_finding_ids
         if dismissed_finding_ids is not None:
             request['dismissed_finding_ids'] = dismissed_finding_ids
+        if dismissal_reasons is not None:
+            request['dismissal_reasons'] = dismissal_reasons
         request_digest = digest(request)
         with self.db.transaction() as conn:
             existing = conn.execute('SELECT * FROM verification_records WHERE step_id=? AND key=?', (step_id, key)).fetchone()
@@ -1949,7 +2741,7 @@ class WorkflowService:
             required_state = 'candidate_review' if artifact['scope'] == 'candidate' else 'integrated_review'
             if step['state'] != required_state:
                 raise WorkflowConflictError(f'Verification is not allowed from {step["state"]}')
-            if run['mode'] == 'boost' and artifact['scope'] == 'candidate':
+            if run['mode'] == 'boost' and artifact['scope'] == 'candidate' and (verdict == 'PASS' or run['workflow_version'] < 5 or step['checkpoint'].get('challenge')):
                 challenge = step['checkpoint'].get('challenge')
                 if not challenge:
                     raise WorkflowConflictError('Independent challenge must be recorded before Boost candidate acceptance')
@@ -1957,11 +2749,9 @@ class WorkflowService:
                         challenge['agent_id'] != step['verifier_agent_id']
                         or challenge['artifact_id'] != artifact_id
                         or any(challenge[key] != step[key] for key in ('packet_version', 'attempt', 'contract_revision'))):
-                    raise WorkflowConflictError('Independent challenge does not bind this exact candidate delivery')
-            if not isinstance(criteria_results, list) or any(not isinstance(x, dict) or set(x) != {'criterion', 'status'} or x['status'] not in {'PASS', 'FAIL', 'NOT_RUN'} for x in criteria_results):
-                raise ValueError('Invalid criteria results')
-            if len(criteria_results) != len(step['criteria']) or {x['criterion'] for x in criteria_results} != set(step['criteria']):
-                raise ValueError('Verification criteria are missing or duplicated')
+                    if verdict == 'PASS' or run['workflow_version'] < 5:
+                        raise WorkflowConflictError('Independent challenge does not bind this exact candidate delivery')
+            self.validate_criteria_results_payload(criteria_results, step['criteria'])
             if verdict == 'PASS' and any(x['status'] != 'PASS' for x in criteria_results):
                 raise ValueError('A PASS requires every criterion to pass')
             if review_dimensions is not None:
@@ -1981,18 +2771,67 @@ class WorkflowService:
             if set(resolutions) & set(dismissals):
                 raise ValueError('Finding cannot be both resolved and dismissed')
             findings = step['checkpoint'].get('findings', [])
-            unresolved = [f for f in findings if f['status'] == 'open']
+            unresolved = [f for f in findings if _is_blocking_finding(f)]
+            current_challenge = step['checkpoint'].get('challenge')
+            current_artifact_ids = {
+                f['id'] for f in findings if f.get('artifact_id') == artifact_id and f.get('status') == 'open'
+            }
+            rescan_resolved_ids: set[str] = set()
+            if (
+                verdict == 'PASS'
+                and isinstance(current_challenge, dict)
+                and current_challenge.get('evidence_level') == 'challenge_fanout_v1'
+                and current_challenge.get('artifact_id') == artifact_id
+            ):
+                new_src_dig = current_challenge.get('source_digest')
+                for f in unresolved:
+                    if f.get('source') != 'challenge_fanout_v1':
+                        continue
+                    if f.get('artifact_id') == artifact_id or f['id'] in current_artifact_ids:
+                        continue
+                    prev_src_dig = f.get('source_digest')
+                    if f.get('attempt', 0) < step['attempt'] or (
+                        prev_src_dig and new_src_dig and prev_src_dig != new_src_dig
+                    ):
+                        rescan_resolved_ids.add(f['id'])
             closing = set(resolutions) | set(dismissals)
             if closing and (verdict != 'PASS' or not closing <= {f['id'] for f in unresolved}):
                 raise WorkflowConflictError('Only current original-verifier PASS may resolve open mapped findings')
-            if verdict == 'PASS' and {f['id'] for f in unresolved} != closing:
-                raise WorkflowConflictError('Unresolved challenger findings block PASS')
-            if any(f['id'] in dismissals and f.get('fail_verification_id') for f in findings):
+            required_closing = {f['id'] for f in unresolved} - rescan_resolved_ids
+            if verdict == 'PASS' and not required_closing <= closing:
+                open_ids = [f['id'] for f in unresolved if f['id'] not in (closing | rescan_resolved_ids)]
+                raise WorkflowConflictError(f'Unresolved challenger findings block PASS: {open_ids}')
+            if any(f['id'] in dismissals and f.get('fail_verification_id') and f.get('source') != 'challenge_fanout_v1' for f in findings):
                 raise WorkflowConflictError('A substantiated FAIL cannot be dismissed or bypass its rework budget')
-            if any(f['id'] in resolutions and (not f.get('fail_verification_id') or step['attempt'] <= f['attempt']) for f in findings):
+            for f in findings:
+                if f['id'] not in dismissals or f.get('source') != 'challenge_fanout_v1':
+                    continue
+                reason_text = ''
+                if isinstance(dismissal_reasons, dict):
+                    reason_text = str(dismissal_reasons.get(f['id']) or '').strip()
+                elif isinstance(dismissal_reasons, str):
+                    reason_text = dismissal_reasons.strip()
+                if not reason_text:
+                    raise WorkflowConflictError(
+                        f'Dismissing critical/high challenge finding {f["id"]!r} requires explicit empirical rebuttal evidence'
+                    )
+            if any(
+                f['id'] in resolutions
+                and f['id'] not in rescan_resolved_ids
+                and (
+                    (not f.get('fail_verification_id') and f.get('source') != 'challenge_fanout_v1')
+                    or step['attempt'] <= f.get('attempt', 0)
+                )
+                for f in findings
+            ):
                 raise WorkflowConflictError('Confirmed finding requires original-verifier FAIL and same-author budgeted rework')
             if run['workflow_version'] in {3, 4, 5}:
-                receipt_paths = self._receipt_evidence(artifact, receipt_files, require_success=verdict == 'PASS')
+                receipt_paths = self._receipt_evidence(
+                    artifact,
+                    receipt_files,
+                    require_success=verdict == 'PASS',
+                    forbid_fail_before_fix=verdict == 'PASS',
+                )
             elif receipt_files is not None:
                 raise ValueError('receipt_files requires workflow3')
             else:
@@ -2012,12 +2851,46 @@ class WorkflowService:
             if review_dimensions is not None:
                 step['checkpoint'].setdefault('review_dimensions', {})[identity] = review_dimensions
             for finding in unresolved:
-                if verdict == 'FAIL' and any(x['criterion'] == finding['criterion'] and x['status'] == 'FAIL' for x in criteria_results):
+                if verdict == 'FAIL' and any(x['criterion'] == finding.get('criterion') and x['status'] == 'FAIL' for x in criteria_results):
                     finding['fail_verification_id'] = identity
-                elif finding['id'] in resolutions:
-                    finding.update(status='resolved', resolution_verification_id=identity)
+                elif finding['id'] in resolutions or (verdict == 'PASS' and finding['id'] in rescan_resolved_ids and finding['id'] not in dismissals):
+                    finding.update(
+                        status='resolved',
+                        resolution_verification_id=identity,
+                        resolved_by_artifact_id=artifact_id,
+                        resolved_in_attempt=step['attempt'],
+                    )
                 elif finding['id'] in dismissals:
-                    finding.update(status='dismissed', resolution_verification_id=identity)
+                    reason_val = (
+                        dismissal_reasons.get(finding['id'])
+                        if isinstance(dismissal_reasons, dict)
+                        else dismissal_reasons
+                    )
+                    finding.update(
+                        status='dismissed',
+                        resolution_verification_id=identity,
+                        dismissal_reason=str(reason_val).strip() if reason_val else None,
+                    )
+            if verdict == 'PASS' and artifact['scope'] == 'integrated':
+                step['checkpoint'].pop('stale', None)
+                admission = step['checkpoint'].get('admission')
+                if isinstance(admission, dict) and 'upstream_handoff_digests' in admission:
+                    steps_map = {s['id']: s for s in self._steps(step['run_id'])}
+                    refreshed_uhd: dict[str, dict[str, Any]] = {}
+                    for anc_id in sorted(self._ancestors(step)):
+                        anc = steps_map.get(anc_id)
+                        if anc is None:
+                            continue
+                        pack = (anc.get('checkpoint') or {}).get('wave_handoff_pack')
+                        if not isinstance(pack, dict):
+                            pack = self._build_wave_handoff_pack(anc)
+                        refreshed_uhd[anc_id] = {
+                            'step_key': anc['step_key'],
+                            'pack_digest': digest(pack),
+                            'merged_commit': pack.get('merged_commit'),
+                            'contract_file_digests': dict(pack.get('contract_file_digests') or {}),
+                        }
+                    admission['upstream_handoff_digests'] = refreshed_uhd
             if verdict == 'FAIL':
                 if run['workflow_version'] in {4, 5}:
                     step['checkpoint']['last_failure_at'] = time.time()
@@ -2045,7 +2918,9 @@ class WorkflowService:
 
     def recorded_integrated_gate(self, step: dict, checkpoint: dict) -> str | None:
         """Cheap scheduling hint, not acceptance: complete always rehashes live evidence."""
-        if any(f['status'] == 'open' for f in checkpoint.get('findings', [])):
+        if any(_is_blocking_finding(f) for f in checkpoint.get('findings', [])):
+            return None
+        if checkpoint.get('stale'):
             return None
         with self.db.read_connection() as conn:
             row = conn.execute('''SELECT v.verdict,v.verifier_agent_id,
@@ -2082,8 +2957,13 @@ class WorkflowService:
     ) -> dict:
         self._packet(step)
         self._bindings(step)
-        if any(f['status'] == 'open' for f in step['checkpoint'].get('findings', [])):
+        if any(_is_blocking_finding(f) for f in step['checkpoint'].get('findings', [])):
             raise WorkflowConflictError('Unresolved challenger findings block acceptance')
+        if scope == 'integrated':
+            stale_flag = step['checkpoint'].get('stale')
+            drift_paths = self._upstream_contract_drift(step)
+            if stale_flag or drift_paths:
+                raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
         v = self._latest_verification(step, scope)
         if v is not None:
             if v['verdict'] != 'PASS' or v['verifier_agent_id'] != step['verifier_agent_id']:
@@ -2117,7 +2997,8 @@ class WorkflowService:
                 )
                 try:
                     paths = self._receipt_evidence(artifact, receipts, require_success=True,
-                                                   recapture_fn=recapture_fn)
+                                                   recapture_fn=recapture_fn,
+                                                   forbid_fail_before_fix=True)
                 except (ValueError, OSError) as exc:
                     raise WorkflowConflictError('Approved receipt is stale: ' + str(exc)) from exc
                 if not set(paths) <= {item['path'] for item in v['evidence_manifest']}:
@@ -2188,7 +3069,7 @@ class WorkflowService:
                ('packet_version', 'attempt', 'contract_revision', 'verifier_agent_id')):
             raise WorkflowConflictError('No current integrated independent PASS (reuse basis is for another delivery)')
         if reuse.get('merge_id') is not None:
-            return self._merge_reused_integrated(step, reuse)
+            return self._merge_reused_integrated(step, reuse, recaptures=recaptures, deadline=deadline)
         try:
             candidate = self._valid_verification(step, 'candidate', recaptures=recaptures, deadline=deadline)
         except WorkflowConflictError as exc:
@@ -2229,12 +3110,39 @@ class WorkflowService:
         deadline: float | None = None,
     ) -> list[str]:
         """Best-effort paths whose live bytes differ from the approved integrated (or reused) artifact."""
+        stale_flag = step['checkpoint'].get('stale')
+        if isinstance(stale_flag, dict):
+            raw_cf = stale_flag.get('changed_files') or stale_flag.get('changed_contract_files')
+            if isinstance(raw_cf, list) and raw_cf:
+                return sorted({str(p) for p in raw_cf if p})
+        contract_drift = self._upstream_contract_drift(step)
+        if contract_drift:
+            return sorted({
+                str(f)
+                for d in contract_drift
+                if isinstance(d, dict)
+                for f in (d.get('changed_files') or d.get('changed_contract_files') or [])
+                if f
+            })
+        reuse = step['checkpoint'].get('integrated_reuse') or {}
+        if reuse.get('merge_id') is not None and step.get('workspace_id'):
+            try:
+                check = self.workspaces.verify_post_merge_equivalence(
+                    step,
+                    recaptures=recaptures,
+                    commit_reads=self._commit_reads,
+                    deadline=deadline,
+                )
+                if check.get('drifted') and check.get('changed_paths'):
+                    return list(check['changed_paths'])
+            except Exception:
+                pass
         try:
             record = self._latest_verification(step, 'integrated')
             if record is not None:
                 artifact = self._artifact(record['artifact_id'])
-            elif (step['checkpoint'].get('integrated_reuse') or {}).get('candidate_artifact_id'):
-                artifact = self._artifact(step['checkpoint']['integrated_reuse']['candidate_artifact_id'])
+            elif reuse.get('candidate_artifact_id'):
+                artifact = self._artifact(reuse['candidate_artifact_id'])
             else:
                 return []
             before = artifact['descriptor']['manifest']
@@ -2305,12 +3213,15 @@ class WorkflowService:
             return StaleScan([], False)
         all_steps = self._steps_light(run_id)
         # run_final: a done step was accepted on its own delivery; only the final integration gate (and steps
-        # still awaiting completion) are checked against the live tree.
+        # still awaiting completion, or steps flagged stale due to upstream contract drift) are checked.
         final = final_integration_required(self.db.get_run(run_id), all_steps)
         candidates = [
             step for step in all_steps
             if step['state'] in self.STALE_CHECK_STATES and step['id'] not in exclude
-            and not (final and step['state'] == 'done' and not is_integration_step(step))
+            and (
+                bool(step['checkpoint'].get('stale'))
+                or not (final and step['state'] == 'done' and not is_integration_step(step))
+            )
         ]
         if not candidates:
             return StaleScan([], True)
@@ -2331,7 +3242,7 @@ class WorkflowService:
                     self._bindings(step)
                 except Exception:
                     continue
-                if any(f['status'] == 'open' for f in step['checkpoint'].get('findings', [])):
+                if any(_is_blocking_finding(f) for f in step['checkpoint'].get('findings', [])):
                     continue
                 v = self._latest_verification(step, 'integrated')
                 if v is None or v['verdict'] != 'PASS' or v['verifier_agent_id'] != step['verifier_agent_id']:
@@ -2426,6 +3337,12 @@ class WorkflowService:
         try:
             for step in remaining:
                 _check_deadline(deadline)
+                if step['checkpoint'].get('stale') or self._upstream_contract_drift(step):
+                    live_stale[step['id']] = self._stale_entry(
+                        step, self._integrated_drift(step, recaptures, deadline=deadline)
+                    )
+                    checked_live.add(step['id'])
+                    continue
                 try:
                     self._valid_verification(step, 'integrated', recaptures=recaptures, deadline=deadline)
                 except CaptureDeadlineExceeded:
@@ -2488,6 +3405,7 @@ class WorkflowService:
             return None
         self._run(step['run_id'])
         self._bindings(step, dispatch=True)
+        self._require_bakeoff_merge_mutex(step)
         if step['state'] != 'ready_to_merge':
             raise WorkflowConflictError('Candidate is not ready to merge')
         artifact = self._valid_verification(step, 'candidate', recaptures={} if manifest is not None else None)
@@ -2503,6 +3421,7 @@ class WorkflowService:
             step = self.get_step(step_id)
             if not isinstance(checkpoint, dict) or not checkpoint.get('merge_id'):
                 raise ValueError('Merge checkpoint requires a unique merge_id')
+            self._require_bakeoff_merge_mutex(step)
             self.require_candidate(step['workspace_id'], manifest=checkpoint.get('source_manifest'),
                                    source_commit=checkpoint.get('source_commit'))
             data = step['checkpoint']
@@ -2524,6 +3443,10 @@ class WorkflowService:
                         'diff', '--name-only', checkpoint['target_before_commit'], checkpoint['desired_tree']).splitlines()
                 if any(not contains(self._scopes(step), p) for p in changes):
                     raise WorkflowConflictError('Planned merge exceeds frozen ownership')
+                packet = self._packet(step)
+                ro_violations = find_readonly_violations(source_root, changes, packet.get('shared_readonly_paths'))
+                if ro_violations:
+                    raise WorkflowConflictError(f"Shared read-only path modified: {', '.join(ro_violations)}")
             data['merge'] = checkpoint
             return self._set(step, 'integrating', data)
 
@@ -2531,8 +3454,9 @@ class WorkflowService:
         with self.db.transaction():
             step = self.get_step(step_id)
             self._run(step['run_id'])
-            self._packet(step)
+            packet = self._packet(step)
             self._bindings(step)
+            self._require_bakeoff_merge_mutex(step)
             if step['state'] not in {'integrating', 'reconciliation_required'}:
                 raise WorkflowConflictError('No pending merge checkpoint')
             checkpoint = step['checkpoint']
@@ -2540,6 +3464,8 @@ class WorkflowService:
                 raise WorkflowConflictError('Merge proof does not match the pending operation')
             checkpoint['merge']['proof'] = proof
             checkpoint['merge'].pop('error', None)
+            if isinstance(proof.get('merge_equivalence'), dict):
+                checkpoint['merge_equivalence'] = dict(proof['merge_equivalence'])
             if self.db.get_run(step['run_id'])['workflow_version'] in {4, 5}:
                 before = checkpoint['merge']['observed_before_manifest']
                 root = self._source_root(step)
@@ -2553,6 +3479,9 @@ class WorkflowService:
                 changes = {p for p in set(before) | set(after) if before.get(p) != after.get(p)}
                 if any(not contains(self._scopes(step), p) for p in changes):
                     raise WorkflowConflictError('Actual merge exceeds frozen ownership')
+                ro_violations = find_readonly_violations(root, changes, packet.get('shared_readonly_paths'))
+                if ro_violations:
+                    raise WorkflowConflictError(f"Shared read-only path modified: {', '.join(ro_violations)}")
                 checkpoint.setdefault('merge_history', []).append({
                     **{key: step[key] for key in ('packet_version', 'contract_revision', 'attempt', 'owner_agent_id')},
                     'merge_id': proof['merge_id'], 'before_manifest': before,
@@ -2567,6 +3496,20 @@ class WorkflowService:
     def _merge_reuse_basis(self, step: dict, proof: dict) -> dict:
         candidate = self._candidate_for_integration(step)
         record = self._candidate_pass_record(step, candidate)
+        run = self.db.get_run(step['run_id'])
+        eq = proof.get('merge_equivalence') if isinstance(proof.get('merge_equivalence'), dict) else (
+            step.get('checkpoint', {}).get('merge_equivalence')
+            if isinstance(step.get('checkpoint'), dict)
+            else None
+        )
+        basis = (
+            SINGLE_WORKSPACE_EQUIVALENCE_BASIS
+            if (run and run.get('mode') == 'boost'
+                and isinstance(eq, dict)
+                and bool(eq.get('single_workspace_equivalence_proof')))
+            else ('workspace step (integration_gate=run_final): approved candidate merged within ownership; '
+                  'the run-level final integration gate verifies the whole tree')
+        )
         return {
             'candidate_artifact_id': candidate['id'],
             'candidate_verification_id': record['id'],
@@ -2577,16 +3520,24 @@ class WorkflowService:
             'verifier_agent_id': step['verifier_agent_id'],
             'merge_id': proof['merge_id'],
             'merge_proof_digest': digest(proof),
-            'basis': ('workspace step (integration_gate=run_final): approved candidate merged within ownership; '
-                      'the run-level final integration gate verifies the whole tree'),
+            'basis': basis,
             'recorded_at': time.time(),
         }
 
-    def _merge_reused_integrated(self, step: dict, reuse: dict) -> dict:
-        """DB-only: the current candidate PASS and the merge proof that landed it stand in for the step's gate.
+    def _merge_reused_integrated(
+        self,
+        step: dict,
+        reuse: dict,
+        *,
+        recaptures: dict | None = None,
+        deadline: float | None = None,
+    ) -> dict:
+        """Validate merge-backed integrated reuse.
 
-        Live bytes are the final integration gate's job (it re-verifies the whole merged tree at closeout),
-        so later merges of other steps never invalidate this acceptance.
+        When ``final_integration_required`` is True, live bytes are the final integration gate's job.
+        When single-workspace Boost tree-equivalence skips ``final-integration`` (``final_integration_required == False``),
+        this gate MUST re-verify both the receipt evidence chain and live post-merge tree equivalence so any
+        post-merge manual tampering raises ``StaleVerificationEvidence`` (HTTP 409) at closeout.
         """
         if not self._run_final(step):
             raise WorkflowConflictError('No current integrated independent PASS (merge reuse needs integration_gate=run_final)')
@@ -2602,6 +3553,21 @@ class WorkflowService:
             raise WorkflowConflictError('No current integrated independent PASS: reuse basis does not match the current candidate')
         if {x['criterion'] for x in latest['criteria_results']} != set(step['criteria']):
             raise WorkflowConflictError('The verified criteria do not match the current contract')
+        run = self.db.get_run(step['run_id'])
+        if run is not None and not final_integration_required(run, self._steps_light(step['run_id'])):
+            if not evidence_current(latest['evidence_manifest']):
+                raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
+            ws_for_eq = self.db.get_workspace(step['workspace_id']) if step.get('workspace_id') else None
+            eq_recaptures = None if (ws_for_eq and ws_for_eq.get('mode') == 'git_clone') else recaptures
+            post_eq = self.workspaces.verify_post_merge_equivalence(
+                step,
+                candidate_artifact=artifact,
+                recaptures=eq_recaptures,
+                commit_reads=self._commit_reads,
+                deadline=deadline,
+            )
+            if not post_eq.get('valid') or post_eq.get('drifted'):
+                raise StaleVerificationEvidence(STALE_EVIDENCE_PREFIX)
         return artifact
 
     def mark_merge_uncertain(self, step_id: str, error: str) -> dict:
@@ -2700,7 +3666,7 @@ class WorkflowService:
                 raise WorkflowConflictError('Freeze a task packet before the final integration verification')
             criteria = self._criteria(packet['acceptance_criteria'])
             steps = self._steps(run_id)
-            members = [s for s in steps if not is_integration_step(s)]
+            members = [s for s in steps if not is_integration_step(s) and not is_superseded_step(s)]
             if not members:
                 raise WorkflowConflictError(f'{SETTLED_WORK_PREFIX}: this run has no workflow steps')
             if {c for s in members for c in s['criteria']} != set(criteria):
@@ -2786,7 +3752,7 @@ class WorkflowService:
         """Why a run_final run cannot close on its final integration step yet (None when it is in place)."""
         if not final_integration_required(run, steps):
             return None
-        members = [s for s in steps if not is_integration_step(s)]
+        members = [s for s in steps if not is_integration_step(s) and not is_superseded_step(s)]
         integration = next((s for s in steps if is_integration_step(s)), None)
         if integration is None:
             return (f'{FINAL_INTEGRATION_PREFIX}: every step is accepted on its own delivery; before closeout an '
@@ -2807,9 +3773,14 @@ class WorkflowService:
         covered = set()
         stale: list[dict] = []
         for step in steps:
+            if is_superseded_step(step):
+                continue
             if step['state'] != 'done':
                 raise WorkflowConflictError(f'Workflow step is not complete: {step["step_key"]} ({step["id"]}, '
                                             f'state={step["state"]!r}, owner @{step["owner"]})')
+            if step['checkpoint'].get('stale') or self._upstream_contract_drift(step):
+                stale.append(self._stale_entry(step))
+                continue
             if final and not is_integration_step(step):
                 # Accepted when it completed; the final integration gate rechecks the whole live tree.
                 covered.update(step['criteria'])
@@ -2853,7 +3824,11 @@ class WorkflowService:
         from orchestrator.board import _strip_step_manifests
         compact_steps = [_strip_step_manifests(s) for s in steps]
         # Dashboard reads stored observations only; gate use rehashes actual artifacts and evidence.
-        blockers = [{'step_id': s['id'], 'state': s['state']} for s in compact_steps if s['state'] != 'done']
+        blockers = [
+            {'step_id': s['id'], 'state': s['state']}
+            for s in compact_steps
+            if s['state'] not in {'done', 'superseded'}
+        ]
         return {'steps': compact_steps, 'verifications': records, 'artifacts': artifacts,
                 'blockers': blockers, 'max_reworks': MAX_REWORKS,
                 'workflow_version': run['workflow_version'], 'artifact_validity': 'checked_at_gate_use',

@@ -943,11 +943,13 @@ class TestMacrosAndCliDiscoveryEndToEnd:
         )
         assert stop_after["should_block_stop"] is False
 
-    def test_teamwork_milestone_explicit_false_does_not_deadlock(self, env):
+    def test_teamwork_milestone_explicit_false_does_not_deadlock(self, env, tmp_path: Path):
         project, _, db, board, _, dispatcher = env
         flow = WorkflowService(db)
+        env_profile = "windows_minimal_py" if os.name == "nt" else "posix_minimal_py"
 
-        # Teamwork run for native explicit False vs default True
+        # Workflow 5 teamwork milestone defaults handoff_required to False (single-session zero-409),
+        # while explicit handoff_required=True preserves the cross-coordinator handoff -> ack_handoff gate.
         run2 = dispatcher.dispatch(
             "run_create",
             {"mode": "teamwork", "title": "Teamwork Native Milestone", "project_root": str(project)},
@@ -958,7 +960,7 @@ class TestMacrosAndCliDiscoveryEndToEnd:
             {
                 "run_id": run2_id,
                 "title": "Native Milestones",
-                "goal": "Explicit False vs default True",
+                "goal": "Default False vs explicit True handoff gate",
                 "file_ownership": {"nat_a": ["main.py"], "nat_b": ["lib.py"]},
                 "acceptance_criteria": ["AC-1", "AC-2"],
             },
@@ -968,7 +970,7 @@ class TestMacrosAndCliDiscoveryEndToEnd:
         board.worker_register(run2_id, "nat_v", "verifier", agent_id="/root/nat_v")
 
         default_ms = flow.step_save(run2_id, "m-default", "nat_a", "nat_v", kind="milestone", criteria=["AC-1"])
-        assert bool(default_ms["handoff_required"]) is True
+        assert bool(default_ms["handoff_required"]) is False
 
         single_root_ms = flow.step_save(
             run2_id,
@@ -984,6 +986,129 @@ class TestMacrosAndCliDiscoveryEndToEnd:
         assert plan[1:3] == [{"step": "里程碑：m-default", "status": "in_progress"},
                              {"step": "里程碑：m-single-root", "status": "pending"}]
         assert not any("合入" in item["step"] for item in plan)
+
+        def _drive_to_integrated_pass(step: dict[str, Any], criterion: str, tag: str) -> dict[str, Any]:
+            for action in ("dispatch", "accept", "submit"):
+                step = flow.step_advance(step["id"], action, step["revision"])
+            cand_cap = flow.capture(
+                step["id"],
+                "candidate",
+                env_profile=env_profile,
+                verification_commands=[
+                    {"id": f"c_{tag}", "argv": [sys.executable, "-c", "print('ok')"], "cwd": str(project), "timeout_sec": 15, "criteria": [criterion]}
+                ],
+            )
+            out_c = tmp_path / f"rcpt_c_{tag}"
+            collect_verify_receipt(Path(cand_cap["manifest_path"]), out_c)
+            flow.step_advance(
+                step["id"],
+                "challenge",
+                flow.get_step(step["id"])["revision"],
+                evidence="checked edge cases",
+                agent_id="/root/nat_v",
+                artifact_id=cand_cap["id"],
+            )
+            flow.record(
+                step["id"],
+                cand_cap["id"],
+                "nat_v",
+                "PASS",
+                [{"criterion": criterion, "status": "PASS"}],
+                [str(out_c / "receipt.json")],
+                f"k_c_{tag}",
+                receipt_files=[str(out_c / "receipt.json")],
+            )
+            step = flow.get_step(step["id"])
+            step = flow.step_advance(step["id"], "begin_integrated_review", step["revision"])
+            if not step["checkpoint"].get("integrated_reuse"):
+                int_cap = flow.capture(
+                    step["id"],
+                    "integrated",
+                    env_profile=env_profile,
+                    verification_commands=[
+                        {"id": f"i_{tag}", "argv": [sys.executable, "-c", "print('ok')"], "cwd": str(project), "timeout_sec": 15, "criteria": [criterion]}
+                    ],
+                )
+                out_i = tmp_path / f"rcpt_i_{tag}"
+                collect_verify_receipt(Path(int_cap["manifest_path"]), out_i)
+                flow.record(
+                    step["id"],
+                    int_cap["id"],
+                    "nat_v",
+                    "PASS",
+                    [{"criterion": criterion, "status": "PASS"}],
+                    [str(out_i / "receipt.json")],
+                    f"k_i_{tag}",
+                    receipt_files=[str(out_i / "receipt.json")],
+                )
+            return flow.get_step(step["id"])
+
+        # Default milestone completes directly to 'done' without self-handoff deadlock
+        default_ms = _drive_to_integrated_pass(default_ms, "AC-1", "def")
+        default_ms = flow.step_advance(default_ms["id"], "complete", default_ms["revision"])
+        assert default_ms["state"] == "done"
+
+        # Explicit handoff_required=True still enforces full cross-coordinator handoff -> ack_handoff gate
+        explicit_ms = flow.step_save(
+            run2_id,
+            "m-single-root",
+            "nat_b",
+            "nat_v",
+            step_id=single_root_ms["id"],
+            expected_revision=single_root_ms["revision"],
+            kind="milestone",
+            criteria=["AC-2"],
+            handoff_required=True,
+        )
+        assert bool(explicit_ms["handoff_required"]) is True
+        explicit_ms = _drive_to_integrated_pass(explicit_ms, "AC-2", "exp")
+        explicit_ms = flow.step_advance(explicit_ms["id"], "complete", explicit_ms["revision"])
+        assert explicit_ms["state"] == "handoff"
+
+        # Self-handoff to same coordinator identity is strictly rejected (409 WorkflowConflictError)
+        with pytest.raises(WorkflowConflictError, match="distinct intended recipient_agent_id"):
+            flow.step_advance(
+                explicit_ms["id"],
+                "handoff",
+                explicit_ms["revision"],
+                agent_id="/coord/one",
+                recipient_agent_id="/coord/one",
+                evidence="self handoff attempt",
+                next_responsibility="Close milestone",
+                forbidden_actions=["skip_verify"],
+                decision_seqs=[],
+            )
+
+        explicit_ms = flow.step_advance(
+            explicit_ms["id"],
+            "handoff",
+            explicit_ms["revision"],
+            agent_id="/coord/one",
+            recipient_agent_id="/coord/two",
+            evidence="cross-coordinator transfer",
+            next_responsibility="Acknowledge and continue next wave",
+            forbidden_actions=["override_bindings"],
+            decision_seqs=[],
+        )
+        handoff_digest = explicit_ms["checkpoint"]["handoff"]["digest"]
+        with pytest.raises(WorkflowConflictError, match="Handoff"):
+            flow.step_advance(
+                explicit_ms["id"],
+                "ack_handoff",
+                explicit_ms["revision"],
+                agent_id="/coord/one",
+                evidence="wrong coordinator ack",
+                handoff_digest=handoff_digest,
+            )
+        explicit_ms = flow.step_advance(
+            explicit_ms["id"],
+            "ack_handoff",
+            explicit_ms["revision"],
+            agent_id="/coord/two",
+            evidence="verified handoff pack",
+            handoff_digest=handoff_digest,
+        )
+        assert explicit_ms["state"] == "done"
 
 
 # ===========================================================================
