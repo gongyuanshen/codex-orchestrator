@@ -1,4 +1,4 @@
-# Route A · workflow5 · 1.0.9/schema11
+# Route A · workflow5 · 1.1.0/schema11
 
 Modes: native Codex for local edits/docs; `$boost` for single-goal fixes/perf needing verify & challenge; `$teamwork` to freeze contracts/ownership & run waves; `$swarm` for clear-boundary `#seq` streams.
 

@@ -11,7 +11,7 @@ Tri Orchestrator 是一个在本机运行的 Codex 多代理编排插件，按�
 需要 Git、uv、Python 3.12 或更高版本，以及支持 `codex plugin`、`multi_agent` 和 `multi_agent_v2` 的 Codex CLI。首次安装执行：
 
 ```sh
-codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.9
+codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.1.0
 codex plugin add tri-orchestrator@tri-orchestrator
 codex features enable multi_agent
 codex features enable multi_agent_v2
@@ -19,14 +19,14 @@ codex plugin list --marketplace tri-orchestrator
 codex mcp list
 ```
 
-最后两条命令分别检查插件和它的工具服务：插件应为 `1.0.9`，`tri_orchestrator` 应为已启用。命令中的 `@v1.0.9` 固定最新发行标签；若要直接跟踪 `main` 分支获取标签之后的最新提交（如 Boost / Teamwork 内核差异化、统一 v2 控制台、工作区 Diff 归档与人工干预重构），去掉 `@v1.0.9`（下方克隆源码时去掉 `--branch v1.0.9`）即可。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
+最后两条命令分别检查插件和它的工具服务：插件应为 `1.1.0`，`tri_orchestrator` 应为已启用。命令中的 `@v1.1.0` 固定对应最新正式发行版（包含 Boost / Teamwork 内核差异化、统一 v2 控制台、工作区 Diff 归档与人工干预重构）。**打开新的 Codex 会话**使用插件；第一次调用工具时后台会自动启动。
 
 ### 可选：安装专用角色模板（6 种）
 
 只装插件也能使用三种模式：没有专用角色时，技能会在派单时给出角色要求。要让 Codex 使用独立的角色配置，从与插件相同标签的**完整仓库源码**运行安装脚本。插件发行 ZIP 和 Python wheel 不包含这些脚本。
 
 ```sh
-git clone --branch v1.0.9 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
+git clone --branch v1.1.0 --depth 1 https://github.com/gongyuanshen/codex-orchestrator.git
 cd codex-orchestrator
 ```
 
@@ -124,7 +124,7 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
 ## 从旧版升级
 
-**v1.0.8 升到 v1.0.9（或更新到 `main` 分支最新提交）仍使用 schema 11，无需迁移数据库；旧任务沿用原验收规则。** 换版本（尤其涉及守护进程后端与控制台静态资源变更时）仍需要停止旧后台、更新插件及已安装的角色，并用新会话连接新版。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
+**从 v1.0.8 / v1.0.9 升到 v1.1.0 仍使用 schema 11，无需迁移数据库；旧任务沿用原验收规则。** 换版本（尤其涉及守护进程后端与控制台静态资源变更时）仍需要停止旧后台、更新插件及已安装的角色，并用新会话连接新版。插件缓存、后台进程和专用角色是三份不同的状态，不能只看市场里显示的版本。
 
 从 v1.0.3 或其他 schema 10 版本升上来时，新后台第一次打开 `state.db` 会自动迁到 schema 11，保留全部任务，不必先跑离线脚本。停后台会打断正在执行的成员调用，先等活跃任务结束。如果旧后台仍在运行，新的 `tri_orchestrator` 会拒绝连接，原因写在数据目录的 `shim.log`（`Daemon upgrade required … An older daemon is still running (pid=…)`）。升级后仍开着的旧会话应重开。
 
@@ -134,7 +134,7 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 - **第一次启动后空间不会马上释放。** 在一份 368 MB 的实际库上，首次启动约 6–8 秒，后台再用约 7 秒做完改写；这时 `state.db` 仍约 368 MB，`backups/` 里另有一份约 368 MB 的升级前副本，合计约 740 MB。后台常驻，不会自行重启：等 `/api/health` 的 `manifest_compaction.done` 为 `true` 后，按第 1 步的核对方法再停一次后台，再调用一次插件工具让它重新启动；启动时的 `VACUUM` 不到 1 秒，`state.db` 降到约 30 MB（`daemon.log` 会记录 `Startup maintenance reclaimed space`）。升级前副本按上一条的期限保留。
 - 迁移期间插件的 MCP 入口最多等待 120 秒（数据目录中有 `upgrade-progress.json` 且对应进程仍在运行时）。`/api/health` 新增 `manifest_compaction: {done, remaining_rows}`。
 - 一旦迁移，v1.0.3 及更早版本会以 "newer than supported" 拒绝打开这份数据库；回退方法见下方「旧数据库：离线迁移与回滚」。
-- 专用角色的版本标记是 `1.0.9/schema11`，旧角色会出现在 `stale_role_contracts` 中，需要按第 3 步同步。
+- 专用角色的版本标记是 `1.1.0/schema11`，旧角色会出现在 `stale_role_contracts` 中，需要按第 3 步同步。
 - `scripts/upgrade.py` 仍可用于离线升级（要求没有活跃任务）。
 
 1. **停写并确认要停的进程。** 等活跃任务结束，关闭使用旧插件的会话。先记录 `http://127.0.0.1:18790/api/health` 返回的 `pid`、`data_dir`、`schema_version`，与数据目录中 `daemon.pid.json` 的 PID 和地址核对，只停止匹配的后台。停服后备份数据目录（新后台迁移前还会在数据目录里自动另做一份；手动备份最好放到另一块磁盘，以免挤占迁移所需的空间）；安装器的配置备份不包含任务数据库。数据库早于 schema 10 的，先执行下方的离线迁移。
@@ -142,12 +142,12 @@ $boost 新建 hello.txt，文件内容为一行 hello world。只改这一个文
 
    ```sh
    codex plugin marketplace remove tri-orchestrator
-   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.0.9
+   codex plugin marketplace add gongyuanshen/codex-orchestrator@v1.1.0
    codex plugin add tri-orchestrator@tri-orchestrator
    ```
 
 3. **同步角色。** 只在装过专用角色时需要：从新标签的完整源码执行前面对应平台的角色安装命令。检查四个钩子的信任状态。
-4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.0.9`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`data_dir` 仍是原目录。只有从 schema 10 首次迁移且改写未在首次启动完成时，才需等 `manifest_compaction.done` 为 `true` 后再重启以回收空间。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
+4. **确认新后台。** 用 `codex plugin list --marketplace tri-orchestrator` 看缓存版本，打开新会话并调用一次插件工具，再读 `/api/health`。本版应返回 `software_version` 为 `1.1.0`、`schema_version` 为 `11`，`capabilities` 含 `manifest_store_v1`，`data_dir` 仍是原目录。只有从 schema 10 首次迁移且改写未在首次启动完成时，才需等 `manifest_compaction.done` 为 `true` 后再重启以回收空间。`stale_role_contracts` 列出带旧版本标记的角色；空列表不代表六个角色都已安装。
 
 ### 旧数据库：离线迁移与回滚
 
@@ -246,7 +246,7 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 
 后台配置在进程启动时读取。只开一个新会话会复用健康的旧后台；要更换端口、数据目录或默认工作区后端，先结束活跃任务、按升级步骤核对并停止旧后台，再从设好变量的环境启动。
 
-## `main` 分支最新变化（v1.0.9 之后）
+## v1.1.0 的变化
 
 - **`$boost` 4 步极速攻坚内核、多切片反证与单仓等树免终验。** `workflow_prepare_dispatch(dispatch_action="boost_begin")` 一步完成建轮、任务包冻结与 Solo / 单仓委派 / `bakeoff_variants` 双仓 A/B 竞速开局，并支持按 `(session_id, message_key)` 幂等重放恢复；接入可选 `expectation="fail_before_fix"` 红灯复现基线（`repro_baseline`）与 `tri-orchestrator-challenge` 多切片只读反证入库（`challenge_report_file` 校验伴生 `.sha256` 及 `artifact_id` 源码绑定，未消项 `critical` / `high` 反例以 HTTP `409` 阻断假阳性 `PASS`）；`workspace_merge(complete_step=True, discard_bakeoff_peers=True)` 支持合入即完步与落选方案 `bakeoff_runner_up` 归档；干净单工作区满足等树证明（Git 4 条件 / Snapshot 3 条件）且关单实时复核零漂移时免去重复 `request_final_verify`（隔离沙盒实测主协调器 MCP 调用 Solo 降至 `4` 次、单仓委派降至 `6` 次）。
 - **`$teamwork` 结构化契约、只读公共路径护栏与波次自动交接。** `task_packet_save` 新增 `locked_decisions`、`non_goals`、`shared_readonly_paths`、`interface_contracts` 与可选 `status="draft_review"` 架构确认门（`plan_gate`），按版本落入 `runs.metadata_json`；准入与合入四处闭环拦截只读公共路径越界（支持大小写折叠、父子目录与通配符，违规合入返回 HTTP `409`）并校验 `producer_step_key → consumer_step_keys` 依赖拓扑；单主会话 `milestone` 默认 `handoff_required=False`，上游波次正式合入主树后自动产出含契约文件 SHA-256 指纹的 `wave_handoff_pack`，并在 `dispatch_action="prepare_wave"` 波次批量建仓派发（配合 `record_group`）时自动注入下游 `upstream_handoffs`（实测 3 里程碑跨模块主协调器 MCP 调用降至 `18` 次）。
@@ -255,7 +255,7 @@ uv run --locked --project ./plugin tri-orchestrator-daemon --gc
 - **Boost 与 Teamwork 全面对齐 Swarm v2 控制台。** `/boost` 与 `/teamwork` 同步启用统一的四视图与像素龙娘五态角色视觉、环形运行进度、「进行中」实时步骤列表、内联可展开的步骤验收标准与实测证据卡（Boost 标注本地 Solo / 委派执行，Teamwork 展示任务包版本、文件归属覆盖与计划就绪状态条）、协调者皇冠大卡配横向成员切换条，以及关系图龙娘节点、浅色/深色主题与 `prefers-reduced-motion` 支持。
 - **工作区检查器重排与清理后 Diff 快照归档。** 检查器首屏重排为「工作区摘要与按态快捷操作 → 变更文件状态清单（点击联动定位）→ 分文件可折叠彩色 Diff」，低频环境元数据收进底部「技术详情与环境」。`snapshot` 与 `git_clone` 工作区在合入及清理前自动持久化轻量 `diff_archive`（默认上限 `256 KiB`，由 `TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES` 控制，采集异常 fail-open 且不增加 `board_status(compact=True)` 载荷），任务关单清理工作区目录后仍可完整复盘合入变更。
 - **成员紧急控制降噪与人工消息闭环回显。** 「请求暂停 / 请求结束任务」仅对活跃可控制成员或已有控制记录的成员显示，并提供等待协调者轮询计时、恢复说明与回执状态；底部「发送人工消息」在非活跃任务自动隐藏（按 `run_id` 保留草稿），目标简化为「发给协调者」与「转达给指定成员」两档，并在消息板实时渲染处理状态徽章（`human_message_states` Web 只读投影）。新增 350 项前后端回归测试覆盖。
-- 保持 schema 11 和 workflow5，无需迁移数据库；因同时更新守护进程后端与网页静态资源，更新后请先停止旧后台，再用新会话启动。
+- 沿用 schema 11 和 workflow5，从 v1.0.8 / v1.0.9 升级无需迁移数据库；因同时更新守护进程后端、专用角色与网页静态资源，升级后请先停止旧后台、同步角色并用新会话启动新版。
 
 ## v1.0.9 的变化
 
