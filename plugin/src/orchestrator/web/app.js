@@ -8,6 +8,7 @@
   const THEME_STORAGE_KEY = 'tri-orch-theme';
   const SWARM_DISPLAY_KEY = 'tri-orch-swarm-display';
   const SWARM_PINS_KEY = 'tri-orch-swarm-pins';
+  const AVATAR_STYLE_KEY = 'orch.avatarStyle';
   const SWARM_EDGE_HIDE_MS = 10000;
   const BASE_CHANNELS = ['all', 'main', 'human'];
   const ALL_PROJECTS = '__all__';
@@ -94,6 +95,7 @@
 
   const state = {
     theme: 'light',
+    avatarStyle: 'mascot',
     activeTab: 'overview',
     inspectorOpen: false,
     inspectorReturnFocus: null,
@@ -4256,6 +4258,60 @@
     `;
   }
 
+  let mascotStylesInjected = false;
+
+  function loadAvatarStyle() {
+    try {
+      const saved = localStorage.getItem(AVATAR_STYLE_KEY);
+      state.avatarStyle = saved === 'initials' ? 'initials' : 'mascot';
+    } catch {
+      state.avatarStyle = 'mascot';
+    }
+  }
+
+  function isMascotEnabled() {
+    if (state.avatarStyle === 'initials') return false;
+    const m = typeof window !== 'undefined' ? window.ORCH_MASCOT : null;
+    return Boolean(m && m.sheets && m.crops);
+  }
+
+  function injectMascotStyles() {
+    if (mascotStylesInjected || typeof document === 'undefined') return;
+    const m = typeof window !== 'undefined' ? window.ORCH_MASCOT : null;
+    if (!m || !m.sheets || !m.crops) return;
+    const headSize = Number(m.crops.head?.size) || 24;
+    const headFrames = Array.isArray(m.crops.head?.frames) ? m.crops.head.frames.length : 3;
+    const fullSize = Number(m.crops.full?.size) || 48;
+    const fullFrames = Array.isArray(m.crops.full?.frames) ? m.crops.full.frames.length : 6;
+    const rules = [
+      `:root { --mascot-head-size: ${headSize}px; --mascot-head-frames: ${headFrames}; --mascot-full-size: ${fullSize}px; --mascot-full-frames: ${fullFrames}; }`,
+    ];
+    for (const [variant, crops] of Object.entries(m.sheets)) {
+      if (!/^[a-z0-9_-]+$/i.test(variant) || !crops || typeof crops !== 'object') continue;
+      if (typeof crops.head === 'string' && crops.head.startsWith('data:image/')) {
+        rules.push(`[data-mv="${variant}"][data-mc="head"] { background-image: url("${crops.head}"); }`);
+      }
+      if (typeof crops.full === 'string' && crops.full.startsWith('data:image/')) {
+        rules.push(`[data-mv="${variant}"][data-mc="full"] { background-image: url("${crops.full}"); }`);
+      }
+    }
+    if (typeof m.overlays?.z === 'string' && m.overlays.z.startsWith('data:image/')) {
+      rules.push(`.mascot-ov-z { background-image: url("${m.overlays.z}"); }`);
+    }
+    if (typeof m.overlays?.alert === 'string' && m.overlays.alert.startsWith('data:image/')) {
+      rules.push(`.mascot-ov-alert { background-image: url("${m.overlays.alert}"); }`);
+    }
+    const existing = typeof document.getElementById === 'function' ? document.getElementById('mascot-sheets') : null;
+    const styleEl = (existing && existing.tagName === 'STYLE') ? existing : document.createElement?.('style');
+    if (!styleEl) return;
+    styleEl.id = 'mascot-sheets';
+    styleEl.textContent = rules.join('\n');
+    if (!existing || existing !== styleEl) {
+      (document.head || document.documentElement)?.appendChild?.(styleEl);
+    }
+    mascotStylesInjected = true;
+  }
+
   function swarmAvatarTone(name) {
     const text = String(name || '');
     let hash = 0;
@@ -4263,22 +4319,133 @@
     return hash % 6;
   }
 
-  function renderSwarmAvatar(name, role = 'unknown', size = 'md') {
+  function mascotVariant(name, role = 'unknown') {
     const clean = normalizeHandle(name || '');
     const lower = clean.toLowerCase();
     const normRole = String(role || '').toLowerCase();
-    const isCoord = lower === 'coordinator' || normRole === 'coordinator';
-    const isHuman = lower === 'human' || normRole === 'human';
-    if (isCoord) {
-      const iconSize = size === 'sm' ? 14 : size === 'lg' ? 22 : 18;
-      return `<span class="ag-avatar ag-avatar-${size} ag-avatar-coord" aria-hidden="true"><svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"></circle></svg></span>`;
+    if (lower === 'coordinator' || normRole === 'coordinator') return 'coordinator';
+    if (lower === 'human' || normRole === 'human') return 'human';
+    return `worker-${swarmAvatarTone(clean || normRole)}`;
+  }
+
+  function mascotStateOf(workerOrHandle) {
+    const ended = isRunEnded();
+    const isObj = Boolean(workerOrHandle && typeof workerOrHandle === 'object');
+    const rawName = isObj ? (workerOrHandle.name || '') : String(workerOrHandle || '');
+    const clean = normalizeHandle(rawName);
+    const lower = clean.toLowerCase();
+    const roleLower = isObj ? String(workerOrHandle.role || '').toLowerCase() : '';
+
+    if (lower === 'coordinator' || roleLower === 'coordinator') {
+      if (ended) return 'done';
+      const msgs = Array.isArray(state.messages) ? state.messages : [];
+      let latestCoord = null;
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        if (normalizeHandle(msgs[i]?.sender || '').toLowerCase() === 'coordinator') {
+          latestCoord = msgs[i];
+          break;
+        }
+      }
+      if (latestCoord) {
+        const ts = parseTimestampMs(latestCoord.created_at);
+        if (ts !== null && Date.now() - ts <= 90000) return 'working';
+      }
+      return 'waiting';
     }
-    if (isHuman) {
-      return `<span class="ag-avatar ag-avatar-${size} ag-avatar-human" aria-hidden="true">人</span>`;
+
+    let worker = isObj ? workerOrHandle : null;
+    if (!worker && clean) {
+      const workers = Array.isArray(state.workers) ? state.workers : [];
+      worker = workers.find((item) => normalizeHandle(item?.name || '').toLowerCase() === lower) || null;
     }
+    if (!worker) return ended ? 'done' : 'waiting';
+
+    if (isLeftoverWorker(worker)) return 'stopped';
+    const st = String(worker.status || '').toLowerCase();
+    if (st === 'stopped' || st === 'killed') return 'stopped';
+    if (ended) return 'done';
+    if (isWorkerStalled(worker)) return 'stalled';
+    if (st === 'working') return 'working';
+    if (st === 'waiting') return 'waiting';
+    return 'waiting';
+  }
+
+  function renderSwarmAvatar(name, role = 'unknown', size = 'md', avatarState = null) {
+    const clean = normalizeHandle(name || '');
+    const normRole = String(role || '').toLowerCase();
+    const variant = mascotVariant(clean, normRole);
+    const validSize = ['xs', 'sm', 'md', 'lg', 'xl', 'full', 'full2'].includes(size) ? size : 'md';
+    const validState = ['working', 'waiting', 'stalled', 'stopped', 'done'].includes(avatarState) ? avatarState : null;
+    const stateCls = validState ? ` is-state-${validState}` : '';
+    const dotHtml = validState === 'working' ? '<span class="mascot-dot"></span>' : '';
+
+    if (variant === 'human') {
+      return `<span class="ag-avatar ag-avatar-${validSize} ag-avatar-human${stateCls}" aria-hidden="true">人${dotHtml}</span>`;
+    }
+
+    if (isMascotEnabled()) {
+      injectMascotStyles();
+      const crop = (validSize === 'full' || validSize === 'full2') ? 'full' : 'head';
+      const sheet = window.ORCH_MASCOT?.sheets?.[variant]?.[crop];
+      if (typeof sheet === 'string' && sheet.startsWith('data:image/')) {
+        const mascotStateCls = validState ? ` mascot-state-${validState}` : ' mascot-state-static';
+        const overlayHtml = validState === 'waiting'
+          ? '<span class="mascot-ov mascot-ov-z"></span>'
+          : validState === 'stalled'
+            ? '<span class="mascot-ov mascot-ov-alert"></span>'
+            : '';
+        return `<span class="ag-avatar ag-avatar-${validSize} mascot-avatar mascot-size-${validSize} mascot-crop-${crop} mascot-var-${variant}${mascotStateCls}" aria-hidden="true"><span class="mascot-sprite" data-mv="${variant}" data-mc="${crop}"></span>${dotHtml}${overlayHtml}</span>`;
+      }
+    }
+
+    if (variant === 'coordinator') {
+      const iconSizes = { xs: 13, sm: 14, md: 18, lg: 24, xl: 34, full: 24, full2: 40 };
+      const iconSize = iconSizes[validSize] || 18;
+      return `<span class="ag-avatar ag-avatar-${validSize} ag-avatar-coord${stateCls}" aria-hidden="true"><svg viewBox="0 0 24 24" width="${iconSize}" height="${iconSize}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 20.5 7 20.5 17 12 22 3.5 17 3.5 7 12 2"></polygon><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"></circle></svg>${dotHtml}</span>`;
+    }
+
     const initials = (clean.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || clean.slice(0, 2) || '?').toUpperCase();
     const tone = swarmAvatarTone(clean || normRole);
-    return `<span class="ag-avatar ag-avatar-${size} ag-avatar-tone-${tone}" aria-hidden="true">${escapeHtml(initials)}</span>`;
+    return `<span class="ag-avatar ag-avatar-${validSize} ag-avatar-tone-${tone}${stateCls}" aria-hidden="true">${escapeHtml(initials)}${dotHtml}</span>`;
+  }
+
+  function renderMemberChip(name, role = 'unknown', avatarState = null) {
+    const clean = normalizeHandle(name || '');
+    if (!clean) return '';
+    let resolvedRole = role;
+    if (!resolvedRole || resolvedRole === 'unknown') {
+      const lower = clean.toLowerCase();
+      if (lower === 'coordinator') resolvedRole = 'coordinator';
+      else if (lower === 'human') resolvedRole = 'human';
+      else {
+        const workers = Array.isArray(state.workers) ? state.workers : [];
+        const matched = workers.find((item) => normalizeHandle(item?.name || '').toLowerCase() === lower);
+        if (matched?.role) resolvedRole = matched.role;
+      }
+    }
+    return `<span class="ag-member-chip" title="@${escapeHtml(clean)}">${renderSwarmAvatar(clean, resolvedRole, 'xs', avatarState)}<span class="ag-member-chip-name">${escapeHtml(clean)}</span></span>`;
+  }
+
+  function mascotSvgImage(variant, crop = 'head', x = 0, y = 0, px = 24, avatarState = null) {
+    if (!isMascotEnabled() || !variant || variant === 'human') return '';
+    const m = window.ORCH_MASCOT;
+    const cropKey = crop === 'full' ? 'full' : 'head';
+    const sheetUri = m?.sheets?.[variant]?.[cropKey];
+    if (typeof sheetUri !== 'string' || !sheetUri.startsWith('data:image/')) return '';
+    const cropMeta = m.crops?.[cropKey] || {};
+    const frameSize = Number(cropMeta.size) || (cropKey === 'full' ? 48 : 24);
+    const frameCount = Array.isArray(cropMeta.frames) ? cropMeta.frames.length : (cropKey === 'full' ? 6 : 3);
+    const validState = ['working', 'waiting', 'stalled', 'stopped', 'done'].includes(avatarState) ? avatarState : null;
+    const stripWidth = frameSize * frameCount;
+    const xNum = Number(x) || 0;
+    const yNum = Number(y) || 0;
+    const pxNum = Number(px) || frameSize;
+    const cls = [
+      'mascot-svg',
+      `mascot-svg-${cropKey}`,
+      validState ? `mascot-svg-state-${validState}` : 'mascot-svg-state-static',
+    ].join(' ');
+    return `<svg class="${cls}" x="${xNum}" y="${yNum}" width="${pxNum}" height="${pxNum}" viewBox="0 0 ${frameSize} ${frameSize}" overflow="hidden" aria-hidden="true"><image class="mascot-svg-strip" href="${sheetUri}" x="0" y="0" width="${stripWidth}" height="${frameSize}" preserveAspectRatio="none" image-rendering="pixelated"></image></svg>`;
   }
 
   function formatShortBoardTime(raw) {
@@ -9711,6 +9878,8 @@ ${situation}
 
   async function init() {
     initTheme();
+    loadAvatarStyle();
+    injectMascotStyles();
     renderModeLinks();
     el.modeChooser.classList.toggle('hidden', Boolean(PAGE_MODE));
     el.dashboardShell.classList.toggle('hidden', !PAGE_MODE);
