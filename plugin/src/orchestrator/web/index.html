@@ -69,7 +69,8 @@
       <a href="/swarm" data-mode-link="swarm" class="mode-choice mode-choice-swarm">
         <div class="mode-choice-top">
           <span class="mode-choice-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <span class="mascot-mini-icon mascot-mini-24" data-mv="coordinator" data-mc="head"></span>
+            <svg class="mascot-fallback-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="12 2 20 7 20 17 12 22 4 17 4 7 12 2"></polygon>
               <circle cx="12" cy="12" r="2.6"></circle>
             </svg>
@@ -130,7 +131,7 @@
         <nav class="mode-nav mode-bar" aria-label="工作模式">
           <a href="/boost" data-mode-link="boost" class="mode-seg" data-mode-key="boost">Boost <span>专注</span></a>
           <a href="/teamwork" data-mode-link="teamwork" class="mode-seg" data-mode-key="teamwork">Teamwork <span>协作</span></a>
-          <a href="/swarm" data-mode-link="swarm" class="mode-seg" data-mode-key="swarm">Swarm <span>并行</span></a>
+          <a href="/swarm" data-mode-link="swarm" class="mode-seg" data-mode-key="swarm"><span class="mascot-mini-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span>Swarm <span>并行</span></a>
         </nav>
 
         <button id="cmdPaletteTrigger" class="context-trigger" type="button" title="快速搜索并切换项目与对话任务 (Ctrl+K)">
@@ -234,6 +235,16 @@
             <p>运行与连接</p><span id="swarmPortText" class="tabular"></span>
           </div>
           <div id="swarmMoreActions" class="swarm-tools-group" role="group" aria-label="常用工具"><p>工具</p></div>
+          <div id="swarmMoreDisplay" class="swarm-tools-group" role="group" aria-label="显示设置">
+            <p>显示设置</p>
+            <div class="avatar-style-row">
+              <span class="avatar-style-label">头像风格</span>
+              <div id="avatarStyleToggle" class="avatar-style-seg" role="group" aria-label="头像风格">
+                <button type="button" class="avatar-style-btn active" data-avatar-style="mascot" aria-pressed="true">像素角色</button>
+                <button type="button" class="avatar-style-btn" data-avatar-style="initials" aria-pressed="false">首字母</button>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </header>
@@ -286,7 +297,7 @@
         <!-- Run / Conversation List with Filter & Grouping -->
         <div class="sidebar-runs-wrap">
           <div class="sidebar-runs-header">
-            <span class="sidebar-section-label">会话与任务</span>
+            <span class="sidebar-section-label"><span class="mascot-mini-icon sidebar-swarm-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span>会话与任务</span>
             <span id="sidebarRunsCount" class="pill-badge tint-muted tabular">0</span>
           </div>
           <div class="sidebar-runs-controls">
@@ -348,7 +359,7 @@
           <p id="contextStatus" class="context-status hidden" role="status" aria-live="polite"></p>
           <nav class="tab-bar" role="tablist" aria-label="主视图页签">
             <button type="button" id="tabBtnOverview" class="tab-item active" data-tab="overview" role="tab" tabindex="0" aria-selected="true" aria-controls="tab-overview">
-              <span class="legacy-tab-text">概况</span><span class="swarm-tab-text">概览</span>
+              <span class="mascot-mini-icon swarm-tab-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span><span class="legacy-tab-text">概况</span><span class="swarm-tab-text">概览</span>
             </button>
             <button type="button" id="tabBtnBoard" class="tab-item" data-tab="board" role="tab" tabindex="-1" aria-selected="false" aria-controls="tab-board">
               <span class="legacy-tab-text">日志</span><span class="swarm-tab-text">消息板</span>
@@ -695,6 +706,7 @@
   <!-- Toast Notifications -->
   <div id="toastContainer" class="toast-container" aria-live="assertive" aria-atomic="true"></div>
 
+  <script src="/mascot-sprites.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

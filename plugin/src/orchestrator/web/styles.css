@@ -6550,6 +6550,210 @@ pre.code-block .code-lang {
   max-width: 140px;
 }
 
+/* 16px Swarm tab / mode nav / sidebar mascot icon */
+.mascot-mini-icon {
+  display: none;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  vertical-align: -3px;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+  background-size: calc(16px * var(--mascot-head-frames, 3)) 16px;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+.mascot-mini-24 {
+  width: 24px;
+  height: 24px;
+  background-size: calc(24px * var(--mascot-head-frames, 3)) 24px;
+}
+
+html.has-mascot[data-avatar-style="mascot"] .mode-seg .mascot-mini-icon,
+html.has-mascot[data-avatar-style="mascot"] .chip-tag .mascot-mini-icon,
+html.has-mascot[data-avatar-style="mascot"] .mode-choice-swarm .mascot-mini-icon {
+  display: inline-block;
+}
+
+html.has-mascot[data-avatar-style="mascot"] .mode-choice-swarm .mascot-fallback-svg {
+  display: none;
+}
+
+html.has-mascot[data-avatar-style="mascot"] #dashboardShell[data-mode="swarm"] .swarm-tab-icon,
+html.has-mascot[data-avatar-style="mascot"] #dashboardShell[data-mode="swarm"] .sidebar-swarm-icon {
+  display: inline-block;
+}
+
+.mode-seg[data-mode-key="swarm"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#tabBtnOverview {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-section-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.run-sidebar-meta .chip-tag .mascot-mini-icon {
+  width: 14px;
+  height: 14px;
+  background-size: calc(14px * var(--mascot-head-frames, 3)) 14px;
+  margin-right: 3px;
+  vertical-align: -2px;
+}
+
+/* Display setting: Avatar style segmented switch */
+.avatar-style-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.avatar-style-label {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.avatar-style-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  gap: 2px;
+}
+
+.avatar-style-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.avatar-style-btn:hover {
+  color: var(--text-primary);
+}
+
+.avatar-style-btn.active {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="dark"] .avatar-style-btn.active {
+  background: var(--bg-hover);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+/* Members page: coordinator pinned + status groups + 3rd-line current_task */
+.swarm-display .ag-coord-pin-card {
+  margin-bottom: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.swarm-display .ag-member-group {
+  margin-top: 12px;
+}
+
+.swarm-display .ag-member-group-label {
+  padding: 4px 4px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.01em;
+}
+
+.ag-member-task {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ag-member-task-k {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.swarm-display .ag-member-extra {
+  padding: 0 14px 8px 65px;
+}
+
+html.has-mascot[data-avatar-style="mascot"] .swarm-display .ag-member-extra {
+  padding-left: 75px;
+}
+
+/* Message board: md static avatar + subdued role tag */
+.ag-msg-role-tag {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+  line-height: 1.35;
+}
+
+.feed-row-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Mascot empty states (full2 waiting) */
+.empty-state.empty-mascot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 20px;
+  text-align: center;
+}
+
+.empty-mascot-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  max-width: 44ch;
+  line-height: 1.55;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mascot-sprite,
   .mascot-ov,

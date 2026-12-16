@@ -254,6 +254,7 @@
     sidebarBackdrop: document.getElementById('sidebarBackdrop'),
     swarmMoreBtn: document.getElementById('swarmMoreBtn'),
     swarmMorePanel: document.getElementById('swarmMorePanel'),
+    avatarStyleToggle: document.getElementById('avatarStyleToggle'),
     dashboardTopbar: document.getElementById('dashboardTopbar'),
     swarmTopEdge: document.getElementById('swarmTopEdge'),
     swarmLeftEdge: document.getElementById('swarmLeftEdge'),
@@ -2756,6 +2757,41 @@
     }
   }
 
+  function syncAvatarStylePreference() {
+    const isInitials = state.avatarStyle === 'initials';
+    const hasSprites = Boolean(typeof window !== 'undefined' && window.ORCH_MASCOT?.sheets && window.ORCH_MASCOT?.crops);
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.setAttribute?.('data-avatar-style', isInitials ? 'initials' : 'mascot');
+      document.documentElement.classList?.toggle?.('has-mascot', hasSprites);
+    }
+    const buttons = el.avatarStyleToggle?.querySelectorAll?.('[data-avatar-style]') || [];
+    for (const btn of buttons) {
+      const val = btn.getAttribute('data-avatar-style');
+      const active = (isInitials ? 'initials' : 'mascot') === val;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  function setAvatarStyle(style) {
+    state.avatarStyle = style === 'initials' ? 'initials' : 'mascot';
+    try {
+      localStorage.setItem(AVATAR_STYLE_KEY, state.avatarStyle);
+    } catch {
+      // ignore storage errors
+    }
+    syncAvatarStylePreference();
+    if (state.loadState === 'ready') {
+      renderAll();
+    } else {
+      renderOverview();
+      renderWorkers();
+      renderBoardFeed();
+      renderRelationshipTab();
+    }
+    renderRunSidebar();
+  }
+
   function renderSwarmDisplayPreference() {
     const auto = Boolean(swarmAutoChrome());
     el.dashboardShell.classList.toggle('is-topbar-pinned', auto && state.swarmTopbarPinned);
@@ -2766,6 +2802,7 @@
     setPinButtonState(el.swarmPinSidebarBtn, state.swarmSidebarPinned, auto);
     setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, auto);
     setPinButtonState(el.swarmPinRightBtn, state.swarmInspectorPinned, auto);
+    syncAvatarStylePreference();
   }
 
   function syncSwarmDisplay() {
@@ -3189,7 +3226,7 @@
     const metadata = `
         <div class="run-sidebar-meta">
           ${withSession && r.session_seq ? `<span class="mono tabular">#${escapeHtml(r.session_seq)}</span>` : ''}
-          ${withSession && r.mode ? `<span class="chip-tag ${getModeTone(r.mode)}">${escapeHtml(MODE_BADGES[r.mode])}</span>` : ''}
+          ${withSession && r.mode ? `<span class="chip-tag ${getModeTone(r.mode)}">${r.mode === 'swarm' ? '<span class="mascot-mini-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span>' : ''}${escapeHtml(MODE_BADGES[r.mode])}</span>` : ''}
           <span class="chip-tag ${getRunStatusTone(status)}">${escapeHtml(labelRunStatus(status))}</span>
           ${runModelHtml}
           <span class="mono tabular">${escapeHtml(updated || shortId(r.id))}</span>
@@ -4267,6 +4304,7 @@
     } catch {
       state.avatarStyle = 'mascot';
     }
+    syncAvatarStylePreference();
   }
 
   function isMascotEnabled() {
@@ -4309,7 +4347,13 @@
     if (!existing || existing !== styleEl) {
       (document.head || document.documentElement)?.appendChild?.(styleEl);
     }
+    document.documentElement?.classList?.add?.('has-mascot');
     mascotStylesInjected = true;
+  }
+
+  function renderMascotEmptyState(message, extraClass = '') {
+    const cls = extraClass ? `empty-state empty-mascot ${extraClass}` : 'empty-state empty-mascot';
+    return `<div class="${cls}">${renderSwarmAvatar('coordinator', 'coordinator', 'full2', 'waiting')}<p class="empty-mascot-text">${escapeHtml(message)}</p></div>`;
   }
 
   function swarmAvatarTone(name) {
@@ -4519,7 +4563,10 @@
 
     if (swarm) {
       const handle = normalizeHandle(w.name);
-      const summaryLine = latest ? messageSummary(latest) : (w.current_task || '尚未记录工作内容');
+      const taskLine = String(w.current_task || '').trim();
+      const latestSummary = latest ? messageSummary(latest) : '';
+      const summaryLine = latestSummary || taskLine || '尚未记录工作内容';
+      const showTaskThirdLine = Boolean(taskLine && latestSummary && taskLine !== latestSummary);
       const endedOrRetired = isRunEnded() || status === 'stopped' || status === 'killed';
       const showHeartbeat = (!isRunEnded() && (status === 'working' || status === 'waiting')) || stalled;
       const hasHostObs = Boolean(hostObservation(w));
@@ -4552,7 +4599,7 @@
             class="member-row ${isSelected ? 'selected' : ''}"
             data-worker-id="${escapeHtml(w.id)}"
           >
-            ${renderSwarmAvatar(handle, role, 'md')}
+            ${renderSwarmAvatar(handle, role, 'md', mascotStateOf(w))}
             <div class="ag-member-body">
               <div class="ag-member-top">
                 <div class="ag-member-id-wrap">
@@ -4568,9 +4615,10 @@
                 </div>
               </div>
               <p class="ag-member-summary">${escapeHtml(summaryLine)}</p>
+              ${showTaskThirdLine ? `<p class="ag-member-task" title="${escapeHtml(taskLine)}"><span class="ag-member-task-k">当前任务</span>${escapeHtml(taskLine)}</p>` : ''}
             </div>
           </button>
-          ${extraBits.length || latest ? `<div class="ag-member-extra" style="padding:0 14px 8px 65px;">
+          ${extraBits.length || latest ? `<div class="ag-member-extra">
             ${extraBits.join('<span aria-hidden="true">·</span>')}
             ${latest ? `<button type="button" class="ag-member-seq-btn" data-open-seq="${escapeHtml(latest.seq)}">查看 #${escapeHtml(latest.seq)}</button>` : ''}
           </div>` : ''}
@@ -4650,10 +4698,12 @@
       compact: true,
     }) : '';
     const summary = latest ? messageSummary(latest) : (state.taskPacket?.goal || run.trigger_prompt || '主协调者负责编排、验收门禁与集成收尾。');
+    const goalLine = String(state.taskPacket?.goal || '').trim();
+    const showCoordTask = Boolean(latest && goalLine && goalLine !== summary);
     return `
       <div class="member-list-item" role="listitem">
         <div class="member-row" style="cursor:default;">
-          ${renderSwarmAvatar('coordinator', 'coordinator', 'md')}
+          ${renderSwarmAvatar('coordinator', 'coordinator', 'md', mascotStateOf('coordinator'))}
           <div class="ag-member-body">
             <div class="ag-member-top">
               <div class="ag-member-id-wrap">
@@ -4666,6 +4716,7 @@
               </div>
             </div>
             <p class="ag-member-summary">${escapeHtml(summary)}</p>
+            ${showCoordTask ? `<p class="ag-member-task" title="${escapeHtml(goalLine)}"><span class="ag-member-task-k">核心目标</span>${escapeHtml(goalLine)}</p>` : ''}
           </div>
         </div>
       </div>
@@ -4692,7 +4743,7 @@
     `;
 
     if (allWorkers.length === 0 && !swarm) {
-      el.workersList.innerHTML = '<div class="empty-state">当前运行任务尚未注册成员。</div>' + renderSessionSubagentsSection();
+      el.workersList.innerHTML = renderMascotEmptyState('当前运行任务尚未注册成员。') + renderSessionSubagentsSection();
       if (focused) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'members').focus();
       return;
     }
@@ -4718,12 +4769,30 @@
       const showCoord = !query || 'coordinator 协调者 主协调者'.includes(query) ||
         String(resolveRunModels(state.run).liveModel || resolveRunModels(state.run).primaryModel || '').toLowerCase().includes(query);
       const coordRow = showCoord ? renderSwarmCoordinatorMemberRow() : '';
+      if (coordRow) {
+        blocks.push(`<div class="member-list-card ag-coord-pin-card" role="list">${coordRow}</div>`);
+      }
       if (isRunEnded() && activeWorkers.length > 0) {
-        if (coordRow) blocks.push(`<div class="member-list-card" role="list">${coordRow}</div>`);
         blocks.push(renderLeftoverMembersBlock(activeWorkers));
       } else {
-        const topRows = coordRow + activeWorkers.map(renderMemberRow).join('');
-        if (topRows) blocks.push(`<div class="member-list-card" role="list">${topRows}</div>`);
+        const workingWorkers = activeWorkers.filter((w) => String(w.status || '').toLowerCase() === 'working');
+        const waitingWorkers = activeWorkers.filter((w) => String(w.status || '').toLowerCase() === 'waiting');
+        if (workingWorkers.length > 0) {
+          blocks.push(`
+            <div class="member-group-block ag-member-group">
+              <div class="member-group-label ag-member-group-label tabular">活跃中 ${workingWorkers.length}</div>
+              <div class="member-list-card" role="list">${workingWorkers.map(renderMemberRow).join('')}</div>
+            </div>
+          `);
+        }
+        if (waitingWorkers.length > 0) {
+          blocks.push(`
+            <div class="member-group-block ag-member-group">
+              <div class="member-group-label ag-member-group-label tabular">待命 ${waitingWorkers.length}</div>
+              <div class="member-list-card" role="list">${waitingWorkers.map(renderMemberRow).join('')}</div>
+            </div>
+          `);
+        }
       }
       if (retiredWorkers.length > 0) {
         blocks.push(`
@@ -4738,8 +4807,8 @@
       if (unknownWorkers.length > 0) {
         blocks.push(`<div class="member-group-block"><div class="member-group-label">其他 / 未记录状态</div><div class="member-list-card" role="list">${unknownWorkers.map(renderMemberRow).join('')}</div></div>`);
       }
-      if (!blocks.length) {
-        blocks.push(`<div class="empty-state">${query ? '没有匹配当前关键词的成员。' : '当前运行任务尚未注册成员。'}</div>`);
+      if (!blocks.length || (workers.length === 0 && !query)) {
+        blocks.push(renderMascotEmptyState(query ? '没有匹配当前关键词的成员。' : '当前运行任务尚未注册成员。'));
       }
       if (state.sessionSubagents.length > 0) blocks.push(renderSessionSubagentsSection());
     } else {
@@ -4750,7 +4819,7 @@
             ${
               activeWorkers.length > 0
                 ? activeWorkers.map(renderMemberRow).join('')
-                : '<div class="empty-state">当前无正在执行或待命的活跃成员。</div>'
+                : renderMascotEmptyState('当前无正在执行或待命的活跃成员。')
             }
           </div>
         </div>
@@ -5859,10 +5928,10 @@
     if (filtered.length === 0) {
       el.boardFeed.innerHTML =
         state.messages.length === 0
-          ? turns.map(renderTurn).join('') + '<div class="empty-state empty-board">暂无消息，等待运行任务产生协作动态...</div>'
+          ? turns.map(renderTurn).join('') + renderMascotEmptyState('暂无消息，等待运行任务产生协作动态...', 'empty-board')
           : (hiddenWorkflowCount > 0 && hiddenWorkflowCount === state.messages.length
-            ? '<div class="empty-state empty-board">当前已加载消息均为 @workflow 系统日志，点击右上角筛选按钮可勾选「显示系统日志」。</div>'
-            : `<div class="empty-state empty-board">${swarm ? '已加载消息中' : ''}没有匹配当前频道、@提及或关键词筛选条件的消息。</div>`);
+            ? renderMascotEmptyState('当前已加载消息均为 @workflow 系统日志，点击右上角筛选按钮可勾选「显示系统日志」。', 'empty-board')
+            : renderMascotEmptyState(`${swarm ? '已加载消息中' : ''}没有匹配当前频道、@提及或关键词筛选条件的消息。`, 'empty-board'));
       if (focused) el.boardSearchInput.focus({ preventScroll: true });
       renderBoardNewCount();
       return;
@@ -5909,11 +5978,12 @@
           const highlighted = (senderHandle.toLowerCase() === 'coordinator' && mentions.length > 0) || expanded;
           return `${dividers}
             <article class="feed-row ag-msg-row ${rowClass} ${highlighted ? 'is-highlighted' : ''}" data-seq="${escapeHtml(msg.seq)}">
-              ${renderSwarmAvatar(senderHandle, role, 'sm')}
+              ${renderSwarmAvatar(senderHandle, role, 'md')}
               <div class="ag-msg-main">
                 <div class="ag-msg-head">
                   <div class="ag-msg-identity">
                     <span class="ag-msg-sender">@${escapeHtml(senderHandle)}</span>
+                    <span class="ag-msg-role-tag">${escapeHtml(labelRole(role))}</span>
                     ${mentions.length > 0
                       ? `<span class="ag-msg-arrow" aria-hidden="true">→</span>
                          <span class="ag-msg-recipients">${mentions.map((m) => `@${escapeHtml(m)}`).join(' ')}</span>`
@@ -5937,7 +6007,7 @@
           <article class="feed-row ${rowClass}" data-seq="${escapeHtml(msg.seq)}">
             <div class="feed-row-head">
               <div class="feed-row-identity">
-                ${renderRoleBadge(role, false)}
+                ${renderSwarmAvatar(senderHandle, role, 'md')}
                 <div class="feed-meta-line">
                   <span class="feed-sender">@${escapeHtml(senderHandle)}</span>
                   <span class="feed-role-name">${escapeHtml(labelRole(role))}</span>
@@ -6857,6 +6927,15 @@
         ].filter(Boolean).join(' | ');
         const compact = swarm && model.nodes.length <= 12;
 
+        const nodeState = model.historical ? null : mascotStateOf(node.worker || node.id);
+        const nodeDotColor = nodeState === 'working'
+          ? '#22c55e'
+          : nodeState === 'stalled'
+            ? '#f59e0b'
+            : nodeState === 'waiting'
+              ? '#60a5fa'
+              : null;
+
         if (compact) {
           const isCoord = node.role === 'coordinator' || node.id === 'coordinator';
           const tone = swarmAvatarTone(node.id);
@@ -6866,6 +6945,13 @@
           const pillStroke = isSelected ? 'var(--text-primary)' : (node.stalled ? 'var(--ag-amber)' : 'var(--border-strong)');
           const pillDash = isSelected ? '' : 'stroke-dasharray="3 3"';
           const modelY = box.y < height * 0.42 ? (box.y - box.h / 2 - 8) : (box.y + box.h / 2 + 13);
+          const spriteSvg = mascotSvgImage(mascotVariant(node.id, node.role), 'head', (Number(x) + 7).toFixed(1), (box.y - 12).toFixed(1), 24, nodeState);
+          const statusDotSvg = nodeDotColor
+            ? `<circle cx="${(Number(x) + 29).toFixed(1)}" cy="${(box.y - 9).toFixed(1)}" r="3.5" fill="${nodeDotColor}" stroke="var(--bg-card)" stroke-width="1.4"></circle>`
+            : '';
+          const avatarSvg = spriteSvg
+            ? `<g style="opacity:${dimmed ? '0.42' : '1'}">${spriteSvg}${statusDotSvg}</g>`
+            : `<g style="opacity:${dimmed ? '0.42' : '1'}"><circle cx="${(Number(x) + 19).toFixed(1)}" cy="${box.y.toFixed(1)}" r="10" fill="${dotFill}"></circle><text x="${(Number(x) + 19).toFixed(1)}" y="${(box.y + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${dotInk}">${escapeHtml(initTxt)}</text>${statusDotSvg}</g>`;
           return `
             <g class="graph-node" data-node-id="${escapeHtml(node.id)}" data-default-stroke="${escapeHtml(pillStroke)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLabel)}" aria-pressed="${state.graphSelectedNode === node.id ? 'true' : 'false'}">
               <title>${escapeHtml(titleTip)}</title>
@@ -6881,13 +6967,22 @@
                 stroke-width="${isSelected ? '1.8' : '1.2'}"
                 ${pillDash}
               ></rect>
-              <circle style="opacity:${dimmed ? '0.42' : '1'}" cx="${(Number(x) + 19).toFixed(1)}" cy="${box.y.toFixed(1)}" r="10" fill="${dotFill}"></circle>
-              <text x="${(Number(x) + 19).toFixed(1)}" y="${(box.y + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${dotInk}">${escapeHtml(initTxt)}</text>
-              <text x="${(Number(x) + 35).toFixed(1)}" y="${(box.y + 4).toFixed(1)}" text-anchor="start" font-size="12" font-weight="600" fill="var(--text-primary)">${escapeHtml(truncatedTitle)}</text>
+              ${avatarSvg}
+              <text x="${(Number(x) + 36).toFixed(1)}" y="${(box.y + 4).toFixed(1)}" text-anchor="start" font-size="12" font-weight="600" fill="var(--text-primary)">${escapeHtml(truncatedTitle)}</text>
               ${!model.historical && modelLine ? `<text x="${box.x.toFixed(1)}" y="${modelY.toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)" stroke="var(--bg-canvas)" stroke-width="3" paint-order="stroke" class="mono">${escapeHtml(truncModel)}</text>` : ''}
             </g>
           `;
         }
+
+        const cardSpriteSvg = mascotSvgImage(mascotVariant(node.id, node.role), 'head', (Number(x) + 8).toFixed(1), (box.y - 12).toFixed(1), 24, nodeState);
+        const cardDotSvg = cardSpriteSvg && nodeDotColor
+          ? `<circle cx="${(Number(x) + 30).toFixed(1)}" cy="${(box.y - 9).toFixed(1)}" r="3.5" fill="${nodeDotColor}" stroke="var(--bg-card)" stroke-width="1.4"></circle>`
+          : '';
+        const textX = cardSpriteSvg ? (Number(x) + 38).toFixed(1) : box.x.toFixed(1);
+        const textAnchor = cardSpriteSvg ? 'start' : 'middle';
+        const cardTitle = cardSpriteSvg && truncatedTitle.length > 12 ? `${truncatedTitle.slice(0, 11)}…` : truncatedTitle;
+        const cardSub = cardSpriteSvg ? truncateVisual(compactSubText, 18) : displaySubText;
+        const cardModel = cardSpriteSvg && truncModel.length > 15 ? `${truncModel.slice(0, 14)}…` : truncModel;
 
         return `
           <g class="graph-node" data-node-id="${escapeHtml(node.id)}" data-default-stroke="${escapeHtml(strokeColor)}" tabindex="0" role="button" aria-label="${escapeHtml(ariaLabel)}" aria-pressed="${state.graphSelectedNode === node.id ? 'true' : 'false'}">
@@ -6903,9 +6998,10 @@
               stroke="${isSelected ? 'var(--primary)' : strokeColor}"
               stroke-width="${isSelected ? '2.2' : '1.5'}"
             ></rect>
-            <text x="${box.x.toFixed(1)}" y="${(box.y - 11).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--text-primary)" class="${node.id === 'coordinator' ? '' : 'mono'}">${escapeHtml(truncatedTitle)}</text>
-            <text x="${box.x.toFixed(1)}" y="${(box.y + 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--text-muted)">${escapeHtml(displaySubText)}</text>
-            ${model.historical ? '' : `<text x="${box.x.toFixed(1)}" y="${(box.y + 20).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="${modelLine ? 'var(--link)' : 'var(--text-muted)'}" class="mono">${escapeHtml(truncModel || '模型未观测')}</text>`}
+            ${cardSpriteSvg ? `<g style="opacity:${dimmed ? '0.42' : '1'}">${cardSpriteSvg}${cardDotSvg}</g>` : ''}
+            <text x="${textX}" y="${(box.y - 11).toFixed(1)}" text-anchor="${textAnchor}" font-size="11.5" font-weight="600" fill="var(--text-primary)" class="${node.id === 'coordinator' ? '' : 'mono'}">${escapeHtml(cardTitle)}</text>
+            <text x="${textX}" y="${(box.y + 5).toFixed(1)}" text-anchor="${textAnchor}" font-size="10" fill="var(--text-muted)">${escapeHtml(cardSub)}</text>
+            ${model.historical ? '' : `<text x="${textX}" y="${(box.y + 20).toFixed(1)}" text-anchor="${textAnchor}" font-size="9.5" fill="${modelLine ? 'var(--link)' : 'var(--text-muted)'}" class="mono">${escapeHtml(cardModel || '模型未观测')}</text>`}
           </g>
         `;
       })
@@ -7734,17 +7830,30 @@ ${situation}
       ? `${state.workers.length} 名成员 · ${labelRunStatus(state.run?.status)}`
       : `${done}/${business.length} 步已完成`;
 
+    const isReplaying = state.graphStep !== null;
+    const coordState = isReplaying ? (coordHot ? 'working' : null) : mascotStateOf('coordinator');
+    const coordSprite = mascotSvgImage('coordinator', 'full', -26, -58, 52, coordState);
+    const coordVisual = coordSprite
+      ? `${coordSprite}${coordState === 'working' ? '<circle cx="22" cy="-52" r="4" fill="#22c55e" stroke="var(--bg-card)" stroke-width="1.4"></circle>' : ''}`
+      : `<rect x="-15" y="-42" width="30" height="30" rx="8" fill="#18181b"></rect>
+         <polygon points="0,-36 7,-32 7,-22 0,-18 -7,-22 -7,-32" fill="none" stroke="#f59e0b" stroke-width="1.6"></polygon>
+         <circle cx="0" cy="-27" r="2.2" fill="#f59e0b"></circle>`;
+
     const centerHex = `
       <g class="ag-hex-group" data-hive-center tabindex="0" role="button" aria-label="Coordinator ${escapeHtml(centerSub)}">
         <polygon class="ag-hex-poly" points="${hexPolygonPoints(0, 0, R)}" fill="${coordFill}" stroke="${coordStroke}" stroke-width="${coordHot ? '2.2' : '1.6'}"></polygon>
-        <rect x="-15" y="-42" width="30" height="30" rx="8" fill="#18181b"></rect>
-        <polygon points="0,-36 7,-32 7,-22 0,-18 -7,-22 -7,-32" fill="none" stroke="#f59e0b" stroke-width="1.6"></polygon>
-        <circle cx="0" cy="-27" r="2.2" fill="#f59e0b"></circle>
-        <text x="0" y="10" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text-primary)">协调者 · Coordinator</text>
-        <text x="0" y="27" text-anchor="middle" font-size="11" fill="var(--text-muted)">${escapeHtml(centerSub)}</text>
-        ${coordModelTxt ? `<text x="0" y="44" text-anchor="middle" font-size="9.5" fill="var(--text-muted)" class="mono">${escapeHtml(coordModelTxt.length > 20 ? coordModelTxt.slice(0, 19) + '…' : coordModelTxt)}</text>` : ''}
+        ${coordVisual}
+        <text x="0" y="13" text-anchor="middle" font-size="12.5" font-weight="700" fill="var(--text-primary)">协调者 · Coordinator</text>
+        <text x="0" y="29" text-anchor="middle" font-size="11" fill="var(--text-muted)">${escapeHtml(centerSub)}</text>
+        ${coordModelTxt ? `<text x="0" y="45" text-anchor="middle" font-size="9.5" fill="var(--text-muted)" class="mono">${escapeHtml(coordModelTxt.length > 20 ? coordModelTxt.slice(0, 19) + '…' : coordModelTxt)}</text>` : ''}
       </g>
     `;
+
+    const hiveWorkerMap = new Map();
+    for (const w of state.workers) {
+      const key = normalizeHandle(w?.name || '').toLowerCase();
+      if (key && !hiveWorkerMap.has(key)) hiveWorkerMap.set(key, w);
+    }
 
     const hexesSvg = positioned.map(({ item, cx, cy }) => {
       if (useWorkerCells) {
@@ -7761,15 +7870,21 @@ ${situation}
         const init = (handle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || '?').toUpperCase();
         const modelTxt = formatModelText(w.model, w.reasoning_effort);
         const shortM = modelTxt.length > 18 ? `${modelTxt.slice(0, 17)}…` : modelTxt;
+        const actorState = isReplaying ? (isHot ? 'working' : null) : mascotStateOf(w);
+        const spriteSvg = mascotSvgImage(mascotVariant(handle, w.role), 'head', (cx - 18).toFixed(1), (cy - 4).toFixed(1), 36, actorState);
+        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : null;
+        const workerVisual = spriteSvg
+          ? `${spriteSvg}${dotColor ? `<circle cx="${(cx + 15).toFixed(1)}" cy="${(cy - 1).toFixed(1)}" r="3.6" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.3"></circle>` : ''}`
+          : `<circle cx="${cx.toFixed(1)}" cy="${(cy + 15).toFixed(1)}" r="14" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
+             <text x="${cx.toFixed(1)}" y="${(cy + 19).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>`;
         return `
           <g class="ag-hex-group" data-worker-id="${escapeHtml(w.id)}" tabindex="0" role="button" aria-label="@${escapeHtml(handle)} ${escapeHtml(roleLabel)} ${escapeHtml(statusLabel)}">
             <title>@${escapeHtml(handle)} · ${escapeHtml(roleLabel)} · ${escapeHtml(statusLabel)}${modelTxt ? ` · ${escapeHtml(modelTxt)}` : ''}</title>
             <polygon class="ag-hex-poly" points="${hexPolygonPoints(cx, cy, R)}" fill="${fill}" stroke="${stroke}" stroke-width="${isHot ? '2.2' : '1.6'}"></polygon>
             <text x="${cx.toFixed(1)}" y="${(cy - 34).toFixed(1)}" text-anchor="middle" font-size="12" font-weight="650" fill="var(--text-primary)">${escapeHtml(handle.length > 14 ? handle.slice(0, 13) + '…' : handle)}</text>
             <text x="${cx.toFixed(1)}" y="${(cy - 17).toFixed(1)}" text-anchor="middle" font-size="10.5" fill="var(--text-muted)">${escapeHtml(roleLabel)} · ${escapeHtml(statusLabel)}</text>
-            <circle cx="${cx.toFixed(1)}" cy="${(cy + 15).toFixed(1)}" r="14" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
-            <text x="${cx.toFixed(1)}" y="${(cy + 19).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>
-            ${shortM ? `<text x="${cx.toFixed(1)}" y="${(cy + 43).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--text-muted)" class="mono">${escapeHtml(shortM)}</text>` : ''}
+            ${workerVisual}
+            ${shortM ? `<text x="${cx.toFixed(1)}" y="${(cy + 45).toFixed(1)}" text-anchor="middle" font-size="9" fill="var(--text-muted)" class="mono">${escapeHtml(shortM)}</text>` : ''}
           </g>
         `;
       }
@@ -7778,9 +7893,26 @@ ${situation}
       const shortName = step.kind === 'integration' ? '最终集成' : step.step_key;
       const lines = wrapSvgLabel(shortName, 16, 2);
       const people = [];
-      if (step.owner && step.kind !== 'integration') people.push(normalizeHandle(step.owner));
-      if (step.verifier && !people.includes(normalizeHandle(step.verifier))) people.push(normalizeHandle(step.verifier));
-      const isHot = people.some((p) => activeActors.has(p.toLowerCase()));
+      const addPerson = (raw) => {
+        const h = normalizeHandle(raw || '');
+        if (!h || people.some((p) => p.toLowerCase() === h.toLowerCase())) return;
+        people.push(h);
+      };
+      if (step.owner && (step.kind !== 'integration' || normalizeHandle(step.owner).toLowerCase() !== 'coordinator')) {
+        addPerson(step.owner);
+      }
+      if (step.verifier) addPerson(step.verifier);
+      for (const extra of [...(Array.isArray(step.participants) ? step.participants : []), ...(Array.isArray(step.collaborators) ? step.collaborators : []), ...(Array.isArray(step.reviewers) ? step.reviewers : [])]) {
+        addPerson(extra);
+      }
+      if (people.length < 3) {
+        for (const w of state.workers) {
+          if (people.length >= 3) break;
+          if (w.step_id && String(w.step_id) === String(step.id)) addPerson(w.name);
+        }
+      }
+      const shownPeople = people.slice(0, 3);
+      const isHot = shownPeople.some((p) => activeActors.has(p.toLowerCase()));
       const isSelected = String(state.swarmHiveSelectedId) === String(step.id);
       const isDone = step.state === 'done';
       const isWarn = tone === 'tint-warning';
@@ -7790,17 +7922,31 @@ ${situation}
       const totalC = Math.max(1, criteria.length || 1);
       const ratioText = isDone ? `${totalC}/${totalC}` : label;
 
-      const peopleSvg = people.slice(0, 2).map((handle, idx) => {
-        const offsetX = people.length === 1 ? 0 : (idx === 0 ? -26 : 26);
-        const px = cx + offsetX;
-        const py = cy + 20;
+      const peopleLayout = shownPeople.length === 1
+        ? { offsets: [0], sz: 32, maxName: 10 }
+        : shownPeople.length === 2
+          ? { offsets: [-28, 28], sz: 28, maxName: 9 }
+          : { offsets: [-40, 0, 40], sz: 24, maxName: 7 };
+
+      const peopleSvg = shownPeople.map((handle, idx) => {
+        const px = cx + (peopleLayout.offsets[idx] || 0);
+        const py = cy + 18;
+        const sz = peopleLayout.sz;
+        const matchedW = hiveWorkerMap.get(handle.toLowerCase()) || null;
+        const actorRole = matchedW?.role || (handle.toLowerCase() === 'coordinator' ? 'coordinator' : 'unknown');
+        const actorState = isReplaying ? (activeActors.has(handle.toLowerCase()) ? 'working' : null) : mascotStateOf(matchedW || handle);
+        const spriteSvg = mascotSvgImage(mascotVariant(handle, actorRole), 'head', (px - sz / 2).toFixed(1), (py - sz / 2).toFixed(1), sz, actorState);
+        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : null;
         const t = swarmAvatarTone(handle);
         const init = (handle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || '?').toUpperCase();
-        const shortH = handle.length > 10 ? `${handle.slice(0, 9)}…` : handle;
+        const shortH = handle.length > peopleLayout.maxName ? `${handle.slice(0, peopleLayout.maxName - 1)}…` : handle;
+        const avatarMarkup = spriteSvg
+          ? `${spriteSvg}${dotColor ? `<circle cx="${(px + sz / 2 - 2).toFixed(1)}" cy="${(py - sz / 2 + 2).toFixed(1)}" r="3.2" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.2"></circle>` : ''}`
+          : `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="13" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
+             <text x="${px.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>`;
         return `
-          <circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="13" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
-          <text x="${px.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>
-          <text x="${px.toFixed(1)}" y="${(py + 25).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${escapeHtml(shortH)}</text>
+          ${avatarMarkup}
+          <text x="${px.toFixed(1)}" y="${(py + sz / 2 + 12).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${escapeHtml(shortH)}</text>
         `;
       }).join('');
 
@@ -9214,6 +9360,12 @@ ${situation}
     }, true);
     el.themeToggleBtn.addEventListener('click', () => {
       applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    });
+
+    el.avatarStyleToggle?.addEventListener('click', (evt) => {
+      const btn = evt.target?.closest?.('[data-avatar-style]');
+      if (!btn) return;
+      setAvatarStyle(btn.getAttribute('data-avatar-style'));
     });
 
     el.toggleInspectorBtn.addEventListener('click', () => {
