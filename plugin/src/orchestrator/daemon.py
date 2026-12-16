@@ -1139,6 +1139,10 @@ def create_app(
         del request
         return _serve_web_file("app.js", "application/javascript; charset=utf-8")
 
+    async def web_mascot_sprites_js(request: Request) -> Response:
+        del request
+        return _serve_web_file("mascot-sprites.js", "application/javascript; charset=utf-8")
+
     # ------------------------------------------------------------------
     # Health & RPC Bridge
     # ------------------------------------------------------------------
@@ -2332,6 +2336,7 @@ def create_app(
         Route("/swarm", web_index, methods=["GET"]),
         Route("/styles.css", web_styles, methods=["GET"]),
         Route("/app.js", web_app_js, methods=["GET"]),
+        Route("/mascot-sprites.js", web_mascot_sprites_js, methods=["GET"]),
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/tools", api_tools, methods=["GET"]),
         Route("/api/rpc", api_rpc, methods=["POST"]),
