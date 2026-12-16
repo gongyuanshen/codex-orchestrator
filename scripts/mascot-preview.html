@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dragon Mascot Sprite Preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #e2e8f0;
+      color: #0f172a;
+      line-height: 1.4;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding: 12px 16px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .meta {
+      font-size: 12px;
+      color: #475569;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .dual {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    .panel {
+      border-radius: 12px;
+      padding: 16px;
+      border: 1px solid transparent;
+    }
+    .panel.light {
+      background: #f8fafc;
+      color: #0f172a;
+      border-color: #cbd5e1;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --muted: #64748b;
+      --tile-bg: #eef2f6;
+    }
+    .panel.dark {
+      background: #18181b;
+      color: #f4f4f5;
+      border-color: #27272a;
+      --surface: #27272a;
+      --border: #3f3f46;
+      --muted: #a1a1aa;
+      --tile-bg: #2e2e34;
+    }
+    .panel h2 {
+      margin: 0 0 12px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .section-title {
+      margin: 14px 0 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 4px;
+    }
+    .sprite {
+      display: inline-block;
+      background-repeat: no-repeat;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      flex: none;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      margin-bottom: 6px;
+    }
+    .label {
+      width: 88px;
+      flex: none;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--muted);
+    }
+    .sizes-bar {
+      display: flex;
+      align-items: flex-end;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .size-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .tile-lg {
+      position: relative;
+      width: 56px;
+      height: 56px;
+      border-radius: 12px;
+      background: var(--tile-bg);
+      border: 1px solid var(--border);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .tile-xl {
+      position: relative;
+      width: 72px;
+      height: 72px;
+      border-radius: 14px;
+      background-color: #18181b;
+      background-image:
+        radial-gradient(circle at 25% 25%, rgba(255, 255, 255, 0.08) 1px, transparent 1px),
+        radial-gradient(circle at 75% 75%, rgba(255, 255, 255, 0.06) 1px, transparent 1px);
+      background-size: 12px 12px;
+      border: 1px solid #3f3f46;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .status-dot {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: #22c55e;
+      border: 2px solid var(--surface);
+    }
+    .frames-bar {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .frame-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    /* Animated state demos using pure CSS steps() */
+    .states-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .state-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 6px 8px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      text-align: center;
+    }
+    .state-name {
+      font-size: 11px;
+      font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+    .avatar-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 4px;
+      border-radius: 12px;
+    }
+    .overlay-badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      width: 18px;
+      height: 18px;
+      background-repeat: no-repeat;
+      background-size: contain;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      pointer-events: none;
+    }
+
+    /* Head (3 frames: 0=idle, 1=blink, 2=talk) */
+    @keyframes mascot-head-talk {
+      0%, 100% { background-position-x: 0%; }
+      50% { background-position-x: 100%; }
+    }
+    @keyframes mascot-head-blink {
+      0%, 93%, 100% { background-position-x: 0%; }
+      94%, 99% { background-position-x: 50%; }
+    }
+    /* Full (6 frames: 0=idle, 1=blink, 2..5=work1..work4 -> positions 0%,20%,40%,60%,80%,100%) */
+    @keyframes mascot-full-work {
+      0% { background-position-x: 40%; }
+      25% { background-position-x: 60%; }
+      50% { background-position-x: 80%; }
+      75% { background-position-x: 100%; }
+    }
+    @keyframes mascot-full-blink {
+      0%, 93%, 100% { background-position-x: 0%; }
+      94%, 99% { background-position-x: 20%; }
+    }
+    @keyframes mascot-z-float {
+      0%, 100% { transform: translate(0, 0); opacity: 0.9; }
+      50% { transform: translate(2px, -3px); opacity: 1; }
+    }
+    @keyframes mascot-alert-pulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.12); }
+    }
+
+    .anim-working .sp-head {
+      animation: mascot-head-talk 0.5s step-end infinite;
+    }
+    .anim-working .sp-full {
+      animation: mascot-full-work 0.6s step-end infinite;
+    }
+    .anim-waiting {
+      filter: saturate(0.8);
+    }
+    .anim-waiting .sp-head {
+      animation: mascot-head-blink 4s step-end infinite;
+    }
+    .anim-waiting .sp-full {
+      animation: mascot-full-blink 4s step-end infinite;
+    }
+    .anim-waiting .overlay-z {
+      animation: mascot-z-float 1.8s steps(4, end) infinite;
+    }
+    .anim-stalled {
+      box-shadow: 0 0 0 2px #f59e0b;
+    }
+    .anim-stalled .overlay-alert {
+      animation: mascot-alert-pulse 1s steps(2, end) infinite;
+    }
+    .anim-stopped {
+      filter: grayscale(1) opacity(0.5);
+    }
+
+    .overlays-row {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .sp-head, .sp-full, .overlay-z, .overlay-alert {
+        animation: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Dragon Mascot Pixel Sprites · Light / Dark Dual Preview</h1>
+    <div class="meta" id="meta">Loading window.ORCH_MASCOT...</div>
+  </header>
+
+  <div class="dual" id="dualRoot"></div>
+
+  <script src="../plugin/src/orchestrator/web/mascot-sprites.js"></script>
+  <script>
+    (function () {
+      const M = window.ORCH_MASCOT;
+      const metaEl = document.getElementById('meta');
+      if (!M) {
+        metaEl.textContent = 'ERROR: window.ORCH_MASCOT failed to load.';
+        return;
+      }
+
+      const headSize = M.crops.head.size;
+      const headFrames = M.crops.head.frames;
+      const fullSize = M.crops.full.size;
+      const fullFrames = M.crops.full.frames;
+      const variants = Object.keys(M.sheets);
+
+      metaEl.textContent =
+        `v${M.version} | head: ${headSize}px × ${headFrames.length} [${headFrames.join(',')}] | ` +
+        `full: ${fullSize}px × ${fullFrames.length} [${fullFrames.join(',')}] | ` +
+        `variants: ${variants.length} | overlays: ${Object.keys(M.overlays).join(',')}`;
+
+      // Inject sprite sheets once into <style> (same pattern as production app.js)
+      const rules = [];
+      for (const v of variants) {
+        const s = M.sheets[v];
+        rules.push(`.sp-head[data-mv="${v}"] { background-image: url("${s.head}"); background-size: ${headFrames.length * 100}% 100%; }`);
+        rules.push(`.sp-full[data-mv="${v}"] { background-image: url("${s.full}"); background-size: ${fullFrames.length * 100}% 100%; }`);
+      }
+      rules.push(`.overlay-z { background-image: url("${M.overlays.z}"); }`);
+      rules.push(`.overlay-alert { background-image: url("${M.overlays.alert}"); }`);
+      const styleEl = document.createElement('style');
+      styleEl.id = 'preview-sheets';
+      styleEl.textContent = rules.join('\n');
+      document.head.appendChild(styleEl);
+
+      function spEl(variant, crop, px, frameIdx) {
+        const count = crop === 'head' ? headFrames.length : fullFrames.length;
+        const pct = count > 1 ? (frameIdx / (count - 1)) * 100 : 0;
+        const el = document.createElement('span');
+        el.className = `sprite sp-${crop}`;
+        el.dataset.mv = variant;
+        el.style.width = `${px}px`;
+        el.style.height = `${px}px`;
+        el.style.backgroundPosition = `${pct}% 0`;
+        return el;
+      }
+
+      function buildPanel(theme) {
+        const panel = document.createElement('section');
+        panel.className = `panel ${theme}`;
+
+        const h2 = document.createElement('h2');
+        h2.textContent = theme === 'light' ? 'Light Theme (#f8fafc)' : 'Dark Theme (#18181b)';
+        panel.appendChild(h2);
+
+        // 1. Animated states demo (CSS steps)
+        const tStates = document.createElement('div');
+        tStates.className = 'section-title';
+        tStates.textContent = '1. CSS steps() State Animations (working / waiting / stalled / stopped / done)';
+        panel.appendChild(tStates);
+
+        const sGrid = document.createElement('div');
+        sGrid.className = 'states-grid';
+        const stateDefs = [
+          { state: 'working', mv: 'coordinator', dot: true },
+          { state: 'waiting', mv: 'worker-0', overlay: 'z' },
+          { state: 'stalled', mv: 'worker-3', overlay: 'alert' },
+          { state: 'stopped', mv: 'worker-2' },
+          { state: 'done', mv: 'worker-1' },
+        ];
+        for (const def of stateDefs) {
+          const card = document.createElement('div');
+          card.className = 'state-card';
+
+          const hWrap = document.createElement('div');
+          hWrap.className = `avatar-wrap anim-${def.state}`;
+          hWrap.appendChild(spEl(def.mv, 'head', 48, 0));
+          if (def.dot) {
+            const dot = document.createElement('span');
+            dot.className = 'status-dot';
+            hWrap.appendChild(dot);
+          }
+          if (def.overlay) {
+            const ov = document.createElement('span');
+            ov.className = `overlay-badge overlay-${def.overlay}`;
+            hWrap.appendChild(ov);
+          }
+          card.appendChild(hWrap);
+
+          const fWrap = document.createElement('div');
+          fWrap.className = `avatar-wrap anim-${def.state}`;
+          fWrap.appendChild(spEl(def.mv, 'full', fullSize, 0));
+          card.appendChild(fWrap);
+
+          const lbl = document.createElement('div');
+          lbl.className = 'state-name';
+          lbl.textContent = def.state;
+          card.appendChild(lbl);
+          sGrid.appendChild(card);
+        }
+        panel.appendChild(sGrid);
+
+        // Overlays inspection strip
+        const ovRow = document.createElement('div');
+        ovRow.className = 'overlays-row';
+        ovRow.innerHTML = '<span>Overlays:</span>';
+        for (const key of ['z', 'alert']) {
+          for (const sz of [12, 24, 36]) {
+            const box = document.createElement('span');
+            box.style.display = 'inline-flex';
+            box.style.alignItems = 'center';
+            box.style.gap = '4px';
+            const img = document.createElement('span');
+            img.className = `sprite overlay-${key}`;
+            img.style.width = `${sz}px`;
+            img.style.height = `${sz}px`;
+            img.style.backgroundSize = 'contain';
+            box.appendChild(img);
+            const cap = document.createElement('span');
+            cap.textContent = `${key}@${sz}`;
+            box.appendChild(cap);
+            ovRow.appendChild(box);
+          }
+        }
+        panel.appendChild(ovRow);
+
+        // 2. All 7 variants x all sizes (24 / 48 / 56 / 72 / full)
+        const tSizes = document.createElement('div');
+        tSizes.className = 'section-title';
+        tSizes.textContent = `2. All 7 Variants × Sizes (24 / 48 / 56 lg / 72 xl / full ${fullSize}px)`;
+        panel.appendChild(tSizes);
+
+        for (const v of variants) {
+          const row = document.createElement('div');
+          row.className = 'row';
+          const lbl = document.createElement('div');
+          lbl.className = 'label';
+          lbl.textContent = v;
+          row.appendChild(lbl);
+
+          const bar = document.createElement('div');
+          bar.className = 'sizes-bar';
+
+          // 24px (xs/sm)
+          const b24 = document.createElement('div');
+          b24.className = 'size-box';
+          b24.appendChild(spEl(v, 'head', 24, 0));
+          b24.appendChild(document.createTextNode('24'));
+          bar.appendChild(b24);
+
+          // 48px (md)
+          const b48 = document.createElement('div');
+          b48.className = 'size-box';
+          b48.appendChild(spEl(v, 'head', 48, 0));
+          b48.appendChild(document.createTextNode('48'));
+          bar.appendChild(b48);
+
+          // 56px tile (lg)
+          const b56 = document.createElement('div');
+          b56.className = 'size-box';
+          const tileLg = document.createElement('span');
+          tileLg.className = 'tile-lg';
+          tileLg.appendChild(spEl(v, 'head', 48, 0));
+          const dot = document.createElement('span');
+          dot.className = 'status-dot';
+          tileLg.appendChild(dot);
+          b56.appendChild(tileLg);
+          b56.appendChild(document.createTextNode('56 lg'));
+          bar.appendChild(b56);
+
+          // 72px hex tile (xl)
+          const b72 = document.createElement('div');
+          b72.className = 'size-box';
+          const tileXl = document.createElement('span');
+          tileXl.className = 'tile-xl';
+          tileXl.appendChild(spEl(v, 'head', 72, 0));
+          b72.appendChild(tileXl);
+          b72.appendChild(document.createTextNode('72 xl'));
+          bar.appendChild(b72);
+
+          // full (90px)
+          const bFull = document.createElement('div');
+          bFull.className = 'size-box';
+          bFull.appendChild(spEl(v, 'full', fullSize, 0));
+          bFull.appendChild(document.createTextNode(`full ${fullSize}`));
+          bar.appendChild(bFull);
+
+          row.appendChild(bar);
+          panel.appendChild(row);
+        }
+
+        // 3. All 7 variants x all frames (head & full)
+        const tFrames = document.createElement('div');
+        tFrames.className = 'section-title';
+        tFrames.textContent = '3. All 7 Variants × All Frames (head: idle/blink/talk · full: idle/blink/work1-4)';
+        panel.appendChild(tFrames);
+
+        for (const v of variants) {
+          const row = document.createElement('div');
+          row.className = 'row';
+          const lbl = document.createElement('div');
+          lbl.className = 'label';
+          lbl.textContent = v;
+          row.appendChild(lbl);
+
+          const bar = document.createElement('div');
+          bar.className = 'frames-bar';
+
+          headFrames.forEach((fname, i) => {
+            const cell = document.createElement('div');
+            cell.className = 'frame-cell';
+            cell.appendChild(spEl(v, 'head', 48, i));
+            cell.appendChild(document.createTextNode(`h:${fname}`));
+            bar.appendChild(cell);
+          });
+
+          fullFrames.forEach((fname, i) => {
+            const cell = document.createElement('div');
+            cell.className = 'frame-cell';
+            cell.appendChild(spEl(v, 'full', fullSize, i));
+            cell.appendChild(document.createTextNode(fname));
+            bar.appendChild(cell);
+          });
+
+          row.appendChild(bar);
+          panel.appendChild(row);
+        }
+
+        return panel;
+      }
+
+      const root = document.getElementById('dualRoot');
+      root.appendChild(buildPanel('light'));
+      root.appendChild(buildPanel('dark'));
+    })();
+  </script>
+</body>
+</html>

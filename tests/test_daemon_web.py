@@ -200,6 +200,11 @@ def test_static_web_assets_and_health(
     assert js.status_code == 200
     assert "javascript" in js.headers["content-type"]
 
+    mascot_js = client.get("/mascot-sprites.js")
+    assert mascot_js.status_code == 200
+    assert "javascript" in mascot_js.headers["content-type"]
+    assert "ORCH_MASCOT" in mascot_js.text
+
     tools_resp = client.get("/api/tools")
     assert tools_resp.status_code == 200
     tools = tools_resp.json()["tools"]
