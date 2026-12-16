@@ -440,8 +440,8 @@ def test_sse_run_update_to_ended_rerenders_workers_graph_and_inspector(mode):
       assert.ok(el.workersList.innerHTML.includes('残留：执行中（待核实）'));
       assert.ok(!el.workersList.innerHTML.includes('登记：执行中'));
       assert.ok(el.inspectorBody.innerHTML.includes('data-action="mark-ended-stopped"'));
-      const endedStopBtn=el.inspectorBody.innerHTML.match(/<button[^>]*data-action="status-stopped"[^>]*>/)?.[0]||'';
-      assert.ok(endedStopBtn.includes('disabled'), endedStopBtn);
+      assert.ok(!el.inspectorBody.innerHTML.includes('data-action="status-stopped"'));
+      assert.ok(!el.inspectorBody.innerHTML.includes('data-action="status-killed"'));
       assert.ok(el.graphCanvasHost.innerHTML.includes('aria-label="@live 开发实现 · 残留：执行中（待核实）"'));
       assert.ok(el.graphDetailBar.innerHTML.includes('残留：执行中（待核实）'));
       assert.ok(el.graphCanvasHost.innerHTML.includes('<title>@live | 开发实现 · 残留：执行中（待核实）'));

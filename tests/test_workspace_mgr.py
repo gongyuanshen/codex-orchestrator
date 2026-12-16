@@ -994,3 +994,796 @@ def test_git_cleanup_with_non_object_legacy_manifest(tmp_path: Path, backend: st
             assert db.get_workspace(ws["id"])["status"] == "merged"
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# Diff archive tests (B1, B2, B3, pre-cleanup fallback, discard marker)
+# ---------------------------------------------------------------------------
+
+
+def _setup_gated_mgr(
+    tmp_path: Path,
+    project_root: Path,
+    port_range: tuple[int, int] = (18841, 18860),
+) -> tuple[Database, WorkspaceManager, str]:
+    settings = Settings(data_dir=tmp_path / "data", port_range=port_range)
+    db = Database.from_settings(settings)
+    run = db.create_run(
+        mode="swarm",
+        title="gated archive test run",
+        project_root=project_root,
+    )
+    db.connect().execute("UPDATE runs SET workflow_version=2 WHERE id=?", (run["id"],))
+    return db, WorkspaceManager(db, settings), run["id"]
+
+
+def _approve_gated_candidate(
+    tmp_path: Path,
+    db: Database,
+    run_id: str,
+    ws: dict,
+    owned_files: list[str],
+):
+    from orchestrator.workflow import WorkflowService
+
+    db.save_task_packet(
+        run_id,
+        title="Archive gate test",
+        goal="verify merge diff archive",
+        file_ownership={ws["worker_name"]: owned_files},
+        acceptance_criteria=["diff archive persisted"],
+    )
+    db.upsert_worker(run_id, ws["worker_name"], role="coder", agent_id="/root/test-writer")
+    db.upsert_worker(run_id, "verifier", role="verifier", agent_id="/root/test-verifier")
+    service = WorkflowService(db)
+    step = service.step_save(run_id, "main", ws["worker_name"], "verifier", workspace_id=ws["id"])
+    for action in ("dispatch", "accept", "submit"):
+        step = service.step_advance(step["id"], action, step["revision"])
+    artifact = service.capture(step["id"], "candidate")
+    evidence = tmp_path / "archive-gate-evidence.txt"
+    evidence.write_text("Synthetic unit test evidence for archive gate verification.", encoding="utf-8")
+    service.record(
+        step["id"],
+        artifact["id"],
+        "verifier",
+        "PASS",
+        [{"criterion": "diff archive persisted", "status": "PASS"}],
+        [str(evidence)],
+        "candidate",
+    )
+    return service, service.get_step(step["id"]), evidence
+
+
+def _pass_integrated_gate(service, step: dict, evidence: Path) -> None:
+    artifact = service.capture(step["id"], "integrated")
+    service.record(
+        step["id"],
+        artifact["id"],
+        "verifier",
+        "PASS",
+        [{"criterion": "diff archive persisted", "status": "PASS"}],
+        [str(evidence)],
+        "integrated",
+    )
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_b1_snapshot_merge_and_cleanup_preserves_diff_archive_and_light_list_isolation(
+    tmp_path: Path, gated: bool
+) -> None:
+    proj = tmp_path / "snap_proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("line1 = 'v1'\nline2 = 'keep'\n", encoding="utf-8")
+    (proj / "remove.txt").write_text("old1\nold2\n", encoding="utf-8")
+
+    setup = _setup_gated_mgr if gated else _setup_mgr
+    db, mgr, run_id = setup(tmp_path, proj)
+    try:
+        ws = mgr.workspace_create(run_id, "snap-writer", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+
+        # Modify app.py (+2, -1), add added.py (+3, -0), delete remove.txt (+0, -2)
+        (ws_path / "app.py").write_text(
+            "line1 = 'v2'\nline1b = 'extra'\nline2 = 'keep'\n",
+            encoding="utf-8",
+        )
+        (ws_path / "added.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+        (ws_path / "remove.txt").unlink()
+
+        service = step = evidence = None
+        if gated:
+            service, step, evidence = _approve_gated_candidate(
+                tmp_path, db, run_id, ws, ["app.py", "added.py", "remove.txt"]
+            )
+
+        merge_res = mgr.workspace_merge(ws["id"])
+        assert merge_res["merged"] is True
+        assert (proj / "app.py").read_text(encoding="utf-8") == "line1 = 'v2'\nline1b = 'extra'\nline2 = 'keep'\n"
+        assert (proj / "added.py").read_text(encoding="utf-8") == "a = 1\nb = 2\nc = 3\n"
+        assert not (proj / "remove.txt").exists()
+
+        # Archive must be persisted during merge BEFORE target advance wiped diff visibility.
+        ws_merged = db.get_workspace(ws["id"])
+        assert ws_merged is not None
+        merged_archive = ws_merged["snapshot_manifest"]["diff_archive"]
+        assert merged_archive["source"] == "merge"
+        merged_captured_at = merged_archive["captured_at"]
+
+        if gated:
+            _pass_integrated_gate(service, step, evidence)
+
+        clean_res = mgr.workspace_cleanup(ws["id"])
+        assert clean_res["cleaned"] is True
+        assert not ws_path.exists()
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["status"] == "cleaned"
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["version"] == 1
+        assert archive["source"] == "merge"
+        assert archive["captured_at"] == merged_captured_at
+        assert isinstance(archive["captured_at"], (int, float)) and archive["captured_at"] > 0
+        assert archive["mode"] == "snapshot"
+        assert archive["base_commit"] is None
+        assert archive["merged_commit"] is None
+        assert archive["merged_target_commit"] is None
+        assert archive["commits_ahead"] == 0
+        assert archive["total_files"] == 3
+        assert sorted(archive["file_statuses"], key=lambda item: item["path"]) == [
+            {"path": "added.py", "status": "A"},
+            {"path": "app.py", "status": "M"},
+            {"path": "remove.txt", "status": "D"},
+        ]
+        assert archive["file_statuses_truncated"] is False
+        assert archive["added_lines"] == 5
+        assert archive["deleted_lines"] == 3
+        assert archive["truncated"] is False
+        assert archive["diff"]
+        assert "+line1 = 'v2'" in archive["diff"]
+        assert "-line1 = 'v1'" in archive["diff"]
+        assert "+a = 1" in archive["diff"]
+        assert "-old1" in archive["diff"]
+        assert archive["diff_bytes"] == len(archive["diff"].encode("utf-8"))
+        assert not archive.get("capture_error")
+
+        # Query isolation: light workspace listing MUST drop both files and diff_archive.
+        light_rows = db.list_workspaces(run_id=run_id, include_files=False)
+        assert len(light_rows) == 1
+        assert "diff_archive" not in light_rows[0]["snapshot_manifest"]
+        assert "files" not in light_rows[0]["snapshot_manifest"]
+
+        # Full workspace reads preserve diff_archive even after cleanup and DB reopen.
+        full_rows = db.list_workspaces(run_id=run_id, include_files=True)
+        assert len(full_rows) == 1
+        assert full_rows[0]["snapshot_manifest"]["diff_archive"] == archive
+
+        settings = db.settings
+        db.close()
+        db = Database.from_settings(settings)
+        reopened = db.get_workspace(ws["id"])
+        assert reopened is not None
+        assert reopened["status"] == "cleaned"
+        assert reopened["snapshot_manifest"]["diff_archive"] == archive
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("gated", "strategy"),
+    [
+        (True, "merge"),
+        (True, "cherry-pick"),
+        (False, "merge"),
+        (False, "cherry-pick"),
+    ],
+)
+def test_b2_git_clone_merge_and_cleanup_preserves_diff_archive(
+    tmp_path: Path, gated: bool, strategy: str
+) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    base_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    setup = _setup_gated_mgr if gated else _setup_mgr
+    db, mgr, run_id = setup(tmp_path, repo)
+    try:
+        ws = mgr.workspace_create(run_id, "git-writer", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+
+        # Commit 1: modify app.py (+1, -1) and add feature.py (+3, -0)
+        (ws_path / "app.py").write_text("line1 = 'updated'\nline2 = 'unchanged'\n", encoding="utf-8")
+        (ws_path / "feature.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+        _git(ws_path, "add", ".")
+        _git(ws_path, "commit", "-m", "commit 1: update app and add feature")
+
+        # Commit 2: append to feature.py (+1, -0) and delete README.md (+0, -1)
+        (ws_path / "feature.py").write_text("x = 1\ny = 2\nz = 3\nw = 4\n", encoding="utf-8")
+        (ws_path / "README.md").unlink()
+        _git(ws_path, "add", "-A")
+        _git(ws_path, "commit", "-m", "commit 2: extend feature and drop readme")
+        source_commit = _git(ws_path, "rev-parse", "HEAD").stdout.strip()
+
+        # Advance main with a non-conflicting file so target_commit != source_commit.
+        (repo / "main_only.txt").write_text("main advance\n", encoding="utf-8")
+        _git(repo, "add", "main_only.txt")
+        _git(repo, "commit", "-m", "main non-conflicting advance")
+
+        service = step = evidence = None
+        if gated:
+            service, step, evidence = _approve_gated_candidate(
+                tmp_path, db, run_id, ws, ["app.py", "feature.py", "README.md"]
+            )
+
+        merge_res = mgr.workspace_merge(ws["id"], strategy=strategy)
+        assert merge_res["merged"] is True
+        target_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert target_commit != source_commit
+
+        if gated:
+            _pass_integrated_gate(service, step, evidence)
+
+        clean_res = mgr.workspace_cleanup(ws["id"])
+        assert clean_res["cleaned"] is True
+        assert not ws_path.exists()
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["status"] == "cleaned"
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["version"] == 1
+        assert archive["source"] == "merge"
+        assert isinstance(archive["captured_at"], (int, float)) and archive["captured_at"] > 0
+        assert archive["mode"] == "git_clone"
+        assert archive["base_commit"] == base_commit
+        assert archive["merged_commit"] == source_commit
+        assert archive["merged_target_commit"] == target_commit
+        assert archive["commits_ahead"] == 2
+        assert archive["total_files"] == 3
+        assert sorted(archive["file_statuses"], key=lambda item: item["path"]) == [
+            {"path": "README.md", "status": "D"},
+            {"path": "app.py", "status": "M"},
+            {"path": "feature.py", "status": "A"},
+        ]
+        assert archive["file_statuses_truncated"] is False
+        assert archive["added_lines"] == 5
+        assert archive["deleted_lines"] == 2
+        assert archive["truncated"] is False
+        assert archive["diff"]
+        assert "+line1 = 'updated'" in archive["diff"]
+        assert "+w = 4" in archive["diff"]
+        assert "-# Demo" in archive["diff"]
+        assert "main_only.txt" not in archive["diff"]
+        assert archive["diff_bytes"] == len(archive["diff"].encode("utf-8"))
+        assert not archive.get("capture_error")
+
+        # Light list must not leak diff_archive.
+        light_rows = db.list_workspaces(run_id=run_id, include_files=False)
+        assert len(light_rows) == 1
+        assert "diff_archive" not in light_rows[0]["snapshot_manifest"]
+    finally:
+        db.close()
+
+
+def test_b2_git_worktree_merge_preserves_existing_manifest_keys_with_diff_archive(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    db, mgr, run_id = _setup_mgr(tmp_path, repo)
+    try:
+        ws = mgr.workspace_create(run_id, "wt-archive", git_backend="worktree")
+        ws_path = Path(ws["path"])
+        (ws_path / "wt_note.txt").write_text("worktree line\n", encoding="utf-8")
+        _git(ws_path, "add", "wt_note.txt")
+        _git(ws_path, "commit", "-m", "add wt_note")
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+        ws_merged = db.get_workspace(ws["id"])
+        assert ws_merged is not None
+        assert ws_merged["snapshot_manifest"]["git_backend"] == "worktree"
+        assert ws_merged["snapshot_manifest"]["diff_archive"]["total_files"] == 1
+
+        assert mgr.workspace_cleanup(ws["id"])["cleaned"] is True
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["snapshot_manifest"]["git_backend"] == "worktree"
+        assert ws_cleaned["snapshot_manifest"]["diff_archive"]["source"] == "merge"
+        assert "+worktree line" in ws_cleaned["snapshot_manifest"]["diff_archive"]["diff"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "git_clone"])
+def test_b3_diff_archive_truncates_utf8_on_newline_boundary_with_full_line_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    cap_bytes = 280
+    monkeypatch.setenv("TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES", str(cap_bytes))
+
+    if mode == "git_clone":
+        root = _init_git_repo(tmp_path / "repo")
+    else:
+        root = tmp_path / "proj"
+        root.mkdir()
+        (root / "app.py").write_text("line1 = 'base'\nline2 = 'unchanged'\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, root)
+    try:
+        ws = mgr.workspace_create(run_id, f"trunc-{mode}", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+
+        # Modify app.py (+2, -2) and add big_utf8.txt (+30, -0) -> full counts: +32 / -2
+        (ws_path / "app.py").write_text("line1 = 'changed'\nline2 = 'changed'\n", encoding="utf-8")
+        big_lines = [f"第{i:02d}行：中文多字节测试截断边界-payload-{i:02d}\n" for i in range(30)]
+        (ws_path / "big_utf8.txt").write_text("".join(big_lines), encoding="utf-8")
+        if mode == "git_clone":
+            _git(ws_path, "add", ".")
+            _git(ws_path, "commit", "-m", "add large utf8 diff")
+
+        merge_res = mgr.workspace_merge(ws["id"])
+        assert merge_res["merged"] is True
+
+        ws_merged = db.get_workspace(ws["id"])
+        assert ws_merged is not None
+        archive = ws_merged["snapshot_manifest"]["diff_archive"]
+
+        assert archive["truncated"] is True
+        encoded = archive["diff"].encode("utf-8")
+        assert 0 < len(encoded) <= cap_bytes
+        assert archive["diff_bytes"] == len(encoded)
+        assert archive["diff"].endswith("\n")
+        assert "\ufffd" not in archive["diff"]
+        # Counts MUST reflect the full pre-truncation diff, not the truncated prefix.
+        assert archive["added_lines"] == 32
+        assert archive["deleted_lines"] == 2
+        assert archive["total_files"] == 2
+        assert len(archive["file_statuses"]) == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "git_clone"])
+def test_b3_diff_archive_max_bytes_zero_omits_diff_body_but_preserves_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    monkeypatch.setenv("TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES", "0")
+
+    if mode == "git_clone":
+        root = _init_git_repo(tmp_path / "repo")
+    else:
+        root = tmp_path / "proj"
+        root.mkdir()
+        (root / "app.py").write_text("line1 = 'base'\nline2 = 'unchanged'\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, root)
+    try:
+        ws = mgr.workspace_create(run_id, f"zero-{mode}", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+
+        (ws_path / "app.py").write_text("line1 = 'new'\nline1b = 'added'\nline2 = 'unchanged'\n", encoding="utf-8")
+        (ws_path / "extra.py").write_text("e1 = 1\ne2 = 2\ne3 = 3\n", encoding="utf-8")
+        if mode == "git_clone":
+            _git(ws_path, "add", ".")
+            _git(ws_path, "commit", "-m", "changes with zero cap")
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+        assert mgr.workspace_cleanup(ws["id"])["cleaned"] is True
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["diff"] == ""
+        assert archive["diff_bytes"] == 0
+        assert archive["truncated"] is True
+        assert archive["total_files"] == 2
+        assert sorted(archive["file_statuses"], key=lambda item: item["path"]) == [
+            {"path": "app.py", "status": "M"},
+            {"path": "extra.py", "status": "A"},
+        ]
+        assert archive["added_lines"] == 5
+        assert archive["deleted_lines"] == 1
+    finally:
+        db.close()
+
+
+def test_b3_diff_archive_caps_file_statuses_at_500_preserving_total_files(tmp_path: Path) -> None:
+    proj = tmp_path / "many_files"
+    proj.mkdir()
+    (proj / "seed.txt").write_text("seed\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, proj)
+    try:
+        ws = mgr.workspace_create(run_id, "bulk-writer", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        bulk_dir = ws_path / "bulk"
+        bulk_dir.mkdir()
+        total_created = 505
+        for idx in range(total_created):
+            (bulk_dir / f"f_{idx:03d}.txt").write_text(f"val={idx}\n", encoding="utf-8")
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+        assert mgr.workspace_cleanup(ws["id"])["cleaned"] is True
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["total_files"] == total_created
+        assert len(archive["file_statuses"]) == 500
+        assert archive["file_statuses_truncated"] is True
+        assert archive["added_lines"] == total_created
+        assert archive["deleted_lines"] == 0
+    finally:
+        db.close()
+
+
+def test_pre_cleanup_fallback_captures_missing_archive_before_deleting_dir(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path / "repo")
+    base_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    db, mgr, run_id = _setup_mgr(tmp_path, repo)
+    try:
+        ws = mgr.workspace_create(run_id, "precleanup-git", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        (ws_path / "app.py").write_text("line1 = 'fallback'\nline2 = 'unchanged'\n", encoding="utf-8")
+        (ws_path / "added.txt").write_text("hello fallback\n", encoding="utf-8")
+        _git(ws_path, "add", ".")
+        _git(ws_path, "commit", "-m", "pre-upgrade merged commit")
+        source_commit = _git(ws_path, "rev-parse", "HEAD").stdout.strip()
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+
+        # Simulate a pre-upgrade merged workspace whose snapshot_manifest lacks diff_archive.
+        merged_ws = db.get_workspace(ws["id"])
+        assert merged_ws is not None
+        stripped_manifest = {
+            k: v for k, v in (merged_ws["snapshot_manifest"] or {}).items() if k != "diff_archive"
+        }
+        db.update_workspace(ws["id"], snapshot_manifest=stripped_manifest)
+        assert "diff_archive" not in (db.get_workspace(ws["id"])["snapshot_manifest"] or {})
+        assert ws_path.is_dir()
+
+        clean_res = mgr.workspace_cleanup(ws["id"])
+        assert clean_res["cleaned"] is True
+        assert not ws_path.exists()
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["status"] == "cleaned"
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["version"] == 1
+        assert archive["source"] == "pre_cleanup"
+        assert archive["mode"] == "git_clone"
+        assert archive["base_commit"] == base_commit
+        assert archive["merged_commit"] == source_commit
+        assert archive["commits_ahead"] == 1
+        assert archive["total_files"] == 2
+        assert sorted(archive["file_statuses"], key=lambda item: item["path"]) == [
+            {"path": "added.txt", "status": "A"},
+            {"path": "app.py", "status": "M"},
+        ]
+        assert archive["added_lines"] == 2
+        assert archive["deleted_lines"] == 1
+        assert "+line1 = 'fallback'" in archive["diff"]
+        assert "+hello fallback" in archive["diff"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "git_clone"])
+def test_workspace_discard_writes_lightweight_discarded_clean_marker(
+    tmp_path: Path, mode: str
+) -> None:
+    if mode == "git_clone":
+        root = _init_git_repo(tmp_path / "repo")
+    else:
+        root = tmp_path / "proj"
+        root.mkdir()
+        (root / "app.py").write_text("line1 = 'clean'\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, root)
+    try:
+        ws = mgr.workspace_create(run_id, f"discard-{mode}", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        assert ws_path.is_dir()
+
+        db.update_run(run_id, status="failed")
+        res = mgr.workspace_discard(ws["id"], reason="cancelled before worker started")
+        assert res["discarded"] is True
+        assert res["status"] == "cleaned"
+        assert not ws_path.exists()
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["status"] == "cleaned"
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+
+        assert archive["version"] == 1
+        assert archive["source"] == "discarded_clean"
+        assert isinstance(archive["captured_at"], (int, float)) and archive["captured_at"] > 0
+        assert archive["mode"] == mode
+        assert archive["base_commit"] == ws["base_commit"]
+        assert archive["merged_commit"] is None
+        assert archive["merged_target_commit"] is None
+        assert archive["commits_ahead"] == 0
+        assert archive["total_files"] == 0
+        assert archive["file_statuses"] == []
+        assert archive["file_statuses_truncated"] is False
+        assert archive["added_lines"] == 0
+        assert archive["deleted_lines"] == 0
+        assert archive["diff"] == ""
+        assert archive["truncated"] is False
+        assert archive["diff_bytes"] == 0
+
+        # Light list must not include diff_archive either.
+        light_rows = db.list_workspaces(run_id=run_id, include_files=False)
+        assert len(light_rows) == 1
+        assert "diff_archive" not in light_rows[0]["snapshot_manifest"]
+    finally:
+        db.close()
+
+
+def test_b3_diff_archive_tiny_max_bytes_below_first_line_cuts_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES", "8")
+    proj = tmp_path / "tiny_cap"
+    proj.mkdir()
+    (proj / "app.py").write_text("old_line = 1\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, proj)
+    try:
+        ws = mgr.workspace_create(run_id, "tiny-cap", copy_env=False, dep_mode="none")
+        (Path(ws["path"]) / "app.py").write_text("new_line = 2\n", encoding="utf-8")
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+        archive = db.get_workspace(ws["id"])["snapshot_manifest"]["diff_archive"]
+
+        assert archive["truncated"] is True
+        assert archive["diff"] == ""
+        assert archive["diff_bytes"] == 0
+        assert archive["added_lines"] == 1
+        assert archive["deleted_lines"] == 1
+        assert archive["total_files"] == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_b3_fail_open_on_snapshot_merge_read_and_builder_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gated: bool
+) -> None:
+    from orchestrator import workspace_mgr
+
+    proj = tmp_path / "fail_open_snap"
+    proj.mkdir()
+    (proj / "app.py").write_text("v = 1\n", encoding="utf-8")
+
+    setup = _setup_gated_mgr if gated else _setup_mgr
+    db, mgr, run_id = setup(tmp_path, proj)
+    try:
+        ws = mgr.workspace_create(run_id, "snap-failopen", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        (ws_path / "app.py").write_text("v = 2\n", encoding="utf-8")
+        (ws_path / "added.txt").write_text("new file\n", encoding="utf-8")
+
+        service = step = evidence = None
+        if gated:
+            service, step, evidence = _approve_gated_candidate(
+                tmp_path, db, run_id, ws, ["app.py", "added.txt"]
+            )
+
+        def broken_reader(*args, **kwargs):
+            raise OSError("simulated snapshot read failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(workspace_mgr, "_read_text_lines_or_binary", broken_reader)
+            merge_res = mgr.workspace_merge(ws["id"])
+
+        # Merge MUST succeed and apply changes without rollback.
+        assert merge_res["merged"] is True
+        assert (proj / "app.py").read_text(encoding="utf-8") == "v = 2\n"
+        assert (proj / "added.txt").read_text(encoding="utf-8") == "new file\n"
+
+        ws_merged = db.get_workspace(ws["id"])
+        assert ws_merged is not None
+        assert ws_merged["status"] == "merged"
+        archive = ws_merged["snapshot_manifest"]["diff_archive"]
+        assert archive["version"] == 1
+        assert archive["source"] == "merge"
+        assert archive["mode"] == "snapshot"
+        assert archive["total_files"] == 2
+        assert "simulated snapshot read failure" in archive["capture_error"]
+
+        if gated:
+            _pass_integrated_gate(service, step, evidence)
+        assert mgr.workspace_cleanup(ws["id"])["cleaned"] is True
+        assert not ws_path.exists()
+        assert db.get_workspace(ws["id"])["snapshot_manifest"]["diff_archive"] == archive
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_b3_fail_open_on_git_merge_capture_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gated: bool
+) -> None:
+    from orchestrator import workspace_mgr
+
+    repo = _init_git_repo(tmp_path / "repo")
+    base_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    setup = _setup_gated_mgr if gated else _setup_mgr
+    db, mgr, run_id = setup(tmp_path, repo)
+    try:
+        ws = mgr.workspace_create(run_id, "git-failopen", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        (ws_path / "app.py").write_text("line1 = 'failopen'\nline2 = 'unchanged'\n", encoding="utf-8")
+        _git(ws_path, "add", ".")
+        _git(ws_path, "commit", "-m", "git fail-open commit")
+        source_commit = _git(ws_path, "rev-parse", "HEAD").stdout.strip()
+
+        service = step = evidence = None
+        if gated:
+            service, step, evidence = _approve_gated_candidate(tmp_path, db, run_id, ws, ["app.py"])
+
+        real_run_git = workspace_mgr._run_git
+
+        def failing_archive_git(repo_dir, *args, **kwargs):
+            if "diff" in args and ("--name-status" in args or "--no-color" in args):
+                raise WorkspaceGitError("simulated git archive diff failure")
+            return real_run_git(repo_dir, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(workspace_mgr, "_run_git", failing_archive_git)
+            merge_res = mgr.workspace_merge(ws["id"])
+
+        assert merge_res["merged"] is True
+        assert (repo / "app.py").read_text(encoding="utf-8") == "line1 = 'failopen'\nline2 = 'unchanged'\n"
+        target_commit = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        ws_merged = db.get_workspace(ws["id"])
+        assert ws_merged is not None
+        assert ws_merged["status"] == "merged"
+        archive = ws_merged["snapshot_manifest"]["diff_archive"]
+        assert archive["version"] == 1
+        assert archive["source"] == "merge"
+        assert archive["mode"] == "git_clone"
+        assert archive["base_commit"] == base_commit
+        assert archive["merged_commit"] == source_commit
+        assert archive["merged_target_commit"] == target_commit
+        assert "simulated git archive diff failure" in archive["capture_error"]
+
+        if gated:
+            _pass_integrated_gate(service, step, evidence)
+        assert mgr.workspace_cleanup(ws["id"])["cleaned"] is True
+        assert not ws_path.exists()
+        assert db.get_workspace(ws["id"])["snapshot_manifest"]["diff_archive"] == archive
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("mode", ["snapshot", "git_clone"])
+def test_b3_fail_open_on_pre_cleanup_fallback_capture_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from orchestrator import workspace_mgr
+
+    if mode == "git_clone":
+        root = _init_git_repo(tmp_path / "repo")
+    else:
+        root = tmp_path / "proj"
+        root.mkdir()
+        (root / "app.py").write_text("v = 1\n", encoding="utf-8")
+
+    db, mgr, run_id = _setup_mgr(tmp_path, root)
+    try:
+        ws = mgr.workspace_create(run_id, f"preclean-err-{mode}", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        (ws_path / "app.py").write_text("v = 2\n", encoding="utf-8")
+        if mode == "git_clone":
+            _git(ws_path, "add", ".")
+            _git(ws_path, "commit", "-m", "commit before pre-cleanup error")
+
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+
+        # Strip diff_archive so workspace_cleanup exercises the pre_cleanup fallback path.
+        merged_ws = db.get_workspace(ws["id"])
+        assert merged_ws is not None
+        stripped = {
+            k: v for k, v in (merged_ws["snapshot_manifest"] or {}).items() if k != "diff_archive"
+        }
+        db.update_workspace(ws["id"], snapshot_manifest=stripped)
+        assert ws_path.is_dir()
+
+        def broken_builder(*args, **kwargs):
+            raise RuntimeError("simulated pre-cleanup archive capture crash")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(workspace_mgr, "_build_diff_archive", broken_builder)
+            clean_res = mgr.workspace_cleanup(ws["id"])
+
+        # Cleanup MUST still succeed, remove the directory, and record capture_error.
+        assert clean_res["cleaned"] is True
+        assert clean_res["status"] == "cleaned"
+        assert not ws_path.exists()
+
+        ws_cleaned = db.get_workspace(ws["id"])
+        assert ws_cleaned is not None
+        assert ws_cleaned["status"] == "cleaned"
+        archive = ws_cleaned["snapshot_manifest"]["diff_archive"]
+        assert archive["version"] == 1
+        assert archive["source"] == "pre_cleanup"
+        assert archive["mode"] == mode
+        assert "simulated pre-cleanup archive capture crash" in archive["capture_error"]
+    finally:
+        db.close()
+
+
+def test_pre_cleanup_fallback_gc_and_snapshot_and_missing_dir_no_fabrication(tmp_path: Path) -> None:
+    # 1. Completed run GC cleanup captures missing pre_cleanup archive while dir exists.
+    repo = _init_git_repo(tmp_path / "repo")
+    db, mgr, run_id = _setup_mgr(tmp_path, repo)
+    try:
+        ws = mgr.workspace_create(run_id, "gc-preclean", copy_env=False, dep_mode="none")
+        ws_path = Path(ws["path"])
+        (ws_path / "gc_note.txt").write_text("gc fallback\n", encoding="utf-8")
+        _git(ws_path, "add", "gc_note.txt")
+        _git(ws_path, "commit", "-m", "gc commit")
+        assert mgr.workspace_merge(ws["id"])["merged"] is True
+
+        merged_ws = db.get_workspace(ws["id"])
+        assert merged_ws is not None
+        db.update_workspace(
+            ws["id"],
+            snapshot_manifest={
+                k: v for k, v in (merged_ws["snapshot_manifest"] or {}).items() if k != "diff_archive"
+            },
+        )
+        db.update_run(run_id, status="completed")
+
+        assert mgr.workspace_gc_cleanup(ws["id"])["cleaned"] is True
+        assert not ws_path.exists()
+        gc_archive = db.get_workspace(ws["id"])["snapshot_manifest"]["diff_archive"]
+        assert gc_archive["source"] == "pre_cleanup"
+        assert gc_archive["total_files"] == 1
+        assert "+gc fallback" in gc_archive["diff"]
+    finally:
+        db.close()
+
+    # 2. Snapshot pre_cleanup fallback works when dir still exists, and does NOT fabricate when dir is gone.
+    proj = tmp_path / "snap_preclean"
+    proj.mkdir()
+    (proj / "a.txt").write_text("a\n", encoding="utf-8")
+    db2, mgr2, run_id2 = _setup_mgr(tmp_path / "snap_case", proj)
+    try:
+        ws_present = mgr2.workspace_create(run_id2, "snap-present", copy_env=False, dep_mode="none")
+        (Path(ws_present["path"]) / "a.txt").write_text("b\n", encoding="utf-8")
+        assert mgr2.workspace_merge(ws_present["id"])["merged"] is True
+        m_present = db2.get_workspace(ws_present["id"])["snapshot_manifest"]
+        db2.update_workspace(
+            ws_present["id"],
+            snapshot_manifest={k: v for k, v in m_present.items() if k != "diff_archive"},
+        )
+        assert mgr2.workspace_cleanup(ws_present["id"])["cleaned"] is True
+        snap_archive = db2.get_workspace(ws_present["id"])["snapshot_manifest"]["diff_archive"]
+        assert snap_archive["version"] == 1
+        assert snap_archive["source"] == "pre_cleanup"
+        assert snap_archive["mode"] == "snapshot"
+
+        # If directory is already absent on disk before cleanup, never fabricate a fake archive.
+        ws_absent = mgr2.workspace_create(run_id2, "snap-absent", copy_env=False, dep_mode="none")
+        assert mgr2.workspace_merge(ws_absent["id"])["merged"] is True
+        m_absent = db2.get_workspace(ws_absent["id"])["snapshot_manifest"]
+        db2.update_workspace(
+            ws_absent["id"],
+            snapshot_manifest={k: v for k, v in m_absent.items() if k != "diff_archive"},
+        )
+        from orchestrator.workspace_mgr import _rmtree_safe
+
+        _rmtree_safe(Path(ws_absent["path"]))
+        assert not Path(ws_absent["path"]).exists()
+        db2.update_run(run_id2, status="completed")
+        assert mgr2.workspace_cleanup(ws_absent["id"])["cleaned"] is True
+        assert "diff_archive" not in (db2.get_workspace(ws_absent["id"])["snapshot_manifest"] or {})
+    finally:
+        db2.close()

@@ -38,7 +38,8 @@
         "TRI_ORCH_HOST_WAKE",
         "TRI_ORCH_STALE_BACKGROUND",
         "TRI_ORCH_STARTUP_COMPACT_SEC",
-        "TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS"
+        "TRI_ORCH_UPGRADE_BACKUP_RETENTION_DAYS",
+        "TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES"
       ],
       "startup_timeout_sec": 60,
       "tool_timeout_sec": 300

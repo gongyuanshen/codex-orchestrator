@@ -676,7 +676,7 @@ class WorkflowService:
                 ws_cols = (
                     "id, run_id, worker_name, mode, path, branch_name, base_commit, "
                     "CASE WHEN json_valid(snapshot_manifest_json) "
-                    "THEN json_remove(snapshot_manifest_json, '$.files') "
+                    "THEN json_remove(snapshot_manifest_json, '$.files', '$.diff_archive') "
                     "ELSE snapshot_manifest_json END AS snapshot_manifest_json, "
                     "assigned_port, status, created_at, updated_at"
                 )

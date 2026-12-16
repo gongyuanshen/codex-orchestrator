@@ -138,3 +138,22 @@ def test_codex_source_toggle_declares_accessible_default():
     assert 'data-run-source="all" aria-pressed="true">全部来源' in toggle
     assert 'data-run-source="desktop" aria-pressed="false">桌面端' in toggle
     assert 'data-run-source="cli" aria-pressed="false">CLI' in toggle
+
+
+def test_human_composer_markup_declares_two_mode_target_and_omits_custom_mention():
+    from pathlib import Path
+
+    html = (Path(__file__).resolve().parents[1] / "plugin/src/orchestrator/web/index.html").read_text(encoding="utf-8")
+    assert 'id="humanMentionCustom"' not in html
+    assert 'id="humanTargetGroup"' in html
+    assert 'role="radiogroup" aria-label="发送目标"' in html
+    assert 'id="humanTargetCoordinatorBtn"' in html
+    assert 'data-human-target="coordinator"' in html
+    assert 'id="humanTargetMemberBtn"' in html
+    assert 'data-human-target="member"' in html
+    assert 'id="humanMemberField" class="composer-field hidden"' in html
+    assert 'id="humanAdvancedToggleBtn"' in html
+    assert 'aria-controls="humanAdvancedChannelPanel"' in html
+    assert 'id="humanAdvancedChannelPanel" class="composer-adv-panel hidden"' in html
+    assert 'id="humanTargetHint"' in html
+    assert 'id="boardReadonlyNotice"' in html

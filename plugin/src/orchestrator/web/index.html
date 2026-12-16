@@ -40,7 +40,8 @@
       <a href="/boost" data-mode-link="boost" class="mode-choice mode-choice-boost">
         <div class="mode-choice-top">
           <span class="mode-choice-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <span class="mascot-mini-icon mascot-mini-24" data-mv="worker-3" data-mc="head"></span>
+            <svg class="mascot-fallback-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
             </svg>
           </span>
@@ -53,7 +54,8 @@
       <a href="/teamwork" data-mode-link="teamwork" class="mode-choice mode-choice-teamwork">
         <div class="mode-choice-top">
           <span class="mode-choice-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <span class="mascot-mini-icon mascot-mini-24" data-mv="worker-0" data-mc="head"></span>
+            <svg class="mascot-fallback-svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path>
               <circle cx="9" cy="7" r="4"></circle>
               <path d="M22 21v-2a4 4 0 0 0-3-3.87"></path>
@@ -129,8 +131,8 @@
         </a>
 
         <nav class="mode-nav mode-bar" aria-label="工作模式">
-          <a href="/boost" data-mode-link="boost" class="mode-seg" data-mode-key="boost">Boost <span>专注</span></a>
-          <a href="/teamwork" data-mode-link="teamwork" class="mode-seg" data-mode-key="teamwork">Teamwork <span>协作</span></a>
+          <a href="/boost" data-mode-link="boost" class="mode-seg" data-mode-key="boost"><span class="mascot-mini-icon" data-mv="worker-3" data-mc="head" aria-hidden="true"></span>Boost <span>专注</span></a>
+          <a href="/teamwork" data-mode-link="teamwork" class="mode-seg" data-mode-key="teamwork"><span class="mascot-mini-icon" data-mv="worker-0" data-mc="head" aria-hidden="true"></span>Teamwork <span>协作</span></a>
           <a href="/swarm" data-mode-link="swarm" class="mode-seg" data-mode-key="swarm"><span class="mascot-mini-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span>Swarm <span>并行</span></a>
         </nav>
 
@@ -435,6 +437,9 @@
           <div id="boardFeed" class="board-feed" role="log" aria-live="polite" aria-relevant="additions">
             <div class="empty-state empty-board">暂无消息，等待运行任务产生协作动态...</div>
           </div>
+          <div id="boardReadonlyNotice" class="board-readonly-notice hidden" role="status">
+            当前任务已结束，人工消息入口已关闭
+          </div>
         </section>
 
         <!-- TAB 2: 成员 -->
@@ -567,7 +572,7 @@
           </div>
         </section>
 
-        <details id="humanComposerDock" class="composer-dock"><summary>
+        <details id="humanComposerDock" class="composer-dock hidden" inert><summary>
           <span class="composer-summary-left"><span class="composer-dot" aria-hidden="true"></span>发送人工消息 <span class="muted-caption">向当前运行任务下发干预指令或补充说明</span></span>
           <button id="swarmPinBottomBtn" class="topbar-btn swarm-pin-btn hidden" type="button" aria-pressed="false" title="固定底部人工消息栏常驻显示">
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
@@ -580,7 +585,21 @@
 
             <div class="composer-footer">
               <div class="composer-controls">
-                <div class="composer-field">
+                <div id="humanTargetGroup" class="composer-target-group" role="radiogroup" aria-label="发送目标">
+                  <button id="humanTargetCoordinatorBtn" class="composer-target-btn active" type="button" role="radio" aria-checked="true" data-human-target="coordinator">发给协调者</button>
+                  <button id="humanTargetMemberBtn" class="composer-target-btn" type="button" role="radio" aria-checked="false" data-human-target="member">转达给指定成员</button>
+                </div>
+
+                <div id="humanMemberField" class="composer-field hidden">
+                  <label class="sr-only" for="humanMentionSelect">转达目标成员</label>
+                  <select id="humanMentionSelect" class="control-input control-sm composer-member-select" aria-label="转达目标成员">
+                    <option value="">暂无可转达的活跃绑定成员</option>
+                  </select>
+                </div>
+
+                <button id="humanAdvancedToggleBtn" class="composer-adv-toggle" type="button" aria-expanded="false" aria-controls="humanAdvancedChannelPanel" title="展开高级频道设置">高级</button>
+
+                <div id="humanAdvancedChannelPanel" class="composer-adv-panel hidden">
                   <label class="sr-only" for="humanChannelSelect">目标频道</label>
                   <select id="humanChannelSelect" class="control-input control-sm" aria-label="目标频道">
                     <option value="human">频道：人工</option>
@@ -588,14 +607,6 @@
                     <option value="__custom__">+ 自定义频道...</option>
                   </select>
                   <input id="humanChannelCustom" class="control-input control-sm hidden" type="text" placeholder="自定义频道名" aria-label="自定义频道名称">
-                </div>
-
-                <div class="composer-field">
-                  <label class="sr-only" for="humanMentionSelect">提醒成员</label>
-                  <select id="humanMentionSelect" class="control-input control-sm" aria-label="提醒成员">
-                    <option value="">@提醒：可选</option>
-                  </select>
-                  <input id="humanMentionCustom" class="control-input control-sm composer-tag-input" type="text" placeholder="自定义 @标签" aria-label="自定义 @提醒标签">
                 </div>
               </div>
 
@@ -606,6 +617,7 @@
                 </svg>
               </button>
             </div>
+            <p id="humanTargetHint" class="composer-target-hint" aria-live="polite">由协调者读取后统筹决策，不会直接发给单个子代理</p>
           </form>
         </details>
       </main>
@@ -632,7 +644,7 @@
 
         <div class="drawer-scroll" id="inspectorBody">
           <div class="empty-state">
-            在“成员”页签点击任意成员行，即可在右侧检查其隔离工作区、变更文件状态、代码差异与安全操作。
+            在“成员”页签点击任意成员行，即可在右侧检查其变更文件、分文件代码差异与工作区操作。
           </div>
         </div>
       </div>

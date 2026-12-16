@@ -491,6 +491,7 @@ def _workspace_from_row(
     if isinstance(manifest, dict):
         if not expand_files:
             manifest.pop("files", None)
+            manifest.pop("diff_archive", None)
         elif store is not None:
             manifest = store.expand("workspace", manifest)
     return {
@@ -2167,7 +2168,7 @@ class Database:
         "id, run_id, worker_name, path, branch_name, base_commit, merged_commit, "
         "merged_target_commit, mode, assigned_port, status, "
         "CASE WHEN json_valid(snapshot_manifest_json) "
-        "THEN json_remove(snapshot_manifest_json, '$.files') "
+        "THEN json_remove(snapshot_manifest_json, '$.files', '$.diff_archive') "
         "ELSE snapshot_manifest_json END AS snapshot_manifest_json, created_at, updated_at"
     )
 
@@ -2178,7 +2179,7 @@ class Database:
         status: str | None = None,
         include_files: bool = True,
     ) -> list[dict[str, Any]]:
-        """List workspaces; ``include_files=False`` drops snapshot_manifest['files'] in SQLite."""
+        """List workspaces; ``include_files=False`` drops snapshot_manifest['files'] and ['diff_archive'] in SQLite."""
         clauses: list[str] = []
         params: list[Any] = []
         if run_id is not None:

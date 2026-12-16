@@ -83,7 +83,7 @@ document.getElementById('exportMenu').classList.add('hidden');
 class EventSource {static CONNECTING=0;constructor(url){this.url=url;this.events={};streams.push(this)}addEventListener(n,f){this.events[n]=f}close(){this.closed=true}}
 const ctx={document,URLSearchParams,EventSource,console,Map,Set,Date,encodeURIComponent,setImmediate,requestAnimationFrame:(f)=>f(),setTimeout:()=>0,clearTimeout(){},setInterval:(f)=>{intervals.set(++nextInterval,f);return nextInterval},clearInterval:(id)=>intervals.delete(id),CSS:{escape:String},
  window:Object.assign(node(),{location:{search:process.argv[3]||'',pathname:process.argv[2]||'/swarm',replace(url){this.redirected=url}},history:{replaceState(_a,_b,url){ctx.window.location.pathname=url.split('?')[0];ctx.window.location.search=url.includes('?')?'?'+url.split('?')[1]:''}},matchMedia:()=>({matches:ctx.window.reducedMotion===true}),innerWidth:1200}),
- fetch:(url)=>new Promise((resolve,reject)=>requests.push({url,resolve:(data,status=200)=>resolve({ok:status>=200&&status<300,status,headers:{get:()=> 'application/json'},json:async()=>data}),reject}))};
+ fetch:(url,options)=>new Promise((resolve,reject)=>requests.push({url,options,resolve:(data,status=200)=>resolve({ok:status>=200&&status<300,status,headers:{get:()=> 'application/json'},json:async()=>data}),reject}))};
 vm.createContext(ctx);
 vm.runInContext(source.replace('  init();','  globalThis.runTest = (code) => eval(code);'),ctx);
 ctx.assert=assert;ctx.requests=requests;ctx.streams=streams;ctx.nodes=nodes;ctx.intervals=intervals;ctx.testNode=node;ctx.background=background;
@@ -208,13 +208,13 @@ def test_invalid_json_is_not_success():
 
 def test_old_human_receipt_cannot_clear_new_context_draft():
     run_dashboard(r'''(async()=>{
-      state.selectedRunId='A';state.run={id:'A'};state.loadState='ready';
+      state.selectedRunId='A';state.run={id:'A',status:'active'};state.loadState='ready';
       el.humanChannelSelect.value='human';el.humanMessageInput.value='old draft';
       const sent=handleHumanSubmit({preventDefault(){}});
       const next=selectRun('B');el.humanMessageInput.value='new draft';
       requests[0].resolve({message:{seq:7,run_id:'A',body_md:'old draft'}});await sent;
       assert.equal(state.messages.length,0);assert.equal(el.humanMessageInput.value,'new draft');assert.equal(el.humanSendBtn.disabled,true);
-      requests[1].resolve({run:{id:'B',project_id:'p',mode:'swarm'},workers:[],messages:[]});await next;
+      requests[1].resolve({run:{id:'B',project_id:'p',mode:'swarm',status:'active'},workers:[],messages:[]});await next;
       assert.equal(state.loadState,'ready');
     })()''')
 
@@ -277,7 +277,7 @@ def test_diff_is_unknown_until_requested_and_failure_is_visible():
 
 def test_successful_human_send_preserves_new_text_in_same_task():
     run_dashboard(r'''(async()=>{
-      state.run={id:'A'};state.selectedRunId='A';state.loadState='ready';el.humanMessageInput.value='sent';
+      state.run={id:'A',status:'active'};state.selectedRunId='A';state.loadState='ready';el.humanMessageInput.value='sent';
       const sent=handleHumanSubmit({preventDefault(){}});el.humanMessageInput.value='next draft';
       requests[0].resolve({message:{seq:1,body_md:'sent'}});await sent;
       assert.equal(el.humanMessageInput.value,'next draft');assert.equal(state.messages.length,1);
@@ -1321,6 +1321,9 @@ SWARM_CLOCK = r"""
     document.hasFocus=()=>hasFocus;
     document.hidden=false;
     globalThis.localStorage={getItem:key=>prefs.get(key)??null,setItem:(key,value)=>prefs.set(key,value)};
+    state.loadState='ready';
+    state.run={id:'r',project_id:'p',mode:'swarm',status:'active'};
+    state.selectedRunId='r';
     state.swarmDisplayMounted=true;
     bindSwarmEdgeDisplay();
     const fire=(target,type,data={})=>target.dispatchEvent({type,preventDefault(){},stopPropagation(){},...data});
@@ -1582,5 +1585,932 @@ def test_pinned_sidebar_and_inspector_clear_unpinned_floating_topbar():
     assert ".swarm-auto-chrome.is-topbar-open:not(.is-topbar-pinned).is-sidebar-pinned .context-sidebar" in css
     assert ".swarm-auto-chrome.is-topbar-open:not(.is-topbar-pinned).is-inspector-pinned .inspector-drawer" in css
     assert "padding-top: var(--swarm-topbar-h);" in css
+
+
+def test_f1_active_workspace_inspector_hierarchy_diff_focus_and_unbound():
+    run_dashboard(r'''(async()=>{
+      state.loadState='ready';
+      state.run={id:'r1',mode:'swarm',status:'active',title:'Active run'};
+      const boundWorker={
+        id:'w1',name:'coder',role:'coder',status:'working',agent_id:'nat-1',
+        workspace_id:'ws1',model:'gpt-5',reasoning_effort:'high',codex_thread_id:'th-1',
+        subagents:[{thread_id:'sub-1',agent_role:'explorer',edge_status:'working'}],
+      };
+      const unboundWorker={
+        id:'w2',name:'planner',role:'planner',status:'waiting',agent_id:null,
+        current_task:'Draft integration spec',model:'gpt-5',codex_thread_id:'th-2',
+        subagents:[{thread_id:'sub-2',agent_role:'explorer',edge_status:'completed'}],
+      };
+      const ws={
+        id:'ws1',mode:'git_clone',status:'active',branch_name:'worker/coder',
+        path:'/tmp/ws1',assigned_port:8787,base_commit:'abcdef1234567890',
+      };
+      const twoFileDiff=[
+        'diff --git a/src/a.py b/src/a.py',
+        '--- a/src/a.py',
+        '+++ b/src/a.py',
+        '@@ -1,2 +1,3 @@',
+        ' line1',
+        '-old_a',
+        '+new_a1',
+        '+new_a2',
+        'diff --git a/src/b.py b/src/b.py',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/src/b.py',
+        '@@ -0,0 +1,3 @@',
+        '+def b():',
+        '+    return 1',
+        '+',
+      ].join('\n');
+      state.workers=[boundWorker,unboundWorker];
+      state.workspaces=[ws];
+      state.selectedWorkerId='w1';
+      state.diffByWorkspace.set('ws1',{
+        archived:false,archive_missing:false,commits_ahead:2,
+        total_files:2,added_lines:5,deleted_lines:1,
+        file_statuses:[{path:'src/a.py',status:'M'},{path:'src/b.py',status:'A'}],
+        diff:twoFileDiff,
+      });
+
+      renderInspector();
+      const html=el.inspectorBody.innerHTML;
+      assert.equal(el.refreshDiffBtn.classList.contains('hidden'),false);
+      // Region order: summary -> changes -> tech-details -> worker-controls
+      const idxSummary=html.indexOf('data-inspector-region="summary"');
+      const idxChanges=html.indexOf('data-inspector-region="changes"');
+      const idxTech=html.indexOf('data-inspector-region="tech-details"');
+      const idxControls=html.indexOf('data-inspector-region="worker-controls"');
+      assert.ok(idxSummary>=0 && idxChanges>idxSummary && idxTech>idxChanges && idxControls>idxTech);
+
+      // Summary stats + dynamic quick actions (active hides cleanup button; merged shows it)
+      assert.ok(html.includes('@coder'));
+      assert.ok(html.includes(labelWsMode('git_clone')));
+      assert.ok(html.includes('2 个文件'));
+      assert.ok(html.includes('+5') && html.includes('-1'));
+      assert.ok(html.includes('领先 2 个提交'));
+      for (const act of ['open-explorer','merge-preview','copy-path','reload-diff']) {
+        assert.ok(html.includes(`data-action="${act}"`),`missing quick action ${act}`);
+      }
+      assert.ok(!html.includes('data-action="cleanup-workspace"'));
+
+      // Tech details collapsed by default, containing low-frequency metadata
+      const techTag=html.match(/<details[^>]*data-inspector-region="tech-details"[^>]*>/)[0];
+      assert.ok(!/\bopen\b/.test(techTag),'tech-details must be collapsed by default');
+      for (const meta of ['nat-1','gpt-5','th-1','/tmp/ws1','worker/coder','8787','abcdef12','下属辅助子代理']) {
+        assert.ok(html.includes(meta),`missing tech detail ${meta}`);
+      }
+
+      // <=3 files default all open (including exact 3-file boundary)
+      const twoBlocks=[...html.matchAll(/<details class="diff-file-block"[^>]*>/g)].map(m=>m[0]);
+      assert.equal(twoBlocks.length,2);
+      assert.ok(twoBlocks.every(tag=>/\bopen\b/.test(tag)),'<=3 files must default all open');
+      const threeDiff=['t1.py','t2.py','t3.py'].map(f=>`diff --git a/${f} b/${f}\n--- a/${f}\n+++ b/${f}\n@@ -1,1 +1,1 @@\n-a\n+b`).join('\n');
+      const threeHtml=renderUnifiedDiff(threeDiff,{statusFiles:['t1.py','t2.py','t3.py'].map(path=>({path,status:'M'}))});
+      const threeBlocks=[...threeHtml.matchAll(/<details class="diff-file-block"[^>]*>/g)].map(m=>m[0]);
+      assert.equal(threeBlocks.length,3);
+      assert.ok(threeBlocks.every(tag=>/\bopen\b/.test(tag)),'exact 3 files must default all open');
+      assert.ok(html.includes('data-action="focus-diff-file" data-file-path="src/b.py"'));
+
+      // Clicking a file row opens & scrolls to its diff <details>, respecting reduced motion
+      const blockA=testNode(), blockB=testNode();
+      blockA.setAttribute('data-diff-file','src/a.py'); blockA.open=true;
+      blockB.setAttribute('data-diff-file','src/b.py'); blockB.open=false;
+      let scrolled=null;
+      blockB.scrollIntoView=(opts)=>{scrolled=opts};
+      el.inspectorBody.querySelectorAll=(sel)=>sel==='.diff-file-block'?[blockA,blockB]:[];
+      const fileBtn=testNode();
+      fileBtn.setAttribute('data-file-path','src/b.py');
+      window.reducedMotion=false;
+      await runInspectorAction('focus-diff-file',fileBtn);
+      assert.equal(blockB.open,true);
+      assert.deepEqual(scrolled,{behavior:'smooth',block:'start'});
+      assert.equal(state.diffOpenFilesByWorkspace.get('ws1')?.get('src/b.py'),true);
+      window.reducedMotion=true;
+      await runInspectorAction('focus-diff-file',fileBtn);
+      assert.deepEqual(scrolled,{behavior:'auto',block:'start'});
+
+      // Synthetic --- / +++ snapshot diff does not false-split on -- / ++ inside hunks
+      const syntheticDiff=[
+        '--- a/snap.py',
+        '+++ b/snap.py',
+        '@@ -1,2 +1,2 @@',
+        '--- removed-dashes',
+        '+++ added-pluses',
+        ' context',
+      ].join('\n');
+      const parsedSyn=parseUnifiedDiffFiles(syntheticDiff,[{path:'snap.py',status:'M'}]);
+      assert.equal(parsedSyn.length,1);
+      assert.equal(parsedSyn[0].normPath,'snap.py');
+      assert.equal(parsedSyn[0].added,1);
+      assert.equal(parsedSyn[0].deleted,1);
+
+      // Merged (not cleaned) workspace shows cleanup button
+      ws.status='merged';
+      renderInspector();
+      assert.ok(el.inspectorBody.innerHTML.includes('data-action="cleanup-workspace"'));
+      assert.ok(el.inspectorBody.innerHTML.includes('清理已合入工作区'));
+
+      // >3 files: first open, rest collapsed, expand-all / collapse-all controls work & persist
+      const fourFiles=['f1.py','f2.py','f3.py','f4.py'];
+      const fourDiff=fourFiles.map(f=>`diff --git a/${f} b/${f}\n--- a/${f}\n+++ b/${f}\n@@ -1,1 +1,1 @@\n-old\n+new`).join('\n');
+      state.diffOpenFilesByWorkspace.delete('ws1');
+      state.diffByWorkspace.set('ws1',{
+        archived:false,archive_missing:false,total_files:4,added_lines:4,deleted_lines:4,
+        file_statuses:fourFiles.map(path=>({path,status:'M'})),
+        diff:fourDiff,
+      });
+      renderInspector();
+      const fourHtml=el.inspectorBody.innerHTML;
+      assert.ok(fourHtml.includes('data-action="expand-all-diffs"'));
+      assert.ok(fourHtml.includes('data-action="collapse-all-diffs"'));
+      const fourBlocks=[...fourHtml.matchAll(/<details class="diff-file-block"[^>]*>/g)].map(m=>m[0]);
+      assert.equal(fourBlocks.length,4);
+      assert.ok(/\bopen\b/.test(fourBlocks[0]),'first block open by default for >3 files');
+      assert.ok(fourBlocks.slice(1).every(tag=>!/\bopen\b/.test(tag)),'blocks 2..4 collapsed by default for >3 files');
+
+      const mockFour=fourFiles.map((f,i)=>{const n=testNode();n.setAttribute('data-diff-file',f);n.open=(i===0);return n});
+      el.inspectorBody.querySelectorAll=(sel)=>sel==='.diff-file-block'?mockFour:[];
+      const expBtn=testNode(); expBtn.setAttribute('data-workspace-id','ws1');
+      await runInspectorAction('expand-all-diffs',expBtn);
+      assert.ok(mockFour.every(n=>n.open===true));
+      renderInspector();
+      assert.ok([...el.inspectorBody.innerHTML.matchAll(/<details class="diff-file-block"[^>]*>/g)].every(m=>/\bopen\b/.test(m[0])));
+
+      await runInspectorAction('collapse-all-diffs',expBtn);
+      assert.ok(mockFour.every(n=>n.open===false));
+      renderInspector();
+      assert.ok([...el.inspectorBody.innerHTML.matchAll(/<details class="diff-file-block"[^>]*>/g)].every(m=>!/\bopen\b/.test(m[0])));
+
+      // Unbound worker shows lightweight overview without empty workspace box
+      state.selectedWorkerId='w2';
+      renderInspector();
+      const unboundHtml=el.inspectorBody.innerHTML;
+      assert.equal(el.refreshDiffBtn.classList.contains('hidden'),true);
+      assert.ok(unboundHtml.includes('data-inspector-region="unbound-overview"'));
+      assert.ok(unboundHtml.includes('Draft integration spec'));
+      assert.ok(unboundHtml.includes('架构规划'));
+      assert.ok(unboundHtml.includes('下属辅助子代理'));
+      assert.ok(!unboundHtml.includes('data-inspector-region="summary"'));
+      assert.ok(!unboundHtml.includes('data-inspector-region="changes"'));
+      assert.ok(!unboundHtml.includes('变更文件清单'));
+      assert.ok(!unboundHtml.includes('合并冲突预检'));
+    })()''')
+
+
+def test_f2_cleaned_archived_truncated_and_missing_archive_inspector():
+    run_dashboard(r'''(async()=>{
+      state.loadState='ready';
+      state.run={id:'r2',mode:'swarm',status:'completed',title:'Archived run'};
+      const worker={id:'w1',name:'coder',role:'coder',status:'stopped',agent_id:'nat-1',workspace_id:'ws-arch'};
+      const ws={id:'ws-arch',mode:'snapshot',status:'cleaned',path:'/tmp/ws-arch'};
+      state.workers=[worker];
+      state.workspaces=[ws];
+
+      // Selecting a cleaned workspace still fetches /diff so archive or archive_missing loads
+      const opening=selectWorkerAndOpenInspector('w1');
+      assert.equal(requests.length,1);
+      assert.equal(requests[0].url,'/api/workspaces/ws-arch/diff');
+      requests[0].resolve({
+        archived:true,archive_missing:false,archive_source:'merge',source:'merge',
+        captured_at:1797408000,total_files:1,added_lines:12,deleted_lines:4,truncated:false,
+        file_statuses:[{path:'src/app.py',status:'M'}],
+        diff:'--- a/src/app.py\n+++ b/src/app.py\n@@ -1,1 +1,2 @@\n-old\n+new\n+more\n',
+      });
+      await opening;
+
+      let html=el.inspectorBody.innerHTML;
+      assert.equal(el.refreshDiffBtn.classList.contains('hidden'),true);
+      assert.ok(html.includes('data-diff-archived="true"'));
+      assert.match(html,/已归档的合入变更快照（采集于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}，工作区目录已清理）/);
+      assert.ok(html.includes('归档快照'));
+      assert.ok(html.includes('src/app.py'));
+      assert.ok(html.includes('+12') && html.includes('-4'));
+      // Cleaned workspace hides cleanup button & directory action buttons (no disabled button wall)
+      assert.ok(!html.includes('inspector-quick-actions'));
+      assert.ok(!html.includes('data-action="cleanup-workspace"'));
+      assert.ok(!html.includes('data-action="open-explorer"'));
+      assert.ok(!html.includes('data-action="merge-preview"'));
+      assert.ok(!/<button[^>]*\bdisabled\b/.test(html),'cleaned archive view must not render disabled button wall');
+
+      // Truncated archive + truncated file_statuses
+      state.diffByWorkspace.set('ws-arch',{
+        archived:true,archive_missing:false,archive_source:'pre_cleanup',captured_at:1797408000,
+        total_files:600,file_statuses_truncated:true,added_lines:1000,deleted_lines:200,
+        truncated:true,file_statuses:[{path:'src/big.py',status:'M'}],
+        diff:'--- a/src/big.py\n+++ b/src/big.py\n@@ -1,1 +1,1 @@\n-a\n+b\n',
+      });
+      renderInspector();
+      html=el.inspectorBody.innerHTML;
+      assert.ok(html.includes('data-diff-truncated="true"'));
+      assert.ok(html.includes('差异已按上限截断，完整文件列表见上方清单'));
+      assert.ok(html.includes('已归档的清理前变更快照'));
+      assert.ok(html.includes('600 个文件'));
+      assert.ok(html.includes('仅列前 1 条'));
+
+      // Truncated with max_bytes=0 (empty diff body, metadata kept)
+      state.diffByWorkspace.set('ws-arch',{
+        archived:true,archive_missing:false,archive_source:'merge',captured_at:1797408000,
+        total_files:2,added_lines:20,deleted_lines:5,truncated:true,
+        file_statuses:[{path:'a.py',status:'M'},{path:'b.py',status:'A'}],diff:'',
+      });
+      renderInspector();
+      html=el.inspectorBody.innerHTML;
+      assert.ok(html.includes('该归档未保留 Diff 正文'));
+      assert.ok(html.includes('data-diff-truncated="true"'));
+
+      // Historical cleaned workspace with no archive shows honest empty state (never 工作树干净)
+      state.diffByWorkspace.set('ws-arch',{
+        archived:false,archive_missing:true,files:[],file_statuses:[],status_files:[],diff:'',
+      });
+      renderInspector();
+      html=el.inspectorBody.innerHTML;
+      assert.ok(html.includes('data-archive-missing="true"'));
+      assert.ok(html.includes('该工作区在历史版本中已清理，未保留差异归档'));
+      assert.ok(!html.includes('工作树干净'));
+      assert.ok(!html.includes('data-action="cleanup-workspace"'));
+      assert.ok(!html.includes('inspector-quick-actions'));
+      assert.ok(!/<button[^>]*\bdisabled\b/.test(html));
+    })()''')
+
+
+def test_f5_ended_run_leftover_control_renders_above_fold_without_active_controls():
+    run_dashboard(r'''(()=>{
+      state.loadState='ready';
+      state.run={id:'r-end',mode:'swarm',status:'completed',title:'Done run'};
+      state.workers=[{id:'w1',name:'leftover',role:'coder',status:'working',agent_id:'nat-1',workspace_id:'ws1'}];
+      state.workspaces=[{id:'ws1',mode:'snapshot',status:'cleaned'}];
+      state.selectedWorkerId='w1';
+      renderInspector();
+      const html=el.inspectorBody.innerHTML;
+      const idxAlerts=html.indexOf('data-inspector-region="alerts"');
+      const idxSummary=html.indexOf('data-inspector-region="summary"');
+      assert.ok(idxAlerts>=0 && idxSummary>idxAlerts,'leftover control must render in Block 0 above summary');
+      assert.ok(html.includes('leftover-control'));
+      assert.ok(html.includes('data-action="mark-ended-stopped"'));
+      assert.ok(html.includes('标记已停止'));
+      assert.ok(!html.includes('data-action="status-stopped"'));
+      assert.ok(!html.includes('data-action="status-killed"'));
+      assert.ok(!html.includes('data-inspector-region="worker-controls"'));
+    })()''')
+
+
+def test_f4_human_composer_gating_preserves_pin_and_per_run_drafts():
+    run_dashboard('(async()=>{' + SWARM_CLOCK + r"""
+      state.selectedProjectId='p';
+      const activeRun={id:'run-a',project_id:'p',mode:'swarm',status:'active',title:'Active'};
+      const endedRuns=['completed','archived','failed'].map(st=>({
+        id:'run-'+st,project_id:'p',mode:'swarm',status:st,title:'Run '+st,
+      }));
+      state.runs=[activeRun,...endedRuns];
+      state.selectedRunId='run-a';
+      state.run=activeRun;
+      state.humanDraftRunId='run-a';
+      syncHumanComposerVisibility({forceResetOpen:true});
+
+      // Pin bottom composer on active run and type an unsent draft
+      fire(el.swarmPinBottomBtn,'click');
+      assert.equal(state.swarmBottomPinned,true);
+      assert.equal(JSON.parse(prefs.get(SWARM_PINS_KEY)).bottom,true);
+      assert.equal(el.humanComposerDock.classList.contains('hidden'),false);
+      assert.equal(el.swarmBottomEdge.classList.contains('hidden'),false);
+      assert.equal(el.humanComposerDock.inert,false);
+      el.humanMessageInput.value='draft for active A';
+      saveHumanDraft('run-a');
+
+      // Switching to completed / archived / failed hides dock & bottom edge without clobbering swarmBottomPinned
+      for (const ended of endedRuns) {
+        const switching=selectRun(ended.id);
+        requests.at(-1).resolve({run:ended,workers:[],messages:[]});
+        await switching;
+        assert.equal(canSendHumanMessage(),false,`${ended.status} run must disallow human message`);
+        assert.equal(el.humanComposerDock.classList.contains('hidden'),true,`${ended.status} must hide dock`);
+        assert.equal(el.humanComposerDock.inert,true,`${ended.status} must mark dock inert`);
+        assert.equal(el.humanComposerDock.open,false);
+        assert.equal(el.swarmBottomEdge.classList.contains('hidden'),true,`${ended.status} must hide bottom edge`);
+        assert.equal(el.swarmBottomEdge.getAttribute('aria-expanded'),'false');
+        assert.equal(swarmIdle.bottom.timer,null);
+        assert.equal(state.swarmBottomOpen,false);
+        assert.equal(el.boardReadonlyNotice.classList.contains('hidden'),false);
+        assert.equal(state.swarmBottomPinned,true,'must not clobber swarmBottomPinned in state');
+        assert.equal(JSON.parse(prefs.get(SWARM_PINS_KEY)).bottom,true,'must not clobber swarmBottomPinned in localStorage');
+
+        // Edge reveal, direct setSwarmBottomOpen, and submit are all gated off (zero 409)
+        const reqBefore=requests.length;
+        reveal(el.swarmBottomEdge);
+        setSwarmBottomOpen(true);
+        assert.equal(state.swarmBottomOpen,false);
+        el.humanMessageInput.value='should not send';
+        await handleHumanSubmit({preventDefault(){}});
+        assert.equal(requests.length,reqBefore);
+      }
+
+      // Switching back to active run restores dock, bottom edge, preserved pin, and per-run_id draft
+      const back=selectRun('run-a');
+      requests.at(-1).resolve({run:activeRun,workers:[],messages:[]});
+      await back;
+      assert.equal(canSendHumanMessage(),true);
+      assert.equal(el.humanComposerDock.classList.contains('hidden'),false);
+      assert.equal(el.swarmBottomEdge.classList.contains('hidden'),false);
+      assert.equal(state.swarmBottomPinned,true);
+      assert.equal(state.swarmBottomOpen,true);
+      assert.equal(el.dashboardShell.classList.contains('is-bottom-pinned'),true);
+      assert.equal(el.humanComposerDock.inert,false);
+      assert.equal(el.boardReadonlyNotice.classList.contains('hidden'),true);
+      assert.equal(el.humanMessageInput.value,'draft for active A');
+
+      // Non-Swarm layout (Boost/Teamwork) hides dock & shows readonly notice when ended, restores when active
+      state.swarmDisplayMounted=false;
+      state.run=endedRuns[0];
+      syncHumanComposerVisibility();
+      assert.equal(el.humanComposerDock.classList.contains('hidden'),true);
+      assert.equal(el.humanComposerDock.inert,true);
+      assert.equal(el.boardReadonlyNotice.classList.contains('hidden'),false);
+      state.run=activeRun;
+      syncHumanComposerVisibility();
+      assert.equal(el.humanComposerDock.classList.contains('hidden'),false);
+      assert.equal(el.humanComposerDock.inert,false);
+      assert.equal(el.boardReadonlyNotice.classList.contains('hidden'),true);
+    })()""")
+
+
+def test_f4_human_composer_two_mode_target_and_advanced_channel():
+    run_dashboard(r'''(async()=>{
+      bindEvents();
+      const workers=[
+        {id:'w1',name:'alpha',role:'coder',status:'working',agent_id:'nat-a'},
+        {id:'w2',name:'beta',role:'verifier',status:'waiting',agent_id:'nat-b'},
+        {id:'w3',name:'unbound',role:'planner',status:'working',agent_id:null},
+        {id:'w4',name:'paused',role:'coder',status:'stopped',agent_id:'nat-p'},
+        {id:'w5',name:'terminated',role:'coder',status:'killed',agent_id:'nat-k'},
+      ];
+      state.selectedRunId='r1';
+      applySnapshot({run:{id:'r1',project_id:'p1',mode:'swarm',status:'active'},workers,messages:[]});
+      state.loadState='ready';
+      renderAll();
+
+      // 1. Default mode: 发给协调者 -> channel: "human", mentions: []
+      assert.equal(state.humanTargetMode,'coordinator');
+      assert.equal(el.humanTargetCoordinatorBtn.getAttribute('aria-checked'),'true');
+      assert.equal(el.humanTargetMemberBtn.getAttribute('aria-checked'),'false');
+      assert.equal(el.humanMemberField.classList.contains('hidden'),true);
+      assert.equal(el.humanAdvancedChannelPanel.classList.contains('hidden'),true);
+      assert.ok(el.humanTargetHint.textContent.includes('由协调者读取后统筹决策，不会直接发给单个子代理'));
+
+      el.humanMessageInput.value='请协调者统一安排下一步';
+      const sendCoord=handleHumanSubmit({preventDefault(){}});
+      assert.equal(requests.length,1);
+      assert.equal(requests[0].url,'/api/runs/r1/human-message');
+      assert.deepEqual(JSON.parse(requests[0].options.body),{
+        channel:'human',body_md:'请协调者统一安排下一步',mentions:[],
+      });
+      requests[0].resolve({message:{seq:10,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'请协调者统一安排下一步',mentions:[]}});
+      await sendCoord;
+      assert.equal(state.humanMessageStates['10']?.state,'pending_coordinator');
+      assert.ok(el.boardFeed.innerHTML.includes('待协调者处理'));
+      assert.equal(requests.at(-1).url,'/api/runs/r1/snapshot','optimistic submit triggers silent snapshot refresh');
+
+      // 2. Member relay mode: only bound active workers (alpha, beta) appear; sends single mention
+      setHumanTargetMode('member');
+      assert.equal(el.humanTargetMemberBtn.getAttribute('aria-checked'),'true');
+      assert.equal(el.humanMemberField.classList.contains('hidden'),false);
+      assert.ok(el.humanMentionSelect.innerHTML.includes('alpha'));
+      assert.ok(el.humanMentionSelect.innerHTML.includes('beta'));
+      for (const excluded of ['unbound','paused','terminated']) {
+        assert.ok(!el.humanMentionSelect.innerHTML.includes(excluded),`must exclude ${excluded}`);
+      }
+      el.humanMentionSelect.value='beta';
+      syncHumanComposerControls();
+      assert.ok(el.humanTargetHint.textContent.includes('将由协调者按序转达给 @beta（下次轮询生效）'));
+
+      el.humanMessageInput.value='请优先核查边界用例';
+      const reqIdx=requests.length;
+      const sendMember=handleHumanSubmit({preventDefault(){}});
+      assert.deepEqual(JSON.parse(requests[reqIdx].options.body),{
+        channel:'human',body_md:'@beta 请优先核查边界用例',mentions:['beta'],
+      });
+      requests[reqIdx].resolve({message:{seq:11,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@beta 请优先核查边界用例',mentions:['beta']}});
+      await sendMember;
+      assert.equal(state.humanMessageStates['11']?.state,'pending_relay');
+      assert.equal(state.humanMessageStates['11']?.target,'beta');
+      assert.ok(el.boardFeed.innerHTML.includes('待转达 @beta'));
+
+      // 3. No eligible bound active workers disables select & send button in member mode
+      state.workers=workers.filter(w=>w.id==='w3'||w.id==='w4');
+      renderHumanTargetWorkers();
+      assert.equal(el.humanMentionSelect.disabled,true);
+      assert.equal(el.humanSendBtn.disabled,true);
+      assert.ok(el.humanTargetHint.textContent.includes('当前没有可转达的活跃绑定成员'));
+      const blockedCount=requests.length;
+      el.humanMessageInput.value='cannot relay';
+      await handleHumanSubmit({preventDefault(){}});
+      assert.equal(requests.length,blockedCount);
+
+      // 4. Advanced channel toggle (hidden by default; allows main & custom channel)
+      state.workers=workers;
+      renderHumanTargetWorkers();
+      setHumanTargetMode('coordinator');
+      assert.equal(el.humanAdvancedChannelPanel.classList.contains('hidden'),true);
+      setHumanAdvancedOpen(true);
+      assert.equal(el.humanAdvancedChannelPanel.classList.contains('hidden'),false);
+      assert.equal(el.humanAdvancedToggleBtn.getAttribute('aria-expanded'),'true');
+
+      el.humanChannelSelect.value='main';
+      syncHumanComposerControls();
+      assert.equal(el.humanAdvancedToggleBtn.textContent,'高级 · #main');
+      el.humanMessageInput.value='主频道通知';
+      const mainIdx=requests.length;
+      const sendMain=handleHumanSubmit({preventDefault(){}});
+      assert.deepEqual(JSON.parse(requests[mainIdx].options.body),{
+        channel:'main',body_md:'主频道通知',mentions:[],
+      });
+      requests[mainIdx].resolve({message:{seq:12,run_id:'r1',channel:'main',msg_type:'human',sender:'human',body_md:'主频道通知',mentions:[]}});
+      await sendMain;
+
+      el.humanChannelSelect.value='__custom__';
+      el.humanChannelCustom.value='ops';
+      syncHumanComposerControls();
+      assert.equal(el.humanAdvancedToggleBtn.textContent,'高级 · #ops');
+      el.humanMessageInput.value='运维频道通知';
+      const opsIdx=requests.length;
+      const sendOps=handleHumanSubmit({preventDefault(){}});
+      assert.deepEqual(JSON.parse(requests[opsIdx].options.body),{
+        channel:'ops',body_md:'运维频道通知',mentions:[],
+      });
+      requests[opsIdx].resolve({message:{seq:13,run_id:'r1',channel:'ops',msg_type:'human',sender:'human',body_md:'运维频道通知',mentions:[]}});
+      await sendOps;
+    })()''')
+
+
+@pytest.mark.parametrize('mode_path', ['/swarm', '/boost', '/teamwork', '/'])
+def test_f4_human_message_state_badges_both_templates_and_sse_update(mode_path):
+    run_dashboard(r'''(async()=>{
+      const isClassicTemplate = window.location.pathname === '/';
+      assert.equal(isSwarmDashboard(), !isClassicTemplate);
+      const run={id:'r1',project_id:'p1',mode:isClassicTemplate?'swarm':window.location.pathname.slice(1),status:'active'};
+      const messages=[
+        {seq:1,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m1',mentions:['alpha']},
+        {seq:2,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'m2',mentions:[]},
+        {seq:3,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m3',mentions:['alpha']},
+        {seq:4,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m4',mentions:['alpha']},
+        {seq:5,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m5',mentions:['alpha']},
+        {seq:6,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'m6',mentions:[]},
+        {seq:7,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m7',mentions:['alpha']},
+        {seq:8,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'@alpha m8',mentions:['alpha']},
+        {seq:9,run_id:'r1',channel:'human',msg_type:'human',sender:'human',body_md:'m9',mentions:[]},
+        {seq:10,run_id:'r1',channel:'main',msg_type:'info',sender:'alpha',body_md:'worker reply',mentions:[]},
+      ];
+      const human_message_states={
+        '1':{state:'pending_relay',target:'alpha',detail:'queued for relay',acked:false,error:null},
+        '2':{state:'pending_coordinator',target:null,detail:'waiting coordinator',acked:false,error:null},
+        '3':{state:'in_flight',target:'alpha',detail:'sending now',acked:false,error:null},
+        '4':{state:'needs_reconciliation',target:'alpha',detail:'lease expired',acked:false,error:null},
+        '5':{state:'delivered',target:'alpha',detail:'confirmed by host',acked:false,error:null},
+        '6':{state:'handled',target:null,detail:'<b>已统筹采纳</b>',acked:false,error:null},
+        '7':{state:'failed',target:'alpha',detail:'host busy',acked:false,error:'<img onerror=1> timeout'},
+        '8':{state:'failed',target:'alpha',detail:'acked by coordinator',acked:true,error:'closed'},
+        '9':{state:'unhandled_ended',target:null,detail:'ended before read',acked:false,error:null},
+      };
+      state.selectedRunId='r1';
+      applySnapshot({run,workers:[{id:'w1',name:'alpha',role:'coder',status:'working',agent_id:'nat-a'}],messages,human_message_states});
+      state.loadState='ready';
+      renderBoardFeed();
+
+      const html=el.boardFeed.innerHTML;
+      if (isClassicTemplate) {
+        assert.ok(html.includes('message-details'),'non-swarm path exercises collapsible feed-row template');
+        assert.ok(html.includes('feed-meta-line'));
+      } else {
+        assert.ok(html.includes('ag-msg-row'),'swarm/boost/teamwork path exercises ag-msg-row template');
+        assert.ok(html.includes('ag-msg-identity'));
+      }
+
+      for (const [st, expectedText] of [
+        ['pending_relay','待转达 @alpha'],
+        ['pending_coordinator','待协调者处理'],
+        ['in_flight','转达中 @alpha'],
+        ['needs_reconciliation','转达待核对'],
+        ['delivered','已转达 @alpha'],
+        ['handled','协调者已处理'],
+        ['failed','转达失败'],
+        ['unhandled_ended','任务结束前未处理'],
+      ]) {
+        assert.ok(html.includes(`data-human-state="${st}"`),`missing state attr ${st}`);
+        assert.ok(html.includes(expectedText),`missing badge label ${expectedText}`);
+      }
+      // XSS escaped in tooltip; acked flag differentiated; non-human seq 10 gets no badge
+      assert.ok(html.includes('&lt;b&gt;已统筹采纳&lt;/b&gt;'));
+      assert.ok(!html.includes('<img onerror=1>'));
+      assert.ok(html.includes('data-acked="false"'));
+      assert.ok(html.includes('data-acked="true"'));
+      assert.equal(html.match(/human-state-badge/g).length,9);
+
+      // native_action_updated SSE refreshes snapshot and flips badges automatically
+      if (!isClassicTemplate) {
+        connectEventSource('r1');
+        const stream=streams.at(-1);
+        const reqBefore=requests.length;
+        stream.events.native_action_updated({data:JSON.stringify({run_id:'r1'})});
+        assert.equal(requests.length,reqBefore+1);
+        assert.equal(requests.at(-1).url,'/api/runs/r1/snapshot');
+        requests.at(-1).resolve({
+          run,
+          workers:[{id:'w1',name:'alpha',role:'coder',status:'working',agent_id:'nat-a'}],
+          messages:messages.slice(0,2),
+          human_message_states:{
+            '1':{state:'delivered',target:'alpha',detail:'confirmed via SSE',acked:false,error:null},
+            '2':{state:'handled',target:null,detail:'coordinator resolved via SSE',acked:false,error:null},
+          },
+        });
+        await new Promise(setImmediate);
+        const updatedHtml=el.boardFeed.innerHTML;
+        assert.ok(updatedHtml.includes('已转达 @alpha'));
+        assert.ok(updatedHtml.includes('协调者已处理'));
+        assert.ok(updatedHtml.includes('coordinator resolved via SSE'));
+        assert.ok(!updatedHtml.includes('待转达 @alpha'));
+        assert.ok(!updatedHtml.includes('待协调者处理'));
+      }
+    })()''', path=mode_path)
+
+
+def test_mode_chrome_mascot_icons_and_fallback_toggle_across_all_three_modes():
+    html = (APP.parent / "index.html").read_text(encoding="utf-8")
+    css = (APP.parent / "styles.css").read_text(encoding="utf-8")
+
+    # Landing cards and topbar mode nav carry per-mode mascot mini-icons + SVG fallbacks
+    for mode_cls, mode_key, variant in (
+        ("mode-choice-boost", "boost", "worker-3"),
+        ("mode-choice-teamwork", "teamwork", "worker-0"),
+        ("mode-choice-swarm", "swarm", "coordinator"),
+    ):
+        card = html.split(f'class="mode-choice {mode_cls}"', 1)[1].split("</a>", 1)[0]
+        assert f'class="mascot-mini-icon mascot-mini-24" data-mv="{variant}" data-mc="head"' in card
+        assert 'class="mascot-fallback-svg"' in card
+        nav_seg = html.split(f'data-mode-key="{mode_key}"', 1)[1].split("</a>", 1)[0]
+        assert f'class="mascot-mini-icon" data-mv="{variant}" data-mc="head"' in nav_seg
+
+    assert 'class="mascot-mini-icon sidebar-swarm-icon"' in html
+    assert 'class="mascot-mini-icon swarm-tab-icon"' in html
+    assert "http://" not in html and "https://" not in html
+
+    # CSS generalizes landing & workbench mini-icon rules cleanly under data-avatar-style="mascot"
+    assert 'html.has-mascot[data-avatar-style="mascot"] .mode-choice .mascot-mini-icon' in css
+    assert 'html.has-mascot[data-avatar-style="mascot"] .mode-choice .mascot-fallback-svg' in css
+    assert 'html.has-mascot[data-avatar-style="mascot"] #dashboardShell.swarm-display .swarm-tab-icon' in css
+    assert 'html.has-mascot[data-avatar-style="mascot"] #dashboardShell.swarm-display .sidebar-swarm-icon' in css
+
+    for mode_path, expected_mv in (("/boost", "worker-3"), ("/teamwork", "worker-0"), ("/swarm", "coordinator")):
+        run_dashboard(r'''(() => {
+          const tabIcon = testNode(), sideIcon = testNode();
+          const origQsa = document.querySelectorAll;
+          document.querySelectorAll = (sel) => sel === '.swarm-tab-icon, .sidebar-swarm-icon' ? [tabIcon, sideIcon] : origQsa(sel);
+          const mode = window.location.pathname.slice(1);
+          const expected = mode === 'boost' ? 'worker-3' : mode === 'teamwork' ? 'worker-0' : 'coordinator';
+          assert.equal(modeMascotVariant(mode), expected);
+
+          state.run = { id: 'r1', mode, status: 'active', title: 'Mode Icon Sync' };
+          state.loadState = 'ready';
+          updateTopRunControls();
+          assert.equal(tabIcon.getAttribute('data-mv'), expected);
+          assert.equal(sideIcon.getAttribute('data-mv'), expected);
+
+          // Sidebar run cards render each mode's matching mascot variant
+          assert.ok(renderRunSidebarCard({ id: 'rb', mode: 'boost', status: 'active' }, true).includes('data-mv="worker-3"'));
+          assert.ok(renderRunSidebarCard({ id: 'rt', mode: 'teamwork', status: 'active' }, true).includes('data-mv="worker-0"'));
+          assert.ok(renderRunSidebarCard({ id: 'rs', mode: 'swarm', status: 'active' }, true).includes('data-mv="coordinator"'));
+
+          // Avatar style preference toggles document attribute cleanly
+          setAvatarStyle('initials');
+          assert.equal(document.documentElement.getAttribute('data-avatar-style'), 'initials');
+          setAvatarStyle('mascot');
+          assert.equal(document.documentElement.getAttribute('data-avatar-style'), 'mascot');
+        })()''', path=mode_path)
+
+
+def test_boost_solo_coordinator_dedup_and_step_mode_enrichment():
+    run_dashboard(r'''(() => {
+      state.loadState = 'ready';
+      state.run = { id: 'b-solo', mode: 'boost', status: 'active', workflow_version: 5, title: 'Boost Solo Fix', session_seq: 2 };
+      state.workflow = {
+        steps: [
+          {
+            id: 'bs1', step_key: 'LocalPatch', kind: 'task', state: 'candidate_review', owner: 'coordinator', verifier: 'verifier', attempt: 1,
+            criteria: ['Unit tests pass'], dependencies: [],
+            checkpoint: {
+              execution_kind: 'coordinator_local',
+              local_revision_boundaries: [{ content_digest: 'd1' }, { content_digest: 'd2' }],
+              challenge: { agent_id: '/root/verifier' },
+              review_dimensions: { v1: { specification: 'PASS', code: 'PASS', stress: 'NOT_RUN', evidence: 'PASS' } },
+            },
+          },
+          {
+            id: 'bs2', step_key: 'PendingChallenge', kind: 'task', state: 'implementing', owner: 'coordinator', verifier: 'verifier', attempt: 0,
+            criteria: ['Smoke pass'], dependencies: [],
+            checkpoint: { execution_kind: 'coordinator_local' },
+          },
+        ],
+        artifacts: [], verifications: [], blockers: [],
+        stage_timings: {
+          stage_order: ['author', 'candidate_review'],
+          totals_sec: { author: 75, candidate_review: 30 },
+          logged_span_sec: 105,
+          steps: [{ step_id: 'bs1', step_key: 'LocalPatch', stages_sec: { author: 75, candidate_review: 30 } }],
+        },
+      };
+      state.workers = [
+        { id: 'wc', name: 'coordinator', role: 'coordinator', status: 'working', current_task: 'Applying local patch' },
+        { id: 'wv', name: 'verifier', role: 'verifier', status: 'waiting', current_task: 'Standing by' },
+      ];
+      state.messages = [];
+
+      renderAll();
+      const front = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(front.includes('ag-goal-mode-pill') && front.includes('tint-boost'));
+      assert.ok(front.includes('ag-mode-exec-pill') && front.includes('本地执行 · Solo'));
+      assert.ok(front.includes('2 个步骤进行中'));
+      assert.ok(front.includes('执行步骤'));
+      assert.ok(front.includes('ag-solo-badge') && front.includes('本地执行') && front.includes('本地修订边界 2'));
+      assert.ok(front.includes('ag-rework-badge') && front.includes('返工 1/3'));
+      assert.ok(front.includes('ag-challenge-pill is-pass') && front.includes('独立质询 · 已记录'));
+      assert.ok(front.includes('ag-challenge-pill is-pending') && front.includes('独立质询 · 待质询'));
+      assert.ok(front.includes('ag-step-mode-meta-row') && front.includes('ag-timing-pill') && front.includes('作者实现 1分15秒'));
+      assert.ok(front.includes('ag-review-dims') && front.includes('规格：PASS') && front.includes('反例：NOT_RUN'));
+
+      // Coordinator deduplication: hero card owns data-worker-id="wc", no duplicate tile in strip
+      assert.ok(front.includes('ag-team-hero-card is-coord" data-worker-id="wc"'));
+      assert.ok(!front.includes('id="ag-team-tile-wc"'));
+      assert.ok(front.includes('id="ag-team-tile-wv"'));
+      assert.ok(front.includes('1 名活跃'));
+
+      // Members tab merges active coordinator worker into pinned ag-coord-pin-card (single button, no duplicate)
+      const membersHtml = el.workersList.innerHTML;
+      assert.equal((membersHtml.match(/data-worker-id="wc"/g) || []).length, 1);
+      assert.ok(membersHtml.includes('ag-coord-pin-card') && membersHtml.includes('Applying local patch'));
+      assert.ok(membersHtml.includes('data-worker-id="wv"'));
+
+      // Pure Solo (only coordinator registered): horizontal member strip is omitted
+      state.workers = [{ id: 'wc', name: 'coordinator', role: 'coordinator', status: 'working', current_task: 'Pure solo' }];
+      renderOverview();
+      const pureSoloFront = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(pureSoloFront.includes('data-worker-id="wc"'));
+      assert.ok(!pureSoloFront.includes('ag-team-strip'));
+
+      // Ended run keeps unstopped coordinator worker visible in leftover block (never hidden)
+      state.run.status = 'completed';
+      renderWorkers();
+      assert.ok(el.workersList.innerHTML.includes('任务已结束 · 登记未收尾 1'));
+      assert.ok(el.workersList.innerHTML.includes('data-worker-id="wc"'));
+
+      // Delegated Boost run shows 委派执行 pill instead of Solo
+      state.run.status = 'active';
+      state.workflow.steps = [{ id: 'd1', step_key: 'Delegated', kind: 'task', state: 'implementing', owner: 'coder1', verifier: 'verifier', attempt: 0, criteria: [], dependencies: [], checkpoint: { execution_kind: 'native' } }];
+      state.workers = [{ id: 'w1', name: 'coder1', role: 'coder', status: 'working' }];
+      renderOverview();
+      assert.ok(el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0].includes('委派执行'));
+    })()''', path='/boost')
+
+
+def test_teamwork_contract_bar_handoff_milestone_ownership_and_board_accent():
+    run_dashboard(r'''(() => {
+      state.loadState = 'ready';
+      state.run = { id: 'tw-1', mode: 'teamwork', status: 'active', workflow_version: 5, title: 'Teamwork Refactor', session_seq: 4 };
+      state.taskPacket = {
+        version: 3, status: 'active', title: 'Frozen Contract', goal: 'Deliver modular API safely',
+        file_ownership: { coder1: ['src/api.py', 'src/models.py'], verifier: ['tests/test_api.py'] },
+        acceptance_criteria: ['API contract green', 'Zero ownership conflicts'],
+      };
+      state.planReadiness = {
+        ready: false,
+        uncovered_criteria: ['Zero ownership conflicts'],
+        ownership_conflicts: [{ step_id: 'm1', other_step_id: 'm2', paths: ['src/api.py'] }],
+      };
+      state.resumeContext = {
+        facts_digest: 'facts-tw', frozen_packet_id: 'pkt-3', milestones: [],
+        artifact_refs: [], verification_refs: [],
+        unresolved: { inbox: [], controls: [], native_actions: [] },
+        handoffs: [{ step_id: 'm1', digest: 'handoff-m1-dig', recipient_agent_id: 'coord_next', current: true, acknowledged: false }],
+        forbidden_actions: [],
+      };
+      state.workflow = {
+        steps: [{
+          id: 'm1', step_key: 'Milestone-API', kind: 'milestone', state: 'handoff', owner: 'coder1', verifier: 'verifier', attempt: 2,
+          criteria: ['API contract green'], dependencies: [],
+          checkpoint: { review_dimensions: { v1: { specification: 'PASS', code: 'PASS', stress: 'PASS', evidence: 'FAIL' } } },
+        }],
+        artifacts: [], verifications: [], blockers: [],
+        stage_timings: { stage_order: ['author'], totals_sec: { author: 120 }, logged_span_sec: 120, steps: [{ step_id: 'm1', step_key: 'Milestone-API', stages_sec: { author: 120 } }] },
+      };
+      state.workers = [
+        { id: 'w1', name: 'coder1', role: 'coder', status: 'working', current_task: 'Wrapping milestone 1' },
+        { id: 'w2', name: 'verifier', role: 'verifier', status: 'waiting', current_task: 'Waiting next milestone' },
+      ];
+      state.messages = [
+        { seq: 1, sender: 'coder1', sender_role: 'coder', msg_type: 'handoff', channel: 'main', summary: 'Milestone 1 ready for handoff' },
+        { seq: 2, sender: 'coordinator', sender_role: 'coordinator', msg_type: 'info', channel: 'main', summary: 'Acknowledged receipt' },
+      ];
+
+      renderAll();
+      const fullOv = el.overviewContent.innerHTML;
+      const front = fullOv.split('class="swarm-diagnostics"')[0];
+      assert.ok(fullOv.includes('class="swarm-diagnostics"'), 'legacy diagnostics container preserved');
+      assert.ok(front.includes('ag-goal-mode-pill') && front.includes('tint-teamwork'));
+      assert.ok(front.includes('ag-contract-bar') && front.includes('任务包 v3'));
+      assert.ok(front.includes('data-view="members" data-packet') && front.includes('文件归属 2 人 · 3 处路径'));
+      assert.ok(front.includes('ag-readiness-pill is-warn') && front.includes('未覆盖验收项 1') && front.includes('范围冲突 1'));
+
+      // Handoff milestone stays visible in In-Progress card AND Attention callout
+      assert.ok(front.includes('ag-active-card') && front.includes('Milestone-API') && front.includes('ag-milestone-badge'));
+      assert.ok(front.includes('1 个步骤进行中'));
+      assert.ok(front.includes('分工步骤'));
+      assert.ok(front.includes('<h2>现在该处理</h2>') && front.includes('等待交接确认') && front.includes('文件归属冲突'));
+
+      // Step expand contains rework badge, timing, 4-dim review chips, and milestone handoff row
+      assert.ok(front.includes('ag-rework-badge') && front.includes('返工 2/3'));
+      assert.ok(front.includes('ag-step-mode-meta-row') && front.includes('ag-timing-pill'));
+      assert.ok(front.includes('ag-review-dims') && front.includes('规格：PASS') && front.includes('证据：FAIL'));
+      assert.ok(front.includes('ag-handoff-row') && front.includes('交接包待确认') && front.includes('handoff-m1-dig'));
+
+      // Owned-paths pills appear in Team Hero (when member selected) and Members tab
+      state.swarmTeamSelected = 'w1';
+      renderOverview();
+      assert.ok(el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0].includes('ag-owned-paths-pill'));
+      assert.ok(el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0].includes('负责 2 处路径'));
+      assert.ok(el.workersList.innerHTML.includes('ag-owned-paths-pill') && el.workersList.innerHTML.includes('负责 2 处路径'));
+
+      // Message board tags handoff rows with .is-handoff (and not plain info rows)
+      const boardRows = el.boardFeed.innerHTML.split('<article ').slice(1);
+      assert.equal(boardRows.length, 2);
+      assert.ok(boardRows[0].includes('ag-msg-row') && boardRows[0].includes('is-handoff'));
+      assert.ok(!boardRows[1].includes('is-handoff'));
+
+      // Clear readiness warnings -> displays 计划就绪 (.is-ok)
+      state.planReadiness = { ready: true, uncovered_criteria: [], ownership_conflicts: [] };
+      renderOverview();
+      const readyFront = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(readyFront.includes('ag-readiness-pill is-ok') && readyFront.includes('计划就绪'));
+      assert.ok(!readyFront.includes('文件归属冲突'));
+    })()''', path='/teamwork')
+
+
+def test_mascot_parity_empty_states_chips_hive_inspector_and_reduced_motion():
+    run_dashboard(r'''(() => {
+      // Load mock pixel sprite manifest so both mascot & initials paths exercise real branches
+      window.ORCH_MASCOT = {
+        crops: { head: { size: 24, frames: ['idle', 'blink', 'talk'] }, full: { size: 90, frames: ['idle', 'blink', 'w1', 'w2', 'w3', 'w4'] } },
+        sheets: Object.fromEntries(
+          ['coordinator', 'worker-0', 'worker-1', 'worker-2', 'worker-3', 'worker-4', 'worker-5'].map(
+            (k) => [k, { head: 'data:image/png;base64,AA', full: 'data:image/png;base64,AA' }]
+          )
+        ),
+        overlays: { z: 'data:image/png;base64,AA', alert: 'data:image/png;base64,AA' },
+      };
+
+      // 1. Empty states use renderMascotEmptyState (except loading overview)
+      state.loadState = 'loading';
+      renderOverview();
+      assert.ok(!el.overviewContent.innerHTML.includes('empty-mascot'));
+      state.loadState = 'empty';
+      renderOverview();
+      assert.ok(el.overviewContent.innerHTML.includes('empty-mascot'));
+
+      state.taskPacket = null;
+      renderTaskPacket();
+      assert.ok(el.taskPacketBody.innerHTML.includes('empty-mascot'));
+
+      state.workers = []; state.messages = []; state.workflow = { steps: [], artifacts: [], verifications: [], blockers: [] };
+      renderGraph();
+      assert.ok(el.graphCanvasHost.innerHTML.includes('empty-mascot'));
+      const emptyDag = renderSwarmTaskGraph();
+      assert.ok(emptyDag.includes('empty-mascot') && emptyDag.includes('暂无任务图') && emptyDag.includes('切到「Mentions」'));
+      assert.ok(renderSwarmHive().includes('empty-mascot'));
+      state.selectedWorkerId = null;
+      renderInspector();
+      assert.ok(el.inspectorBody.innerHTML.includes('empty-mascot'));
+
+      // 2. Populated surfaces render mascot chips/avatars consistently
+      state.loadState = 'ready';
+      state.run = { id: 'p1', mode: 'teamwork', status: 'active', workflow_version: 5, title: 'Parity Run' };
+      state.taskPacket = { version: 1, status: 'active', goal: 'G', file_ownership: { coder1: ['src/x.py'], shared: ['README.md'] }, acceptance_criteria: [] };
+      state.workers = [
+        { id: 'w1', name: 'coder1', role: 'coder', status: 'working', workspace_id: 'ws1' },
+        { id: 'w2', name: 'verifier', role: 'verifier', status: 'waiting' },
+      ];
+      state.workspaces = [{ id: 'ws1', mode: 'git_clone', status: 'active', branch_name: 'worker/coder1', path: '/tmp/ws1' }];
+      state.workflow = {
+        steps: [{ id: 's1', step_key: 'SliceA', kind: 'task', state: 'rework', owner: 'coder1', verifier: 'verifier', attempt: 1, criteria: [], dependencies: [], checkpoint: {} }],
+        artifacts: [], verifications: [], blockers: [],
+      };
+      state.progressStatus = {
+        classification: 'normal_wait', incomplete: true, coordinator_required: true, blockers: [], dependency_waits: [],
+        potential_candidates: [{ kind: 'workflow_gate_required', step_id: 's1', state: 'rework', step_key: 'SliceA', owner: 'coder1', execution_kind: 'native' }],
+      };
+      state.messages = [{ seq: 1, sender: 'coordinator', sender_role: 'coordinator', mentions: ['coder1'], channel: 'main', summary: 'Go' }];
+
+      renderTaskPacket();
+      assert.ok(el.taskPacketBody.innerHTML.includes('ag-member-chip') && el.taskPacketBody.innerHTML.includes('@coder1'));
+
+      renderOverview();
+      const attHtml = el.overviewContent.innerHTML.split('class="swarm-diagnostics"')[0];
+      assert.ok(attHtml.includes('ag-member-chip') && attHtml.includes('data-worker-id="w1"'));
+
+      const dagHtml = renderSwarmTaskGraph();
+      assert.ok(dagHtml.includes('ag-member-chip') && dagHtml.includes('swarm-task-list-row') && dagHtml.includes('mascot-avatar'));
+      assert.ok(dagHtml.includes('width:184px;height:84px'));
+
+      state.graphSelectedNode = 'coder1';
+      renderGraph();
+      assert.ok(el.graphDetailBar.innerHTML.includes('graph-detail-avatar') && el.graphDetailBar.innerHTML.includes('mascot-avatar'));
+
+      // Hive SVG: waiting blue dot (#60a5fa), localized legend, mode-aware aria-label (mascot & initials)
+      const hiveMascot = renderSwarmHive();
+      assert.ok(hiveMascot.includes('aria-label="Teamwork 协作视图"'));
+      assert.ok(hiveMascot.includes('mascot-svg') && hiveMascot.includes('#60a5fa'));
+      assert.ok(hiveMascot.includes('已完成') && hiveMascot.includes('刚刚发送') && hiveMascot.includes('等待前序'));
+      assert.ok(!hiveMascot.includes('Tasks done'));
+
+      // Inspector avatar on both bound workspace and unbound worker, refreshed immediately by setAvatarStyle
+      state.selectedWorkerId = 'w1';
+      renderInspector();
+      assert.ok(el.inspectorBody.innerHTML.includes('inspector-summary-avatar') && el.inspectorBody.innerHTML.includes('mascot-avatar'));
+      setAvatarStyle('initials');
+      assert.ok(el.inspectorBody.innerHTML.includes('inspector-summary-avatar') && !el.inspectorBody.innerHTML.includes('mascot-avatar'));
+      const hiveInitials = renderSwarmHive();
+      assert.ok(!hiveInitials.includes('mascot-svg') && hiveInitials.includes('#60a5fa'));
+      setAvatarStyle('mascot');
+      assert.ok(el.inspectorBody.innerHTML.includes('mascot-avatar'));
+
+      state.selectedWorkerId = 'w2';
+      renderInspector();
+      assert.ok(el.inspectorBody.innerHTML.includes('inspector-summary-avatar') && el.inspectorBody.innerHTML.includes('mascot-avatar'));
+
+      // prefers-reduced-motion respected by #swarmPacketToggleBtn scrollIntoView
+      initSwarmDisplay();
+      const scrollCalls = [];
+      el.taskPacketSection.scrollIntoView = (opts) => scrollCalls.push(opts);
+      el.taskPacketSection.open = false;
+      window.reducedMotion = true;
+      el.swarmPacketToggleBtn.dispatchEvent({ type: 'click' });
+      assert.deepEqual(scrollCalls.at(-1), { block: 'nearest', behavior: 'auto' });
+      el.taskPacketSection.open = false;
+      window.reducedMotion = false;
+      el.swarmPacketToggleBtn.dispatchEvent({ type: 'click' });
+      assert.deepEqual(scrollCalls.at(-1), { block: 'nearest', behavior: 'smooth' });
+    })()''', path='/teamwork')
+
+
+def test_swarm_display_mode_scoped_css_tokens_and_hero_glow():
+    css = (APP.parent / "styles.css").read_text(encoding="utf-8")
+
+    dark_base_idx = css.index('[data-theme="dark"] .swarm-display {')
+    for theme in ("light", "dark"):
+        for mode in ("boost", "teamwork", "swarm"):
+            selector = f'[data-theme="{theme}"] .swarm-display[data-mode="{mode}"] {{'
+            idx = css.index(selector)
+            assert idx > dark_base_idx, f"{selector} must override .swarm-display cascade"
+            block = css[idx : css.index("}", idx)]
+            for token in (
+                "--ag-mode-accent:",
+                "--ag-mode-tint:",
+                "--ag-hero-glow:",
+                "--mode-accent:",
+                "--mode-accent-strong:",
+                "--mode-accent-tint:",
+            ):
+                assert token in block, f"{selector} missing {token}"
+
+    assert "var(--ag-hero-glow" in css
+    assert '.swarm-display[data-mode="boost"] .tab-item.active::after' in css
+    assert '.swarm-display[data-mode="teamwork"] .tab-item.active::after' in css
+
+    for cls in (
+        ".ag-goal-mode-pill",
+        ".ag-mode-exec-pill",
+        ".ag-contract-bar",
+        ".ag-readiness-pill",
+        ".ag-milestone-badge",
+        ".ag-solo-badge",
+        ".ag-rework-badge",
+        ".ag-step-mode-meta",
+        ".ag-step-mode-meta-row",
+        ".ag-challenge-pill",
+        ".ag-timing-pill",
+        ".ag-review-dims",
+        ".ag-review-dim-chip",
+        ".ag-handoff-row",
+        ".ag-owned-paths-pill",
+        ".ag-msg-row.is-handoff",
+        ".swarm-task-node .ag-member-chip",
+        ".swarm-task-list-row .ag-member-chip",
+        ".graph-detail-avatar",
+        ".inspector-summary-avatar",
+    ):
+        assert cls in css, f"Missing shared mode UI CSS class {cls}"
+
+    reduced_tail = css[css.rindex("@media (prefers-reduced-motion: reduce)") :]
+    assert ".ag-contract-bar button" in reduced_tail
+    assert ".ag-msg-row.is-handoff" in reduced_tail
+
+
+
 
 

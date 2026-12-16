@@ -26,7 +26,50 @@
     teamwork: '明确需求和文件分工，再开发、验收与合并。',
     swarm: '多名执行者并行推进，通过消息板持续协调。',
   };
+  const MODE_UI_PROFILE = {
+    boost: {
+      mascotVariant: 'worker-3',
+      stepsHeading: '执行步骤',
+      activeUnit: '个步骤进行中',
+      expandTitle: '展开步骤详情',
+      collapseTitle: '收起步骤详情',
+      hiveAriaLabel: 'Boost 执行视图',
+    },
+    teamwork: {
+      mascotVariant: 'worker-0',
+      stepsHeading: '分工步骤',
+      activeUnit: '个步骤进行中',
+      expandTitle: '展开步骤详情',
+      collapseTitle: '收起步骤详情',
+      hiveAriaLabel: 'Teamwork 协作视图',
+    },
+    swarm: {
+      mascotVariant: 'coordinator',
+      stepsHeading: '工作线程',
+      activeUnit: '个线程进行中',
+      expandTitle: '展开线程详情',
+      collapseTitle: '收起线程详情',
+      hiveAriaLabel: '蜂巢任务视图',
+    },
+  };
   const PAGE_MODE = window.location.pathname.replace(/^\/|\/$/g, '') || null;
+
+  function getModeUiProfile(mode) {
+    const key = String(mode || PAGE_MODE || 'swarm').toLowerCase();
+    return MODE_UI_PROFILE[key] || MODE_UI_PROFILE.swarm;
+  }
+
+  function modeMascotVariant(mode) {
+    return getModeUiProfile(mode).mascotVariant;
+  }
+
+  function syncModeChromeMascot(mode) {
+    const mv = modeMascotVariant(mode);
+    const icons = document.querySelectorAll?.('.swarm-tab-icon, .sidebar-swarm-icon') || [];
+    for (const icon of icons) {
+      icon?.setAttribute?.('data-mv', mv);
+    }
+  }
 
   const RUN_STATUS_LABELS = {
     active: '进行中',
@@ -146,6 +189,11 @@
     overviewExpanded: new Set(),
     diffErrors: new Map(),
     sending: false,
+    humanMessageStates: {},
+    humanDrafts: new Map(),
+    humanDraftRunId: null,
+    humanTargetMode: 'coordinator',
+    humanAdvancedOpen: false,
     projects: [],
     selectedProjectId: null,
     runs: [],
@@ -186,6 +234,8 @@
     selectedWorkerId: null,
     diffByWorkspace: new Map(),
     diffRequests: new Map(),
+    diffOpenFilesByWorkspace: new Map(),
+    inspectorDetailsOpen: new Set(),
     mergePreviewByWorkspace: new Map(),
     inspectorBannerByWorkspace: new Map(),
     diffWrap: false,
@@ -346,13 +396,20 @@
     boardShowWorkflowLabel: document.getElementById('boardShowWorkflowLabel'),
     boardShowWorkflowToggle: document.getElementById('boardShowWorkflowToggle'),
     boardFeed: document.getElementById('boardFeed'),
+    boardReadonlyNotice: document.getElementById('boardReadonlyNotice'),
 
     humanMessageForm: document.getElementById('humanMessageForm'),
     humanMessageInput: document.getElementById('humanMessageInput'),
+    humanTargetGroup: document.getElementById('humanTargetGroup'),
+    humanTargetCoordinatorBtn: document.getElementById('humanTargetCoordinatorBtn'),
+    humanTargetMemberBtn: document.getElementById('humanTargetMemberBtn'),
+    humanMemberField: document.getElementById('humanMemberField'),
+    humanAdvancedToggleBtn: document.getElementById('humanAdvancedToggleBtn'),
+    humanAdvancedChannelPanel: document.getElementById('humanAdvancedChannelPanel'),
     humanChannelSelect: document.getElementById('humanChannelSelect'),
     humanChannelCustom: document.getElementById('humanChannelCustom'),
     humanMentionSelect: document.getElementById('humanMentionSelect'),
-    humanMentionCustom: document.getElementById('humanMentionCustom'),
+    humanTargetHint: document.getElementById('humanTargetHint'),
     humanSendBtn: document.getElementById('humanSendBtn'),
 
     taskPacketHeading: document.getElementById('taskPacketHeading'),
@@ -462,6 +519,162 @@
 
   function isRunEnded() {
     return ['completed', 'archived', 'failed'].includes(String(state.run?.status || '').toLowerCase());
+  }
+
+  function canSendHumanMessage() {
+    return state.loadState === 'ready' && String(state.run?.status || '').toLowerCase() === 'active';
+  }
+
+  function getRelayableHumanWorkers() {
+    const seen = new Set();
+    const list = [];
+    for (const w of state.workers) {
+      if (!w || !w.name) continue;
+      const agentId = String(w.agent_id || '').trim();
+      const status = String(w.status || '').toLowerCase();
+      if (!agentId || status === 'stopped' || status === 'killed') continue;
+      const handle = normalizeHandle(w.name);
+      if (!handle || seen.has(handle)) continue;
+      seen.add(handle);
+      list.push({ worker: w, handle });
+    }
+    return list.sort((a, b) => a.handle.localeCompare(b.handle));
+  }
+
+  function saveHumanDraft(runId = state.humanDraftRunId || state.selectedRunId) {
+    if (!runId || !el.humanMessageInput) return;
+    const key = String(runId);
+    const val = el.humanMessageInput.value || '';
+    if (val) state.humanDrafts.set(key, val);
+    else state.humanDrafts.delete(key);
+  }
+
+  function syncHumanDraftForRun(nextRunId, explicitPrevRunId = null) {
+    const prevKey = state.humanDraftRunId
+      ? String(state.humanDraftRunId)
+      : (explicitPrevRunId ? String(explicitPrevRunId) : '');
+    const nextKey = nextRunId ? String(nextRunId) : '';
+    if (prevKey === nextKey) {
+      if (nextKey) state.humanDraftRunId = nextKey;
+      return;
+    }
+    if (prevKey && el.humanMessageInput) {
+      const currentVal = el.humanMessageInput.value || '';
+      if (currentVal) state.humanDrafts.set(prevKey, currentVal);
+      else state.humanDrafts.delete(prevKey);
+    }
+    state.humanDraftRunId = nextKey || null;
+    if (el.humanMessageInput) {
+      el.humanMessageInput.value = nextKey ? (state.humanDrafts.get(nextKey) || '') : '';
+    }
+  }
+
+  function syncHumanSendButtonState() {
+    if (!el.humanSendBtn) return;
+    const allowed = canSendHumanMessage();
+    const memberBlocked = state.humanTargetMode === 'member' && !normalizeHandle(el.humanMentionSelect?.value);
+    el.humanSendBtn.disabled = !allowed || state.sending || memberBlocked;
+  }
+
+  function syncHumanComposerControls() {
+    const isMember = state.humanTargetMode === 'member';
+    if (el.humanTargetCoordinatorBtn) {
+      el.humanTargetCoordinatorBtn.classList.toggle('active', !isMember);
+      el.humanTargetCoordinatorBtn.setAttribute('aria-checked', String(!isMember));
+    }
+    if (el.humanTargetMemberBtn) {
+      el.humanTargetMemberBtn.classList.toggle('active', isMember);
+      el.humanTargetMemberBtn.setAttribute('aria-checked', String(isMember));
+    }
+    if (el.humanMemberField) {
+      el.humanMemberField.classList.toggle('hidden', !isMember);
+    }
+    if (el.humanAdvancedToggleBtn) {
+      const rawCh = el.humanChannelSelect?.value === '__custom__'
+        ? String(el.humanChannelCustom?.value || '').trim()
+        : String(el.humanChannelSelect?.value || 'human');
+      const activeCh = normalizeChannel(rawCh || 'human');
+      el.humanAdvancedToggleBtn.setAttribute('aria-expanded', String(state.humanAdvancedOpen));
+      el.humanAdvancedToggleBtn.textContent = activeCh && activeCh !== 'human' ? `高级 · #${activeCh}` : '高级';
+    }
+    if (el.humanAdvancedChannelPanel) {
+      el.humanAdvancedChannelPanel.classList.toggle('hidden', !state.humanAdvancedOpen);
+    }
+    if (el.humanTargetHint) {
+      if (!isMember) {
+        el.humanTargetHint.textContent = '由协调者读取后统筹决策，不会直接发给单个子代理';
+        el.humanTargetHint.classList.remove('is-warning');
+      } else {
+        const selected = normalizeHandle(el.humanMentionSelect?.value);
+        if (selected) {
+          el.humanTargetHint.textContent = `将由协调者按序转达给 @${selected}（下次轮询生效）`;
+          el.humanTargetHint.classList.remove('is-warning');
+        } else {
+          el.humanTargetHint.textContent = '当前没有可转达的活跃绑定成员，请先切换为「发给协调者」';
+          el.humanTargetHint.classList.add('is-warning');
+        }
+      }
+    }
+    syncHumanSendButtonState();
+  }
+
+  function setHumanTargetMode(mode) {
+    state.humanTargetMode = mode === 'member' ? 'member' : 'coordinator';
+    syncHumanComposerControls();
+  }
+
+  function setHumanAdvancedOpen(open) {
+    state.humanAdvancedOpen = Boolean(open);
+    syncHumanComposerControls();
+  }
+
+  function syncHumanComposerVisibility(opts = {}) {
+    const allowed = canSendHumanMessage();
+    const endedReady = state.loadState === 'ready' && isRunEnded();
+    if (el.boardReadonlyNotice) {
+      el.boardReadonlyNotice.classList.toggle('hidden', !endedReady);
+    }
+    if (!el.humanComposerDock) return;
+    if (!allowed) {
+      const hadFocus = el.humanComposerDock.contains(document.activeElement);
+      clearSwarmIdleTimer(swarmIdle.bottom);
+      state.swarmBottomOpen = false;
+      el.humanComposerDock.open = false;
+      el.humanComposerDock.inert = true;
+      el.humanComposerDock.classList.add('hidden');
+      el.dashboardShell?.classList.remove('is-bottom-open', 'is-bottom-pinned');
+      el.swarmBottomEdge?.classList.add('hidden');
+      el.swarmBottomEdge?.setAttribute('aria-expanded', 'false');
+      setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, false);
+      if (hadFocus && !swarmDialogOpen()) {
+        document.activeElement?.blur?.();
+      }
+      syncHumanSendButtonState();
+      return;
+    }
+    const wasHidden = el.humanComposerDock.classList.contains('hidden');
+    el.humanComposerDock.classList.remove('hidden');
+    if (state.swarmDisplayMounted) {
+      const auto = Boolean(swarmAutoChrome());
+      el.swarmBottomEdge?.classList.toggle('hidden', !auto);
+      el.dashboardShell?.classList.toggle('is-bottom-pinned', auto && state.swarmBottomPinned);
+      setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, auto);
+      if (wasHidden || opts.forceResetOpen) {
+        setSwarmBottomOpen(!auto || state.swarmBottomPinned, false);
+      } else {
+        const effectiveOpen = Boolean(state.swarmBottomOpen || !auto || state.swarmBottomPinned);
+        state.swarmBottomOpen = effectiveOpen;
+        el.dashboardShell?.classList.toggle('is-bottom-open', effectiveOpen);
+        el.humanComposerDock.inert = Boolean(auto && !effectiveOpen);
+        el.swarmBottomEdge?.setAttribute('aria-expanded', String(effectiveOpen));
+      }
+    } else {
+      el.humanComposerDock.inert = false;
+      el.swarmBottomEdge?.classList.add('hidden');
+      el.dashboardShell?.classList.remove('is-bottom-open', 'is-bottom-pinned');
+      setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, false);
+    }
+    syncHumanComposerControls();
   }
 
   function isSwarmDashboard() {
@@ -728,6 +941,14 @@
       minute: '2-digit',
       second: '2-digit',
     });
+  }
+
+  function formatDateTimeMinute(raw) {
+    const ms = parseTimestampMs(raw);
+    if (ms === null) return '';
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function shortId(id) {
@@ -1013,6 +1234,7 @@
     if (!source) return [];
     const raw =
       source.status_files ??
+      source.file_statuses ??
       source.git_status ??
       source.changed_files ??
       source.files ??
@@ -1722,6 +1944,8 @@
     state.diffRequests.clear();
     state.diffByWorkspace.clear();
     state.diffErrors.clear();
+    state.diffOpenFilesByWorkspace.clear();
+    state.inspectorDetailsOpen.clear();
     state.mergePreviewByWorkspace.clear();
     state.inspectorBannerByWorkspace.clear();
     closeEventSource();
@@ -1745,6 +1969,10 @@
     state.controlRequests = [];
     state.workspaces = [];
     state.messages = [];
+    state.humanMessageStates = {};
+    if (!state.selectedRunId) {
+      syncHumanDraftForRun(null);
+    }
     state.boardConfirmedSeq = null;
     state.boardBeforeSeq = null;
     state.boardTotal = null;
@@ -1773,7 +2001,16 @@
   }
 
   async function selectRun(runId) {
-    if (String(state.selectedRunId) !== String(runId)) {
+    const prevRunId = state.selectedRunId;
+    if (String(prevRunId) !== String(runId)) {
+      syncHumanDraftForRun(runId, prevRunId);
+      state.humanTargetMode = 'coordinator';
+      state.humanAdvancedOpen = false;
+      if (el.humanChannelSelect) el.humanChannelSelect.value = 'human';
+      if (el.humanChannelCustom) {
+        el.humanChannelCustom.value = '';
+        el.humanChannelCustom.classList.add('hidden');
+      }
       resetSwarmIdleTimers();
       state.expandedMessages.clear();
       state.overviewExpanded.clear();
@@ -1906,6 +2143,9 @@
       }
     }
     state.run = run;
+    if (run?.id && state.humanDraftRunId === null) {
+      state.humanDraftRunId = String(run.id);
+    }
     if (isSwarmDashboard() && state.loadState !== 'ready') state.graphExpandAll = false;
     if (run?.session_id) {
       state.selectedSessionId = run.session_id;
@@ -1914,6 +2154,9 @@
     state.workflow = snap.workflow ?? null;
     state.inbox = snap.inbox ?? null;
     state.nativeActions = snap.native_actions ?? null;
+    state.humanMessageStates = snap.human_message_states && typeof snap.human_message_states === 'object'
+      ? { ...snap.human_message_states }
+      : {};
     state.progressStatus = snap.progress_status ?? null;
     state.resumeContext = snap.resume_context ?? null;
     state.planReadiness = snap.plan_readiness ?? null;
@@ -2419,7 +2662,7 @@
     const selectedWs = getWorkerWorkspace(selectedWorker);
     if (selectedWs && String(selectedWs.id) === String(ws.id)) {
       renderInspector();
-      if (state.inspectorOpen && ws.status !== 'cleaned') {
+      if (state.inspectorOpen) {
         loadWorkspaceDiff(ws.id, { silent: true });
       }
     }
@@ -2452,6 +2695,9 @@
       renderWorkers();
       renderRelationshipTab();
       renderInspector();
+      if (prevStatus === 'active' && isRunEnded() && state.selectedRunId && Object.keys(state.humanMessageStates || {}).length > 0) {
+        void refreshSnapshot(state.selectedRunId, { silent: true });
+      }
     }
   }
 
@@ -2537,7 +2783,10 @@
     el.swarmPacketToggleBtn?.addEventListener('click', () => {
       el.taskPacketSection.open = !el.taskPacketSection.open;
       el.swarmPacketToggleBtn.setAttribute('aria-expanded', String(el.taskPacketSection.open));
-      if (el.taskPacketSection.open) el.taskPacketSection.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      if (el.taskPacketSection.open) {
+        const reduced = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+        el.taskPacketSection.scrollIntoView?.({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' });
+      }
     });
     el.taskPacketSection?.addEventListener('toggle', () => {
       el.swarmPacketToggleBtn?.setAttribute('aria-expanded', String(el.taskPacketSection.open));
@@ -2583,7 +2832,6 @@
     el.dashboardShell.classList.toggle('swarm-display', mounted);
     el.taskPacketSection.open = !mounted;
     el.swarmPacketToggleBtn?.setAttribute('aria-expanded', String(el.taskPacketSection.open));
-    el.humanComposerDock.classList.remove('hidden');
     for (const control of [
       el.swarmMoreBtn, el.swarmSidebarFilters, el.swarmBoardFilterBtn,
       el.boardShowWorkflowLabel, el.swarmMemberToolbar, el.swarmGraphPaceControls,
@@ -2599,7 +2847,6 @@
     } else {
       el.toggleSidebarBtn.removeAttribute('aria-label');
       el.contextSidebar.inert = false;
-      el.humanComposerDock.inert = false;
       el.dashboardShell.classList.remove(
         'swarm-auto-chrome', 'is-topbar-pinned', 'is-sidebar-pinned',
         'is-bottom-pinned', 'is-bottom-open', 'is-inspector-pinned', 'is-inspector-open', 'is-sidebar-open',
@@ -2613,6 +2860,7 @@
       }
       setSwarmTopbarOpen(true, false);
       setSidebarOpen(state.swarmLegacySidebar);
+      syncHumanComposerVisibility();
       el.swarmStorageRisk.classList.add('hidden');
       el.swarmWorkspaceRisk.classList.add('hidden');
     }
@@ -2668,7 +2916,7 @@
         swarmInput.down.size || swarmInput.dragging || swarmInput.composing) return false;
     if (name === 'top' && (!state.swarmTopbarOpen || state.swarmTopbarPinned || !el.exportMenu.classList.contains('hidden'))) return false;
     if (name === 'sidebar' && (!state.sidebarOpen || state.swarmSidebarPinned || state.projectPopoverOpen)) return false;
-    if (name === 'bottom' && (!state.swarmBottomOpen || state.swarmBottomPinned)) return false;
+    if (name === 'bottom' && (!canSendHumanMessage() || !state.swarmBottomOpen || state.swarmBottomPinned)) return false;
     if (name === 'right' && (!state.inspectorOpen || state.swarmInspectorPinned)) return false;
     return !isPointerInSwarmLayer(layer) && !isSwarmLayerActiveInput(layer, focused);
   }
@@ -2788,19 +3036,21 @@
       renderWorkers();
       renderBoardFeed();
       renderRelationshipTab();
+      renderInspector();
     }
     renderRunSidebar();
   }
 
   function renderSwarmDisplayPreference() {
     const auto = Boolean(swarmAutoChrome());
+    const allowBottom = canSendHumanMessage();
     el.dashboardShell.classList.toggle('is-topbar-pinned', auto && state.swarmTopbarPinned);
     el.dashboardShell.classList.toggle('is-sidebar-pinned', auto && state.swarmSidebarPinned);
-    el.dashboardShell.classList.toggle('is-bottom-pinned', auto && state.swarmBottomPinned);
+    el.dashboardShell.classList.toggle('is-bottom-pinned', auto && state.swarmBottomPinned && allowBottom);
     el.dashboardShell.classList.toggle('is-inspector-pinned', auto && state.swarmInspectorPinned);
     setPinButtonState(el.swarmPinTopBtn, state.swarmTopbarPinned, auto);
     setPinButtonState(el.swarmPinSidebarBtn, state.swarmSidebarPinned, auto);
-    setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, auto);
+    setPinButtonState(el.swarmPinBottomBtn, state.swarmBottomPinned, auto && allowBottom);
     setPinButtonState(el.swarmPinRightBtn, state.swarmInspectorPinned, auto);
     syncAvatarStylePreference();
   }
@@ -2809,13 +3059,13 @@
     resetSwarmIdleTimers(false);
     const auto = Boolean(swarmAutoChrome());
     el.dashboardShell.classList.toggle('swarm-auto-chrome', auto);
-    for (const edge of [el.swarmTopEdge, el.swarmLeftEdge, el.swarmRightEdge, el.swarmBottomEdge]) {
+    for (const edge of [el.swarmTopEdge, el.swarmLeftEdge, el.swarmRightEdge]) {
       edge?.classList.toggle('hidden', !auto);
     }
     renderSwarmDisplayPreference();
     setSwarmTopbarOpen(!auto || state.swarmTopbarPinned, false);
     setSidebarOpen(auto ? state.swarmSidebarPinned : window.innerWidth > 1080, false);
-    setSwarmBottomOpen(!auto || state.swarmBottomPinned, false);
+    syncHumanComposerVisibility({ forceResetOpen: true });
     if (auto && state.swarmInspectorPinned && !state.inspectorOpen) {
       setInspectorOpen(true);
     }
@@ -2836,6 +3086,19 @@
   }
 
   function setSwarmBottomOpen(open, returnFocus = true) {
+    if (!canSendHumanMessage()) {
+      clearSwarmIdleTimer(swarmIdle.bottom);
+      state.swarmBottomOpen = false;
+      el.dashboardShell?.classList.remove('is-bottom-open', 'is-bottom-pinned');
+      if (el.humanComposerDock) {
+        el.humanComposerDock.open = false;
+        el.humanComposerDock.inert = true;
+        el.humanComposerDock.classList.add('hidden');
+      }
+      el.swarmBottomEdge?.classList.add('hidden');
+      el.swarmBottomEdge?.setAttribute('aria-expanded', 'false');
+      return;
+    }
     const effectiveOpen = Boolean(open || (swarmAutoChrome() && state.swarmBottomPinned));
     const hadFocus = el.humanComposerDock.contains(document.activeElement);
     state.swarmBottomOpen = effectiveOpen;
@@ -2858,6 +3121,7 @@
       renderSwarmDisplayPreference();
       setSidebarOpen(true, false);
     } else if (edge === 'bottom') {
+      if (!canSendHumanMessage()) return;
       clearSwarmIdleTimer(swarmIdle.bottom);
       state.swarmBottomPinned = !state.swarmBottomPinned;
       renderSwarmDisplayPreference();
@@ -2890,7 +3154,7 @@
       if (!trigger) continue;
       trigger.addEventListener('pointerenter', (evt) => {
         if (!swarmAutoChrome() || evt.pointerType === 'touch' || swarmDialogOpen()) return;
-        if (trigger === el.swarmBottomEdge && Date.now() < swarmBottomHoverSuppress.until) return;
+        if (trigger === el.swarmBottomEdge && (!canSendHumanMessage() || Date.now() < swarmBottomHoverSuppress.until)) return;
         swarmInput.insideWindow = true;
         swarmInput.pointer = trigger;
         swarmInput.touch = false;
@@ -2899,7 +3163,10 @@
       });
       trigger.addEventListener('click', (evt) => {
         if (!swarmAutoChrome() || swarmDialogOpen()) return;
-        if (trigger === el.swarmBottomEdge) swarmBottomHoverSuppress.until = 0;
+        if (trigger === el.swarmBottomEdge) {
+          if (!canSendHumanMessage()) return;
+          swarmBottomHoverSuppress.until = 0;
+        }
         reveal();
         if (trigger === el.swarmBottomEdge) {
           if (el.humanComposerDock) el.humanComposerDock.open = true;
@@ -2913,6 +3180,10 @@
       swarmBottomHoverSuppress.until = Date.now() + 500;
     });
     el.humanComposerDock?.addEventListener('toggle', () => {
+      if (!canSendHumanMessage()) {
+        el.humanComposerDock.open = false;
+        return;
+      }
       if (!state.swarmDisplayMounted || !el.humanComposerDock.open) return;
       if (state.swarmBottomOpen) el.humanMessageInput?.focus();
     });
@@ -3226,7 +3497,7 @@
     const metadata = `
         <div class="run-sidebar-meta">
           ${withSession && r.session_seq ? `<span class="mono tabular">#${escapeHtml(r.session_seq)}</span>` : ''}
-          ${withSession && r.mode ? `<span class="chip-tag ${getModeTone(r.mode)}">${r.mode === 'swarm' ? '<span class="mascot-mini-icon" data-mv="coordinator" data-mc="head" aria-hidden="true"></span>' : ''}${escapeHtml(MODE_BADGES[r.mode])}</span>` : ''}
+          ${withSession && r.mode ? `<span class="chip-tag ${getModeTone(r.mode)}"><span class="mascot-mini-icon" data-mv="${escapeHtml(modeMascotVariant(r.mode))}" data-mc="head" aria-hidden="true"></span>${escapeHtml(MODE_BADGES[r.mode])}</span>` : ''}
           <span class="chip-tag ${getRunStatusTone(status)}">${escapeHtml(labelRunStatus(status))}</span>
           ${runModelHtml}
           <span class="mono tabular">${escapeHtml(updated || shortId(r.id))}</span>
@@ -3920,6 +4191,7 @@
     if (effectiveMode && el.dashboardShell?.setAttribute) {
       el.dashboardShell.setAttribute('data-mode', effectiveMode);
     }
+    syncModeChromeMascot(effectiveMode);
     el.dashboardShell.classList.toggle('swarm-dashboard', isSwarmDashboard());
     el.contextStatus.textContent = state.snapshotSyncError ? `同步失败，当前显示上次成功加载的快照：${state.snapshotSyncError}` :
       state.loadState === 'error' ? `加载失败：${state.loadError}。可切换项目或入口，也可点击「立即同步」重试。` : state.loadState === 'loading' ? '正在加载所选任务…' : '';
@@ -3976,7 +4248,7 @@
       el.exportMenuBtn.disabled = true;
       el.exportMdBtn.disabled = true;
       el.exportJsonBtn.disabled = true;
-      el.humanSendBtn.disabled = true;
+      syncHumanComposerVisibility();
       closeExportMenu();
       return;
     }
@@ -4026,7 +4298,7 @@
     el.exportMenuBtn.disabled = !ready;
     el.exportMdBtn.disabled = !ready;
     el.exportJsonBtn.disabled = !ready;
-    el.humanSendBtn.disabled = !ready || state.sending;
+    syncHumanComposerVisibility();
   }
 
   function renderTabCounts() {
@@ -4125,7 +4397,7 @@
       el.taskPacketHeading.textContent = '任务包';
       el.taskPacketMeta.innerHTML = '';
       el.taskPacketCriteriaCount.textContent = '';
-      el.taskPacketBody.innerHTML = '<div class="empty-state">当前运行任务尚未冻结任务包，选择已有任务包或等待主协调者下发。</div>';
+      el.taskPacketBody.innerHTML = renderMascotEmptyState('当前运行任务尚未冻结任务包，选择已有任务包或等待主协调者下发。');
       return;
     }
 
@@ -4168,16 +4440,9 @@
     `;
   }
 
-  function renderFileOwnershipMatrix(ownership) {
-    if (!ownership) {
-      return '<div class="muted-caption">暂未登记文件所有权矩阵。</div>';
-    }
-
-    if (typeof ownership === 'string') {
-      return `<p class="tp-goal-text">${escapeHtml(ownership)}</p>`;
-    }
-
+  function parseFileOwnershipRows(ownership) {
     const rows = [];
+    if (!ownership || typeof ownership === 'string') return rows;
     if (Array.isArray(ownership)) {
       for (const item of ownership) {
         if (typeof item === 'string') {
@@ -4203,6 +4468,60 @@
         }
       }
     }
+    return rows;
+  }
+
+  function getMemberOwnedPaths(name) {
+    const target = normalizeHandle(name || '').toLowerCase();
+    if (!target || !state.taskPacket) return [];
+    const ownershipRaw = state.taskPacket.file_ownership !== undefined
+      ? state.taskPacket.file_ownership
+      : state.taskPacket.file_ownership_json;
+    const ownership = safeJsonParse(ownershipRaw, null);
+    const rows = parseFileOwnershipRows(ownership);
+    const paths = [];
+    const seen = new Set();
+    for (const row of rows) {
+      const ownerKey = normalizeHandle(row.owner).toLowerCase();
+      if (ownerKey !== target) continue;
+      for (const f of row.files || []) {
+        const text = typeof f === 'object' ? JSON.stringify(f) : String(f || '').trim();
+        if (text && !seen.has(text)) {
+          seen.add(text);
+          paths.push(text);
+        }
+      }
+    }
+    return paths;
+  }
+
+  function getOwnershipSummary() {
+    if (!state.taskPacket) return { ownerCount: 0, pathCount: 0 };
+    const ownershipRaw = state.taskPacket.file_ownership !== undefined
+      ? state.taskPacket.file_ownership
+      : state.taskPacket.file_ownership_json;
+    const ownership = safeJsonParse(ownershipRaw, null);
+    const rows = parseFileOwnershipRows(ownership);
+    const owners = new Set();
+    let pathCount = 0;
+    for (const row of rows) {
+      const clean = normalizeHandle(row.owner).toLowerCase();
+      if (clean && !['shared', 'unassigned'].includes(clean)) owners.add(clean);
+      pathCount += (row.files || []).filter(Boolean).length;
+    }
+    return { ownerCount: owners.size, pathCount };
+  }
+
+  function renderFileOwnershipMatrix(ownership) {
+    if (!ownership) {
+      return '<div class="muted-caption">暂未登记文件所有权矩阵。</div>';
+    }
+
+    if (typeof ownership === 'string') {
+      return `<p class="tp-goal-text">${escapeHtml(ownership)}</p>`;
+    }
+
+    const rows = parseFileOwnershipRows(ownership);
 
     if (rows.length === 0) {
       return '<div class="muted-caption">文件所有权矩阵为空。</div>';
@@ -4222,12 +4541,19 @@
             ${rows
               .map((r) => {
                 const cleanOwner = normalizeHandle(r.owner);
-                const ownerDisplay = cleanOwner && !['shared', 'unassigned'].includes(cleanOwner.toLowerCase())
+                const lowerOwner = cleanOwner.toLowerCase();
+                const isNamedOwner = Boolean(cleanOwner && !['shared', 'unassigned'].includes(lowerOwner));
+                const ownerDisplay = isNamedOwner
                   ? `@${cleanOwner}`
-                  : (cleanOwner.toLowerCase() === 'shared' ? '共享' : '未分配');
+                  : (lowerOwner === 'shared' ? '共享' : '未分配');
+                const ownerWorker = isNamedOwner ? findSwarmOverviewWorker(cleanOwner) : null;
+                const ownerRole = ownerWorker?.role || (lowerOwner === 'coordinator' ? 'coordinator' : 'unknown');
+                const ownerCellHtml = isNamedOwner
+                  ? `<span class="ag-member-chip" title="@${escapeHtml(cleanOwner)}">${renderSwarmAvatar(cleanOwner, ownerRole, 'xs', null)}<span class="ag-member-chip-name mono">@${escapeHtml(cleanOwner)}</span></span>`
+                  : escapeHtml(ownerDisplay);
                 return `
                   <tr>
-                    <td class="ownership-col-member mono">${escapeHtml(ownerDisplay)}</td>
+                    <td class="ownership-col-member mono">${ownerCellHtml}</td>
                     <td class="ownership-col-role">${escapeHtml(r.roleLabel)}</td>
                     <td>
                       <div class="ownership-paths">
@@ -4572,11 +4898,13 @@
       const hasHostObs = Boolean(hostObservation(w));
       const hostObs = (!endedOrRetired || hasHostObs) ? renderHostObservation(w) : '';
       const effortChip = renderEffortPlanChip(w);
+      const ownedPaths = getMemberOwnedPaths(handle);
       const wsInfo = ws && (unmergedCount > 0 || (!endedOrRetired && unmergedCount !== null))
         ? `<span>${unmergedCount > 0 ? `${unmergedCount} 处变更` : '无未合入变更'}</span>`
         : (!endedOrRetired && ws ? '<span>工作区未检查</span>' : '');
       const extraBits = [
         assignedSteps?.length ? `<span>步骤：${assignedSteps.map(swarmStepButton).join(' ')}</span>` : '',
+        ownedPaths.length ? `<span class="ag-owned-paths-pill" title="${escapeHtml(ownedPaths.join('\n'))}">负责 ${ownedPaths.length} 处路径</span>` : '',
         port ? `<span class="mono">:${escapeHtml(port)}</span>` : '',
         wsInfo,
         hostObs ? `<span>${hostObs}</span>` : '',
@@ -4684,19 +5012,94 @@
     `;
   }
 
-  function renderSwarmCoordinatorMemberRow() {
+  function renderSwarmCoordinatorMemberRow(registeredCoord = null) {
     const run = state.run;
     if (!run) return '';
     const latest = state.messages.findLast((msg) => normalizeHandle(msg.sender).toLowerCase() === 'coordinator');
     const rm = resolveRunModels(run);
-    const model = rm.liveModel || rm.primaryModel;
-    const effort = rm.liveModel ? rm.liveEffort : rm.primaryEffort;
-    const modelBadge = model ? renderModelBadge(model, effort, {
-      source: rm.liveModel ? 'live' : rm.primarySource,
-      provider: run.codex_model_provider,
-      threadId: run.session_id,
+    const coordModel = registeredCoord?.model || rm.liveModel || rm.primaryModel;
+    const coordEffort = registeredCoord?.model
+      ? registeredCoord.reasoning_effort
+      : (rm.liveModel ? rm.liveEffort : rm.primaryEffort);
+    const modelBadge = coordModel ? renderModelBadge(coordModel, coordEffort, {
+      source: registeredCoord?.model ? (registeredCoord.model_source || 'snapshot') : (rm.liveModel ? 'live' : rm.primarySource),
+      provider: registeredCoord?.model_provider || run.codex_model_provider,
+      threadId: registeredCoord?.codex_thread_id || run.session_id,
       compact: true,
     }) : '';
+    const ownedPaths = getMemberOwnedPaths('coordinator');
+    if (registeredCoord) {
+      const isSelected = String(registeredCoord.id) === String(state.selectedWorkerId);
+      const stalled = isWorkerStalled(registeredCoord);
+      const ws = getWorkerWorkspace(registeredCoord);
+      const port = registeredCoord.assigned_port ?? ws?.assigned_port ?? null;
+      const ageSec = getHeartbeatAgeSec(registeredCoord.last_heartbeat_at);
+      const unmergedCount = getWorkspaceUnmergedCount(ws, registeredCoord);
+      const status = String(registeredCoord.status || 'waiting').toLowerCase();
+      const taskLine = String(registeredCoord.current_task || '').trim();
+      const latestSummary = latest ? messageSummary(latest) : '';
+      const summaryLine = latestSummary || taskLine || state.taskPacket?.goal || run.trigger_prompt || '主协调者负责编排、验收门禁与集成收尾。';
+      const showTaskThirdLine = Boolean(taskLine && latestSummary && taskLine !== latestSummary);
+      const showHeartbeat = (!isRunEnded() && (status === 'working' || status === 'waiting')) || stalled;
+      const hostObs = renderHostObservation(registeredCoord);
+      const assignedSteps = state.workflow?.steps.filter((step) => step.owner === registeredCoord.name || step.verifier === registeredCoord.name) || [];
+      const wsInfo = ws && unmergedCount !== null
+        ? `<span>${unmergedCount > 0 ? `${unmergedCount} 处变更` : '无未合入变更'}</span>`
+        : (ws ? '<span>工作区未检查</span>' : '');
+      const extraBits = [
+        assignedSteps.length ? `<span>步骤：${assignedSteps.map(swarmStepButton).join(' ')}</span>` : '',
+        ownedPaths.length ? `<span class="ag-owned-paths-pill" title="${escapeHtml(ownedPaths.join('\n'))}">负责 ${ownedPaths.length} 处路径</span>` : '',
+        port ? `<span class="mono">:${escapeHtml(port)}</span>` : '',
+        wsInfo,
+        hostObs ? `<span>${hostObs}</span>` : '',
+      ].filter(Boolean);
+      const rightMetaParts = [
+        modelBadge,
+        showHeartbeat ? `<span
+          class="pill-badge heartbeat-age ${stalled ? 'tint-warning' : 'tint-muted'}"
+          data-heartbeat="${escapeHtml(registeredCoord.last_heartbeat_at || '')}"
+          data-threshold="${escapeHtml(registeredCoord.stall_threshold_sec || 300)}"
+          data-status="${escapeHtml(status)}"
+          data-alerted="${registeredCoord.stalled_alerted ? '1' : '0'}"
+        >${escapeHtml(formatAge(ageSec))}</span>` : '',
+        latest ? `<span class="mono">#${escapeHtml(latest.seq)}</span>` : '',
+      ].filter(Boolean);
+      const subTree = Array.isArray(registeredCoord.subagents) && registeredCoord.subagents.length > 0
+        ? renderSubagentTree(registeredCoord.subagents, false)
+        : '';
+      return `
+        <div class="member-list-item" role="listitem">
+          <button
+            type="button"
+            class="member-row ${isSelected ? 'selected' : ''}"
+            data-worker-id="${escapeHtml(registeredCoord.id)}"
+          >
+            ${renderSwarmAvatar('coordinator', 'coordinator', 'md', mascotStateOf(registeredCoord))}
+            <div class="ag-member-body">
+              <div class="ag-member-top">
+                <div class="ag-member-id-wrap">
+                  <span class="ag-member-handle">@coordinator</span>
+                  <span class="ag-member-role-desc">协调者</span>
+                  ${renderEffortPlanChip(registeredCoord)}
+                  ${renderMemberStatusPill(status, false)}
+                  ${stalled ? '<span class="pill-badge tint-warning">心跳过期 · 待观察</span>' : ''}
+                </div>
+                <div class="ag-member-right-meta tabular">
+                  ${rightMetaParts.join('<span aria-hidden="true">·</span>')}
+                </div>
+              </div>
+              <p class="ag-member-summary">${escapeHtml(summaryLine)}</p>
+              ${showTaskThirdLine ? `<p class="ag-member-task" title="${escapeHtml(taskLine)}"><span class="ag-member-task-k">当前任务</span>${escapeHtml(taskLine)}</p>` : ''}
+            </div>
+          </button>
+          ${extraBits.length || latest ? `<div class="ag-member-extra">
+            ${extraBits.join('<span aria-hidden="true">·</span>')}
+            ${latest ? `<button type="button" class="ag-member-seq-btn" data-open-seq="${escapeHtml(latest.seq)}">查看 #${escapeHtml(latest.seq)}</button>` : ''}
+          </div>` : ''}
+          ${subTree}
+        </div>
+      `;
+    }
     const summary = latest ? messageSummary(latest) : (state.taskPacket?.goal || run.trigger_prompt || '主协调者负责编排、验收门禁与集成收尾。');
     const goalLine = String(state.taskPacket?.goal || '').trim();
     const showCoordTask = Boolean(latest && goalLine && goalLine !== summary);
@@ -4709,6 +5112,7 @@
               <div class="ag-member-id-wrap">
                 <span class="ag-member-handle">@coordinator</span>
                 <span class="ag-member-role-desc">协调者</span>
+                ${ownedPaths.length ? `<span class="ag-owned-paths-pill" title="${escapeHtml(ownedPaths.join('\n'))}">负责 ${ownedPaths.length} 处路径</span>` : ''}
               </div>
               <div class="ag-member-right-meta tabular">
                 ${modelBadge}
@@ -4766,17 +5170,22 @@
 
     const blocks = [];
     if (swarm) {
+      const mergedCoord = !isRunEnded()
+        ? activeWorkers.find((w) => normalizeHandle(w.name).toLowerCase() === 'coordinator') || null
+        : null;
       const showCoord = !query || 'coordinator 协调者 主协调者'.includes(query) ||
-        String(resolveRunModels(state.run).liveModel || resolveRunModels(state.run).primaryModel || '').toLowerCase().includes(query);
-      const coordRow = showCoord ? renderSwarmCoordinatorMemberRow() : '';
+        String(resolveRunModels(state.run).liveModel || resolveRunModels(state.run).primaryModel || '').toLowerCase().includes(query) ||
+        Boolean(mergedCoord);
+      const coordRow = showCoord ? renderSwarmCoordinatorMemberRow(mergedCoord) : '';
       if (coordRow) {
         blocks.push(`<div class="member-list-card ag-coord-pin-card" role="list">${coordRow}</div>`);
       }
       if (isRunEnded() && activeWorkers.length > 0) {
         blocks.push(renderLeftoverMembersBlock(activeWorkers));
       } else {
-        const workingWorkers = activeWorkers.filter((w) => String(w.status || '').toLowerCase() === 'working');
-        const waitingWorkers = activeWorkers.filter((w) => String(w.status || '').toLowerCase() === 'waiting');
+        const listableActive = mergedCoord ? activeWorkers.filter((w) => w !== mergedCoord) : activeWorkers;
+        const workingWorkers = listableActive.filter((w) => String(w.status || '').toLowerCase() === 'working');
+        const waitingWorkers = listableActive.filter((w) => String(w.status || '').toLowerCase() === 'waiting');
         if (workingWorkers.length > 0) {
           blocks.push(`
             <div class="member-group-block ag-member-group">
@@ -4864,6 +5273,17 @@
         row.classList.toggle('stalled', overdue && !swarm);
       }
     }
+    const pendingControlNodes = el.inspectorBody?.querySelectorAll?.('.control-wait-elapsed[data-control-created]');
+    if (pendingControlNodes) {
+      for (const node of pendingControlNodes) {
+        const rawCreated = node.getAttribute('data-control-created');
+        if (!rawCreated) continue;
+        const age = getHeartbeatAgeSec(rawCreated);
+        if (age !== null) {
+          node.textContent = `${age}s`;
+        }
+      }
+    }
   }
 
   // ---------- 页签 1：消息板 ----------
@@ -4935,6 +5355,26 @@
     } else {
       el.humanChannelSelect.value = 'human';
     }
+    syncHumanComposerControls();
+  }
+
+  function renderHumanTargetWorkers() {
+    if (!el.humanMentionSelect) return;
+    const relayable = getRelayableHumanWorkers();
+    const prevTarget = normalizeHandle(el.humanMentionSelect.value);
+    if (relayable.length === 0) {
+      el.humanMentionSelect.innerHTML = '<option value="">暂无可转达的活跃绑定成员</option>';
+      el.humanMentionSelect.value = '';
+      el.humanMentionSelect.disabled = true;
+    } else {
+      el.humanMentionSelect.innerHTML = relayable
+        .map(({ worker, handle }) => `<option value="${escapeHtml(handle)}">@${escapeHtml(handle)}（${escapeHtml(labelRole(worker.role))} · ${escapeHtml(labelWorkerStatus(worker.status))}）</option>`)
+        .join('');
+      el.humanMentionSelect.disabled = false;
+      const keepPrev = prevTarget && relayable.some((item) => item.handle === prevTarget);
+      el.humanMentionSelect.value = keepPrev ? prevTarget : relayable[0].handle;
+    }
+    syncHumanComposerControls();
   }
 
   function renderMentionFilterOptions() {
@@ -4958,17 +5398,7 @@
       el.mentionFilterSelect.value = prevFilter;
     }
 
-    const prevHumanTag = el.humanMentionSelect.value;
-    el.humanMentionSelect.innerHTML =
-      '<option value="">@提醒：可选</option>' +
-      '<option value="all">@all（全体）</option>' +
-      sortedNames
-        .filter((n) => n !== 'all')
-        .map((n) => `<option value="${escapeHtml(n)}">@${escapeHtml(n)}</option>`)
-        .join('');
-    if (prevHumanTag && (prevHumanTag === 'all' || sortedNames.includes(prevHumanTag))) {
-      el.humanMentionSelect.value = prevHumanTag;
-    }
+    renderHumanTargetWorkers();
   }
 
   function isWorkflowSystemMessage(msg) {
@@ -5393,7 +5823,20 @@
     return `等待 ${status.waits.map((id) => byId.has(id) ? swarmStepButton(byId.get(id)) : escapeHtml(id)).join('、')}`;
   }
 
-  function renderSwarmAttention(steps, leftover) {
+  function renderSwarmAttentionWorkerChip(name, prefix = '') {
+    if (!name) return `${prefix ? escapeHtml(prefix) : ''}未登记`;
+    const clean = normalizeHandle(name);
+    const worker = findSwarmOverviewWorker(name);
+    const role = resolveSwarmOverviewRole(name, 'unknown');
+    const chip = `<span class="ag-member-chip" title="@${escapeHtml(clean)}">${renderSwarmAvatar(clean, role, 'xs', mascotStateOf(worker || clean))}<span class="ag-member-chip-name">${escapeHtml(prefix)}@${escapeHtml(clean)}</span></span>`;
+    return worker ? `<button type="button" class="ag-chip-btn" data-worker-id="${escapeHtml(worker.id)}">${chip}</button>` : chip;
+  }
+
+  function renderSwarmAttentionPeople(step) {
+    return `${step.kind === 'integration' ? '' : `${renderSwarmAttentionWorkerChip(step.owner, '原作者 ')} `}${renderSwarmAttentionWorkerChip(step.verifier, '验收者 ')}`;
+  }
+
+  function renderSwarmAttention(steps, leftover, effectiveMode = 'swarm') {
     const labels = {
       native_failure: ['coordinator', '原生动作失败待处置', '先核对宿主，再由原协调者登记处置'],
       reconcile_native: ['coordinator', '调用结果需核对', '先核对原调用，不自动重放'],
@@ -5419,7 +5862,7 @@
       const identity = [item.action_type, item.action_id, item.source_type, item.source_id, item.message_id].filter(Boolean).join(' · ');
       const failure = item.kind === 'native_failure';
       groups[ended ? 'leftover' : group].push(`<li><strong${failure ? ' class="swarm-action-failure"' : ''}>${ended && failure ? '原生动作失败（未处置）' : label}</strong>${step ? ' · ' + swarmStepButton(step) : ''}
-        ${person || step ? `<div class="swarm-step-person">${person ? swarmWorkerLink(person) : renderSwarmPeople(step)}</div>` : ''}
+        ${person || step ? `<div class="swarm-step-person">${person ? renderSwarmAttentionWorkerChip(person) : renderSwarmAttentionPeople(step)}</div>` : ''}
         <p class="swarm-step-next">${ended && failure ? '核实宿主并保留证据；结束后不再登记失败处置。' : next}</p>
         <details class="swarm-evidence" data-overview-detail="${escapeHtml(detailKey)}" ${state.overviewExpanded.has(detailKey) ? 'open' : ''}>
           <summary>查看阻塞证据</summary>
@@ -5435,8 +5878,38 @@
           ? blockers.some((item) => item.step_id === step.id && item.kind === 'user_decision')
           : status.label !== '待派发返工') continue;
         groups[decision ? 'decision' : 'coordinator'].push(`<li><strong>${status.label}</strong> · ${swarmStepButton(step)}
-          <div class="swarm-step-person">${renderSwarmPeople(step)}</div>
+          <div class="swarm-step-person">${renderSwarmAttentionPeople(step)}</div>
           <p class="swarm-step-next">${escapeHtml(status.next)}</p>${renderSwarmStepEvidence(step, false, 'attention')}</li>`);
+      }
+      if (effectiveMode === 'teamwork') {
+        const seenHandoffSteps = new Set();
+        const handoffList = Array.isArray(state.resumeContext?.handoffs) ? state.resumeContext.handoffs : [];
+        const handoffByStep = new Map(handoffList.map((h) => [String(h.step_id), h]));
+        for (const step of steps) {
+          if (step.state !== 'handoff') continue;
+          seenHandoffSteps.add(String(step.id));
+          const h = handoffByStep.get(String(step.id));
+          const nextCopy = h
+            ? (h.current ? (h.acknowledged ? '交接包已确认，可推进下一里程碑' : '交接包待接收方确认') : '交接包已过期，需重新生成并确认')
+            : '等待交接包发送与接收协调者确认';
+          groups.coordinator.push(`<li><strong>等待交接确认</strong> · ${swarmStepButton(step)}
+            <div class="swarm-step-person">${renderSwarmAttentionPeople(step)}</div>
+            <p class="swarm-step-next">${escapeHtml(nextCopy)}</p></li>`);
+        }
+        for (const h of handoffList) {
+          if (h.current && h.acknowledged) continue;
+          if (seenHandoffSteps.has(String(h.step_id))) continue;
+          const step = byId.get(h.step_id);
+          const nextCopy = !h.current ? '交接包已过期，需重新确认事实摘要' : '交接包待接收方确认';
+          groups.coordinator.push(`<li><strong>等待交接确认</strong>${step ? ' · ' + swarmStepButton(step) : ` · <code>${escapeHtml(h.digest)}</code>`}
+            ${h.recipient_agent_id ? `<div class="swarm-step-person">${renderSwarmAttentionWorkerChip(h.recipient_agent_id, '接收方 ')}</div>` : ''}
+            <p class="swarm-step-next">${escapeHtml(nextCopy)}</p></li>`);
+        }
+        const conflicts = state.planReadiness?.ownership_conflicts || [];
+        if (conflicts.length > 0) {
+          groups.coordinator.push(`<li><strong>文件归属冲突</strong> · ${conflicts.length} 处
+            <p class="swarm-step-next">任务包文件所有权存在重叠，请在派发前调整所有权范围。</p></li>`);
+        }
       }
     }
     if (ended && leftover.length > 2) {
@@ -5460,7 +5933,7 @@
           ${leftover.map((worker) => {
             const postClose = isPostCloseSpawnUnconfirmed(worker);
             return `<li class="ag-residual-compact-row">
-              <strong>${swarmWorkerLink(worker.name)}</strong>
+              <strong>${renderSwarmAttentionWorkerChip(worker.name)}</strong>
               <span class="ag-residual-tag">${postClose ? '结束后派生待确认' : escapeHtml(labelMemberStatus(worker.status))}</span>
               ${worker.current_task ? `<span class="ag-residual-task" title="${escapeHtml(worker.current_task)}">${escapeHtml(worker.current_task)}</span>` : ''}
             </li>`;
@@ -5470,7 +5943,7 @@
     } else {
       for (const worker of leftover) {
         const postClose = isPostCloseSpawnUnconfirmed(worker);
-        groups.leftover.push(`<li><strong>${swarmWorkerLink(worker.name)}</strong> · ${postClose ? '结束后派生待确认' : escapeHtml(labelMemberStatus(worker.status))}
+        groups.leftover.push(`<li><strong>${renderSwarmAttentionWorkerChip(worker.name)}</strong> · ${postClose ? '结束后派生待确认' : escapeHtml(labelMemberStatus(worker.status))}
           <p class="swarm-step-next">${postClose ? '运行结束后才确认派生；核实宿主是否已停止。' : '仅为登记残留；先核实宿主，再到成员详情确认。'}</p></li>`);
       }
     }
@@ -5492,7 +5965,7 @@
   }
 
   const SWARM_ACTIVE_STEP_STATES = new Set([
-    'implementing', 'dispatched', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review',
+    'implementing', 'dispatched', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review', 'handoff',
   ]);
   const SWARM_SPINNER_SVG = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5" opacity="0.24"></circle><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5"></path></svg>';
   const SWARM_CHECK_CIRCLE_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"></circle><polyline points="5.3 8.1 7.2 10 10.9 6.2"></polyline></svg>';
@@ -5597,7 +6070,77 @@
     return matched;
   }
 
+  function renderStepModeMeta(step, effectiveMode) {
+    const pills = [];
+    const isLocal = (step.checkpoint?.execution_kind || step.execution_kind) === 'coordinator_local';
+    const revCount = Array.isArray(step.checkpoint?.local_revision_boundaries)
+      ? step.checkpoint.local_revision_boundaries.length
+      : (step.checkpoint?.local_revision_boundary ? 1 : 0);
+    if (isLocal && revCount > 0) {
+      pills.push(`<span class="ag-solo-badge tabular">本地修订边界 ${revCount}</span>`);
+    }
+    if (effectiveMode === 'boost' && step.kind !== 'integration') {
+      const hasChallenge = Boolean(step.checkpoint?.challenge);
+      const showPending = !hasChallenge && ['implementing', 'candidate_review', 'rework'].includes(step.state);
+      if (hasChallenge) {
+        pills.push('<span class="ag-challenge-pill is-pass">独立质询 · 已记录</span>');
+      } else if (showPending) {
+        pills.push('<span class="ag-challenge-pill is-pending">独立质询 · 待质询</span>');
+      }
+    }
+    const timings = state.workflow?.stage_timings;
+    if (timings && Array.isArray(timings.stage_order)) {
+      const stepTiming = (timings.steps || []).find(
+        (t) => String(t.step_id) === String(step.id) || (step.step_key && t.step_key === step.step_key)
+      );
+      if (stepTiming) {
+        const parts = timings.stage_order
+          .filter((stage) => stepTiming.stages_sec?.[stage] != null)
+          .map((stage) => `${STAGE_LABELS[stage] || stage} ${formatStageSeconds(stepTiming.stages_sec[stage])}`);
+        if (parts.length > 0) {
+          pills.push(`<span class="ag-timing-pill tabular" title="按流程转换日志统计，仅供参考">${escapeHtml(parts.join(' · '))}</span>`);
+        }
+      }
+    }
+    const reviewEntries = Object.entries(step.checkpoint?.review_dimensions || {});
+    let reviewDimsHtml = '';
+    if (reviewEntries.length > 0) {
+      const latestDims = reviewEntries[reviewEntries.length - 1][1] || {};
+      const dimSpecs = [
+        ['规格', latestDims.specification],
+        ['代码', latestDims.code],
+        ['反例', latestDims.stress],
+        ['证据', latestDims.evidence],
+      ];
+      reviewDimsHtml = `<div class="ag-review-dims" aria-label="分项审查">${dimSpecs.map(([label, val]) => {
+        const norm = String(val || '').toUpperCase();
+        const cls = norm === 'PASS' ? 'is-pass' : norm === 'FAIL' ? 'is-fail' : 'is-pending';
+        return `<span class="ag-review-dim-chip ${cls}">${escapeHtml(label)}：${escapeHtml(norm || '未记录')}</span>`;
+      }).join('')}</div>`;
+    }
+    const handoffRec = (state.resumeContext?.handoffs || []).find((h) => String(h.step_id) === String(step.id)) || null;
+    let handoffHtml = '';
+    if (handoffRec) {
+      const hLabel = !handoffRec.current ? '交接包已过期' : handoffRec.acknowledged ? '交接包已确认' : '交接包待确认';
+      const hTone = handoffRec.current && handoffRec.acknowledged ? 'tint-success' : handoffRec.current ? 'tint-primary' : 'tint-warning';
+      const recip = handoffRec.recipient_agent_id ? normalizeHandle(handoffRec.recipient_agent_id) : '';
+      handoffHtml = `<div class="ag-handoff-row">
+        <span class="pill-badge ${hTone}">${escapeHtml(hLabel)}</span>
+        <code class="mono">${escapeHtml(handoffRec.digest)}</code>
+        ${recip ? renderSwarmOverviewChip(recip, 'coordinator') : ''}
+      </div>`;
+    }
+    if (!pills.length && !reviewDimsHtml && !handoffHtml) return '';
+    return `<div class="ag-step-mode-meta">
+      ${pills.length ? `<div class="ag-step-mode-meta-row">${pills.join('')}</div>` : ''}
+      ${reviewDimsHtml}
+      ${handoffHtml}
+    </div>`;
+  }
+
   function renderSwarmOverview(run, recent, advanced) {
+    const effectiveMode = String(run.mode || PAGE_MODE || 'swarm').toLowerCase();
+    const profile = getModeUiProfile(effectiveMode);
     const steps = [...new Map((state.workflow?.steps ?? []).map((step) => [step.id, step])).values()];
     const byId = new Map(steps.map((step) => [step.id, step]));
     const business = steps.filter((step) => step.kind !== 'integration');
@@ -5618,7 +6161,7 @@
     const upcomingSteps = steps.filter((step) => step.state !== 'done');
     const goalKey = 'swarm-goal';
     const goalExpanded = state.overviewExpanded.has(goalKey);
-    const attention = renderSwarmAttention(steps, state.workers.filter(needsEndedStopConfirm));
+    const attention = renderSwarmAttention(steps, state.workers.filter(needsEndedStopConfirm), effectiveMode);
     const normalWait = !ended && state.progressStatus?.classification === 'normal_wait' && !attention;
     const rm = resolveRunModels(run);
     const mainModelBadge = (rm.liveModel || rm.primaryModel)
@@ -5662,7 +6205,7 @@
               return `<button type="button" class="ag-active-row" data-swarm-step="${escapeHtml(step.id)}">
                 <span class="ag-spinner-icon is-row" aria-hidden="true">${SWARM_SPINNER_SVG}</span>
                 <span class="ag-active-row-main">
-                  <span class="ag-active-row-title" title="${escapeHtml(stepTitle)}">${escapeHtml(stepTitle)}</span>
+                  <span class="ag-active-row-title" title="${escapeHtml(stepTitle)}">${escapeHtml(stepTitle)}${step.kind === 'milestone' ? ' <span class="ag-milestone-badge">里程碑</span>' : ''}</span>
                   ${actionHtml ? `<span class="ag-active-row-action">${actionHtml}</span>` : ''}
                 </span>
                 ${ownerChip ? `<span class="ag-active-row-chip">${ownerChip}</span>` : ''}
@@ -5683,7 +6226,7 @@
         const t = latest.criteria_results.length;
         return { done: passed, total: t, pct: Math.round((passed / t) * 100) };
       }
-      const pct = ['implementing', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review'].includes(step.state) ? 55 : 0;
+      const pct = ['implementing', 'candidate_review', 'ready_to_merge', 'integrating', 'integrated_review', 'handoff'].includes(step.state) ? 55 : 0;
       return { done: 0, total, pct };
     };
 
@@ -5701,6 +6244,9 @@
       const threadExpanded = state.overviewExpanded.has(threadKey);
       const criteriaItems = buildSwarmStepCriteria(step);
       const evidenceHtml = renderSwarmStepEvidence(step);
+      const isLocalStep = (step.checkpoint?.execution_kind || step.execution_kind) === 'coordinator_local';
+      const attemptNum = Number(step.attempt || 0);
+      const modeMetaHtml = renderStepModeMeta(step, effectiveMode);
       const criteriaHtml = criteriaItems.length > 0
         ? `<ul class="ag-thread-criteria">${criteriaItems.map((item) => {
             const st = item.status;
@@ -5720,6 +6266,9 @@
             <div class="ag-thread-title-row">
               <span class="ag-status-dot ${dotCls}" aria-hidden="true"></span>
               <button type="button" class="ag-thread-name" data-swarm-step="${escapeHtml(step.id)}">${escapeHtml(step.step_key)}</button>
+              ${step.kind === 'milestone' ? '<span class="ag-milestone-badge">里程碑</span>' : ''}
+              ${isLocalStep ? '<span class="ag-solo-badge">本地执行</span>' : ''}
+              ${attemptNum > 0 ? `<span class="ag-rework-badge tabular">返工 ${escapeHtml(attemptNum)}/3</span>` : ''}
               <span class="ag-thread-status${urgent ? ' is-actionable' : ''}">${escapeHtml(status.label)}</span>
               ${ownerModel}
             </div>
@@ -5729,7 +6278,7 @@
           <div class="ag-thread-right">
             <span class="ag-mini-bar" aria-hidden="true"><span class="ag-mini-bar-fill ${fillCls}" style="width:${ratio.pct}%"></span></span>
             <span class="ag-thread-ratio tabular">${ratio.done}/${ratio.total}</span>
-            <button type="button" id="ag-thread-toggle-${escapeHtml(step.id)}" class="ag-thread-chevron${threadExpanded ? ' is-expanded' : ''}" data-toggle-thread="${escapeHtml(step.id)}" aria-expanded="${threadExpanded ? 'true' : 'false'}" title="${threadExpanded ? '收起线程详情' : '展开线程详情'}" aria-label="${threadExpanded ? '收起' : '展开'} ${escapeHtml(step.step_key)} 详情">${AG_CHEVRON_RIGHT_SVG}</button>
+            <button type="button" id="ag-thread-toggle-${escapeHtml(step.id)}" class="ag-thread-chevron${threadExpanded ? ' is-expanded' : ''}" data-toggle-thread="${escapeHtml(step.id)}" aria-expanded="${threadExpanded ? 'true' : 'false'}" title="${escapeHtml(threadExpanded ? profile.collapseTitle : profile.expandTitle)}" aria-label="${threadExpanded ? '收起' : '展开'} ${escapeHtml(step.step_key)} 详情">${AG_CHEVRON_RIGHT_SVG}</button>
           </div>
         </div>
         <div class="ag-thread-expand"${threadExpanded ? '' : ' hidden'}>
@@ -5737,6 +6286,7 @@
             <div class="ag-thread-expand-label">验收标准</div>
             ${criteriaHtml}
           </div>
+          ${modeMetaHtml}
           <div class="ag-thread-meta-row">
             <div class="ag-thread-people">
               ${step.kind === 'integration' ? '' : renderSwarmOverviewRoleChip('作者', step.owner)}
@@ -5752,10 +6302,14 @@
     }).join('');
 
     const coordLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender).toLowerCase() === 'coordinator');
-    const coordSub = coordLatest ? messageSummary(coordLatest) : (goal || run.trigger_prompt || '负责任务拆解、门禁核对与最终集成。');
     const activeTeamWorkers = state.workers.filter((w) => !['stopped', 'killed'].includes(String(w.status || '').toLowerCase()) && !isLeftoverWorker(w));
+    const registeredCoordWorker = activeTeamWorkers.find((w) => normalizeHandle(w.name).toLowerCase() === 'coordinator') || null;
+    const stripTeamWorkers = activeTeamWorkers.filter((w) => normalizeHandle(w.name).toLowerCase() !== 'coordinator');
+    const coordSub = coordLatest
+      ? messageSummary(coordLatest)
+      : (registeredCoordWorker?.current_task || goal || run.trigger_prompt || '负责任务拆解、门禁核对与最终集成。');
     const retiredCount = state.workers.filter((w) => ['stopped', 'killed'].includes(String(w.status || '').toLowerCase())).length;
-    const selectedTeamWorker = resolveSwarmTeamSelection(run, activeTeamWorkers);
+    const selectedTeamWorker = resolveSwarmTeamSelection(run, stripTeamWorkers);
 
     const teamHeroHtml = selectedTeamWorker
       ? (() => {
@@ -5763,6 +6317,7 @@
           const wLatest = state.messages.findLast((msg) => normalizeHandle(msg.sender) === normalizeHandle(w.name));
           const wModel = renderModelBadge(w.model, w.reasoning_effort, { source: w.model_source || (w.model ? 'snapshot' : null), provider: w.model_provider, threadId: w.codex_thread_id, compact: true });
           const wSub = wLatest ? messageSummary(wLatest) : (w.current_task || roleResponsibility(w.role));
+          const ownedPaths = getMemberOwnedPaths(w.name);
           const subTree = Array.isArray(w.subagents) && w.subagents.length > 0 ? renderSubagentTree(w.subagents, true) : '';
           return `<div class="ag-team-hero-wrap">
             <button type="button" class="ag-team-card ag-team-hero-card is-member" data-worker-id="${escapeHtml(w.id)}">
@@ -5772,6 +6327,7 @@
                   <span class="ag-team-card-name">@${escapeHtml(normalizeHandle(w.name))}</span>
                   <span class="ag-team-card-role">${escapeHtml(labelRole(w.role))}</span>
                   ${wModel}${renderEffortPlanChip(w)}${renderMemberStatusPill(w.status, isWorkerStalled(w))}
+                  ${ownedPaths.length ? `<span class="ag-owned-paths-pill" title="${escapeHtml(ownedPaths.join('\n'))}">负责 ${ownedPaths.length} 处路径</span>` : ''}
                 </div>
                 <p class="ag-team-card-sub">${escapeHtml(wSub)}</p>
                 ${w.current_task && wLatest ? `<p class="ag-team-card-task" title="${escapeHtml(w.current_task)}">当前：${escapeHtml(w.current_task)}</p>` : ''}
@@ -5780,22 +6336,36 @@
             ${subTree}
           </div>`;
         })()
-      : `<button type="button" class="ag-team-card ag-team-hero-card is-coord" ${coordLatest ? `data-open-seq="${escapeHtml(coordLatest.seq)}"` : 'data-view="members"'}>
-          ${renderSwarmAvatar('coordinator', 'coordinator', 'xl', mascotStateOf('coordinator'))}
-          <div class="ag-team-card-body">
-            <div class="ag-team-card-top">
-              <span class="ag-team-card-name">协调者</span>
-              <span class="ag-team-card-role">主协调者</span>
-              ${mainModelBadge}
-              ${activeTeamWorkers.length > 0 ? `<span class="ag-team-count-pill tabular">${activeTeamWorkers.length} 名活跃</span>` : ''}
+      : (() => {
+          const coordOwnedPaths = getMemberOwnedPaths('coordinator');
+          const coordSubTree = Array.isArray(registeredCoordWorker?.subagents) && registeredCoordWorker.subagents.length > 0
+            ? renderSubagentTree(registeredCoordWorker.subagents, true)
+            : '';
+          const coordActionAttr = registeredCoordWorker
+            ? `data-worker-id="${escapeHtml(registeredCoordWorker.id)}"`
+            : (coordLatest ? `data-open-seq="${escapeHtml(coordLatest.seq)}"` : 'data-view="members"');
+          const coordAvatarState = registeredCoordWorker ? mascotStateOf(registeredCoordWorker) : mascotStateOf('coordinator');
+          const coordCard = `<button type="button" class="ag-team-card ag-team-hero-card is-coord" ${coordActionAttr}>
+            ${renderSwarmAvatar('coordinator', 'coordinator', 'xl', coordAvatarState)}
+            <div class="ag-team-card-body">
+              <div class="ag-team-card-top">
+                <span class="ag-team-card-name">协调者</span>
+                <span class="ag-team-card-role">主协调者</span>
+                ${mainModelBadge}
+                ${registeredCoordWorker ? `${renderEffortPlanChip(registeredCoordWorker)}${renderMemberStatusPill(registeredCoordWorker.status, isWorkerStalled(registeredCoordWorker))}` : ''}
+                ${stripTeamWorkers.length > 0 ? `<span class="ag-team-count-pill tabular">${stripTeamWorkers.length} 名活跃</span>` : ''}
+                ${coordOwnedPaths.length ? `<span class="ag-owned-paths-pill" title="${escapeHtml(coordOwnedPaths.join('\n'))}">负责 ${coordOwnedPaths.length} 处路径</span>` : ''}
+              </div>
+              <p class="ag-team-card-sub">${escapeHtml(coordSub)}</p>
+              ${registeredCoordWorker?.current_task && coordLatest ? `<p class="ag-team-card-task" title="${escapeHtml(registeredCoordWorker.current_task)}">当前：${escapeHtml(registeredCoordWorker.current_task)}</p>` : ''}
             </div>
-            <p class="ag-team-card-sub">${escapeHtml(coordSub)}</p>
-          </div>
-        </button>`;
+          </button>`;
+          return coordSubTree ? `<div class="ag-team-hero-wrap">${coordCard}${coordSubTree}</div>` : coordCard;
+        })();
 
     const stackPool = [
       { name: 'coordinator', role: 'coordinator' },
-      ...activeTeamWorkers.slice(0, 2).map((w) => ({ name: w.name, role: w.role })),
+      ...stripTeamWorkers.slice(0, 2).map((w) => ({ name: w.name, role: w.role })),
     ];
     if (stackPool.length < 3) {
       for (const w of state.workers) {
@@ -5807,7 +6377,7 @@
       }
     }
 
-    const teamStripHtml = activeTeamWorkers.length > 0
+    const teamStripHtml = stripTeamWorkers.length > 0
       ? `<div class="ag-team-strip" role="group" aria-label="切换团队成员详情">
           <button type="button" id="ag-team-tile-all" class="ag-team-tile ag-team-tile-all${selectedTeamWorker === null ? ' is-selected' : ''}" data-team-select="all" aria-pressed="${selectedTeamWorker === null ? 'true' : 'false'}" title="查看协调者与全队概况">
             <span class="ag-team-all-box ag-team-stack-${stackPool.length}" aria-hidden="true">
@@ -5815,7 +6385,7 @@
             </span>
             <span class="ag-team-tile-label">全部</span>
           </button>
-          ${activeTeamWorkers.map((w) => {
+          ${stripTeamWorkers.map((w) => {
             const handle = normalizeHandle(w.name);
             const isSelected = Boolean(selectedTeamWorker && String(selectedTeamWorker.id) === String(w.id));
             return `<button type="button" id="ag-team-tile-${escapeHtml(w.id)}" class="ag-team-tile${isSelected ? ' is-selected' : ''}" data-team-select="${escapeHtml(w.id)}" aria-pressed="${isSelected ? 'true' : 'false'}" title="@${escapeHtml(handle)} · ${escapeHtml(labelRole(w.role))} · ${escapeHtml(labelMemberStatus(w.status))}">
@@ -5835,8 +6405,32 @@
 
     const hasGoalMeta = Boolean(mainModelBadge || modelDistHtml || run.session_id);
     const goalIsLong = goal.length > 140 || goal.includes('\n');
-    const modeTag = labelMode(run.mode || PAGE_MODE);
-    const kickerRight = [modeTag, run.session_seq ? `#${run.session_seq}` : ''].filter(Boolean).join(' · ');
+    const modeTag = labelMode(effectiveMode);
+    const hasSoloStep = effectiveMode === 'boost' && steps.some((s) => (s.checkpoint?.execution_kind || s.execution_kind) === 'coordinator_local');
+    const hasDelegatedBoost = effectiveMode === 'boost' && !hasSoloStep && state.workers.some((w) => normalizeHandle(w.name).toLowerCase() !== 'coordinator');
+    const boostExecPillHtml = hasSoloStep
+      ? '<span class="ag-mode-exec-pill">本地执行 · Solo</span>'
+      : hasDelegatedBoost
+        ? '<span class="ag-mode-exec-pill">委派执行</span>'
+        : '';
+    let contractBarHtml = '';
+    if (effectiveMode === 'teamwork' && (state.taskPacket || state.planReadiness)) {
+      const ownSummary = getOwnershipSummary();
+      const versionText = state.taskPacket?.version ? `v${state.taskPacket.version}` : (state.taskPacket ? 'v1' : '');
+      const uncovered = state.planReadiness?.uncovered_criteria?.length || 0;
+      const conflicts = state.planReadiness?.ownership_conflicts?.length || 0;
+      const readyOk = Boolean(state.planReadiness && uncovered === 0 && conflicts === 0);
+      const barParts = [
+        versionText ? `<span class="pill-badge tint-teamwork mono">任务包 ${escapeHtml(versionText)}</span>` : '',
+        ownSummary.pathCount > 0 ? `<button type="button" data-view="members" data-packet>文件归属 ${ownSummary.ownerCount} 人 · ${ownSummary.pathCount} 处路径 ›</button>` : '',
+        uncovered > 0 ? `<span class="ag-readiness-pill is-warn tabular">未覆盖验收项 ${uncovered}</span>` : '',
+        conflicts > 0 ? `<span class="ag-readiness-pill is-warn tabular">范围冲突 ${conflicts}</span>` : '',
+        readyOk ? '<span class="ag-readiness-pill is-ok">计划就绪</span>' : '',
+      ].filter(Boolean);
+      if (barParts.length > 0) {
+        contractBarHtml = `<div class="ag-contract-bar">${barParts.join('')}</div>`;
+      }
+    }
     const tpCriteriaRaw = state.taskPacket?.acceptance_criteria ?? state.taskPacket?.acceptance_criteria_json;
     const tpCriteria = safeJsonParse(tpCriteriaRaw, []);
     const hasTpCriteria = Array.isArray(tpCriteria) ? tpCriteria.length > 0 : Boolean(tpCriteria);
@@ -5858,13 +6452,16 @@
       <section class="ag-card ag-goal-card" aria-label="目标" data-overview-region="goal">
         <div class="ag-card-kicker">
           <span>目标</span>
+          <span class="ag-goal-mode-pill chip-tag ${getModeTone(effectiveMode)}">${escapeHtml(modeTag)}</span>
+          ${boostExecPillHtml}
           ${goalNote ? `<span class="pill-badge tint-warning">${escapeHtml(goalNote)}</span>` : ''}
-          ${kickerRight ? `<span class="mono" style="margin-inline-start:auto;">${escapeHtml(kickerRight)}</span>` : ''}
+          ${run.session_seq ? `<span class="mono" style="margin-inline-start:auto;">#${escapeHtml(run.session_seq)}</span>` : ''}
         </div>
         <h2 class="ag-goal-title">${escapeHtml(goalTitle)}</h2>
         ${goal ? `<p class="ag-goal-desc${goalIsLong && !goalExpanded ? ' is-clamped' : ''}">${escapeHtml(goal)}</p>
           ${goalIsLong ? `<button type="button" class="ag-goal-expand-btn" data-toggle-goal>${goalExpanded ? '收起完整目标' : '展开完整目标'}</button>` : ''}`
           : '<p class="ag-goal-desc muted-caption">任务包尚未记录目标。</p>'}
+        ${contractBarHtml}
         ${hasGoalMeta ? `<div class="ag-goal-meta-bar">
           ${mainModelBadge ? `<span class="ag-goal-meta-label">主模型</span>${mainModelBadge}` : ''}
           ${modelDistHtml ? `<span class="ag-goal-meta-label">模型分布</span>${modelDistHtml}` : ''}
@@ -5884,7 +6481,7 @@
             </div>
             <div class="ag-progress-right">
               ${(business.length || activeSteps.length)
-                ? `<span class="ag-progress-threads-pill${activeSteps.length > 0 ? ' is-active' : ''} tabular">${activeSteps.length} 个线程进行中</span>`
+                ? `<span class="ag-progress-threads-pill${activeSteps.length > 0 ? ' is-active' : ''} tabular">${activeSteps.length} ${escapeHtml(profile.activeUnit)}</span>`
                 : ''}
               ${AG_CHEVRON_DOWN_SVG}
             </div>
@@ -5929,7 +6526,7 @@
 
       ${(ordered.length || normalWait || hasTpCriteria) ? `<section class="ag-section" data-overview-region="tasks">
         <div class="ag-section-head">
-          <h2 class="ag-section-title">${ordered.length ? '工作线程' : '验收标准'}</h2>
+          <h2 class="ag-section-title">${ordered.length ? escapeHtml(profile.stepsHeading) : '验收标准'}</h2>
           <button type="button" class="ag-section-link" data-view="members" data-packet>成员与任务包 ›</button>
         </div>
         ${normalWait ? '<p class="muted-caption" style="margin:0;">正常等待，当前没有登记为需处置的事项。</p>' : ''}
@@ -5992,7 +6589,9 @@
           ? `Codex 对话「${foundThread.thread.title}」在 ${MODE_NAMES[PAGE_MODE] || ''} 下暂无编排任务，可点击左侧「全部模式」或在该对话中发起编排。`
           : `当前项目暂无 ${MODE_NAMES[PAGE_MODE]} 任务，可切换项目或点击「立即同步」。`;
       }
-      el.overviewContent.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+      el.overviewContent.innerHTML = state.loadState === 'loading'
+        ? `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`
+        : renderMascotEmptyState(emptyMsg);
       if (focused) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'overview').focus();
       return;
     }
@@ -6137,6 +6736,104 @@
     }
   }
 
+  function renderHumanMessageStateBadge(msg) {
+    if (!msg) return '';
+    const msgType = String(msg.msg_type || '').toLowerCase();
+    const sender = normalizeHandle(msg.sender || '').toLowerCase();
+    if (msgType !== 'human' || sender !== 'human') return '';
+    const entry = state.humanMessageStates?.[String(msg.seq)];
+    if (!entry || typeof entry !== 'object' || !entry.state) return '';
+
+    const st = String(entry.state);
+    const target = entry.target ? normalizeHandle(entry.target) : '';
+    const detail = String(entry.detail || '').trim();
+    const error = String(entry.error || '').trim();
+    const acked = Boolean(entry.acked);
+
+    let label = '';
+    let toneClass = 'tint-muted';
+    let stateClass = '';
+    let fallbackTooltip = '';
+
+    switch (st) {
+      case 'pending_relay':
+        label = target ? `待转达 @${target}` : '待转达';
+        toneClass = 'tint-warning';
+        stateClass = 'is-pending-relay';
+        fallbackTooltip = target
+          ? `已进入转达队列，等待协调者下次轮询转达给 @${target}`
+          : '已进入转达队列，等待协调者下次轮询转达';
+        break;
+      case 'pending_coordinator':
+        label = '待协调者处理';
+        toneClass = 'tint-warning';
+        stateClass = 'is-pending-coordinator';
+        fallbackTooltip = '等待协调者读取并统筹处理';
+        break;
+      case 'in_flight':
+        label = target ? `转达中 @${target}` : '转达中';
+        toneClass = 'tint-primary';
+        stateClass = 'is-in-flight';
+        fallbackTooltip = target
+          ? `协调者正在向 @${target} 转达此消息`
+          : '协调者正在转达此消息';
+        break;
+      case 'needs_reconciliation':
+        label = '转达待核对';
+        toneClass = 'tint-reconcile';
+        stateClass = 'is-needs-reconciliation';
+        fallbackTooltip = target
+          ? `向 @${target} 转达的调用结果待核对或租约已过期`
+          : '原生转达调用结果待核对或租约已过期';
+        break;
+      case 'delivered':
+        label = target ? `已转达 @${target}` : '已转达';
+        toneClass = 'tint-success';
+        stateClass = 'is-delivered';
+        fallbackTooltip = target
+          ? `已确认转达给 @${target}`
+          : '已确认转达给目标成员';
+        break;
+      case 'handled':
+        label = '协调者已处理';
+        toneClass = 'tint-handled';
+        stateClass = 'is-handled';
+        fallbackTooltip = '协调者已读取并完成处理';
+        break;
+      case 'failed':
+        label = '转达失败';
+        toneClass = 'tint-danger';
+        stateClass = 'is-failed';
+        fallbackTooltip = acked ? '转达失败（协调者已确认）' : '转达失败（待核对）';
+        break;
+      case 'unhandled_ended':
+        label = '任务结束前未处理';
+        toneClass = 'tint-muted';
+        stateClass = 'is-unhandled-ended';
+        fallbackTooltip = '任务结束前未产生协调者处理或转达记录';
+        break;
+      default:
+        return '';
+    }
+
+    const tooltipParts = [];
+    if (target && (st === 'failed' || st === 'needs_reconciliation')) {
+      tooltipParts.push(`目标：@${target}`);
+    }
+    if (st === 'failed') {
+      tooltipParts.push(acked ? '状态：已确认失败' : '状态：未确认失败');
+    }
+    if (detail) {
+      tooltipParts.push(detail);
+    }
+    if (error && !detail.includes(error)) {
+      tooltipParts.push(`原因：${error}`);
+    }
+    const tooltip = tooltipParts.join(' · ') || fallbackTooltip;
+    const ackAttr = st === 'failed' ? ` data-acked="${acked ? 'true' : 'false'}"` : '';
+    return `<span class="chip-tag human-state-badge ${toneClass} ${stateClass}" data-human-state="${escapeHtml(st)}"${ackAttr} title="${escapeHtml(tooltip)}">${escapeHtml(label)}</span>`;
+  }
+
   function renderBoardFeed(opts = {}) {
     el.boardOlderBtn.classList.toggle('hidden', state.boardBeforeSeq === null);
     el.boardOlderBtn.disabled = state.boardLoadingOlder;
@@ -6220,13 +6917,14 @@
           : '';
         const showChannelChip = channel !== 'main';
         const showTypeChip = msgType !== 'info';
+        const humanStateBadgeHtml = renderHumanMessageStateBadge(msg);
 
         if (swarm) {
           const fullText = bodyMd || msg.summary || '（正文为空）';
           const isLong = fullText.length > 220 || fullText.split('\n').length > 4;
           const highlighted = (senderHandle.toLowerCase() === 'coordinator' && mentions.length > 0) || expanded;
           return `${dividers}
-            <article class="feed-row ag-msg-row ${rowClass} ${highlighted ? 'is-highlighted' : ''}" data-seq="${escapeHtml(msg.seq)}">
+            <article class="feed-row ag-msg-row ${rowClass} ${msgType === 'handoff' ? 'is-handoff' : ''} ${highlighted ? 'is-highlighted' : ''}" data-seq="${escapeHtml(msg.seq)}">
               ${renderSwarmAvatar(senderHandle, role, 'md')}
               <div class="ag-msg-main">
                 <div class="ag-msg-head">
@@ -6240,6 +6938,7 @@
                     ${senderModelHtml}
                     ${showChannelChip ? `<span class="chip-tag tint-muted ${channel !== 'human' ? 'mono' : ''}">${escapeHtml(labelChannel(channel))}</span>` : ''}
                     ${showTypeChip ? `<span class="chip-tag ${getMsgTypeTone(msgType)}">${escapeHtml(labelMsgType(msgType))}</span>` : ''}
+                    ${humanStateBadgeHtml}
                   </div>
                   <span class="ag-msg-seq-time mono tabular" title="${escapeHtml(msg.created_at || '')}">#${escapeHtml(msg.seq)} · ${escapeHtml(formatShortBoardTime(msg.created_at))}</span>
                 </div>
@@ -6277,6 +6976,7 @@
                       ? `<span class="chip-tag ${getMsgTypeTone(msgType)}">${escapeHtml(labelMsgType(msgType))}</span>`
                       : ''
                   }
+                  ${humanStateBadgeHtml}
                 </div>
               </div>
               <span class="feed-seq-time mono tabular" title="${escapeHtml(msg.created_at || '')}">#${escapeHtml(msg.seq)} · ${escapeHtml(formatLocalTime(msg.created_at))}</span>
@@ -6959,6 +7659,7 @@
         el.graphDetailBar.classList.remove('hidden');
         el.graphDetailBar.innerHTML = `
           <div class="graph-detail-main">
+            <span class="graph-detail-avatar">${renderSwarmAvatar(node.id, node.role, 'xs', model.historical ? null : mascotStateOf(node.worker || node.id))}</span>
             <span class="mono" style="font-weight:600;">${escapeHtml(displayName)}</span>
             <span class="pill-badge tint-muted">${escapeHtml(roleLabel)}${escapeHtml(statusStr)}</span>
             ${nodeModelBadge}
@@ -6993,6 +7694,7 @@
       el.graphDetailBar.innerHTML = `
         <div class="graph-detail-main">
           ${swarm ? graphSeqButton(m.seq, '原消息', 'frame-message') : `<span class="pill-badge tint-primary mono tabular">#${escapeHtml(m.seq)}</span>`}
+          <span class="graph-detail-avatar">${renderSwarmAvatar(senderName, inferSenderRole(m), 'xs', null)}</span>
           <span class="mono" style="font-weight:600;">@${escapeHtml(senderName)}</span>
           ${targetStr ? `<span class="mono" style="color:var(--link);">${escapeHtml(targetStr)}</span>` : ''}
           <span class="muted-caption">${escapeHtml(summary.slice(0, 90))}${summary.length > 90 ? '...' : ''}</span>
@@ -7081,8 +7783,7 @@
 
     const model = buildGraphModel(stepLimit);
     if (model.nodes.length === 0) {
-      el.graphCanvasHost.innerHTML =
-        '<div class="empty-state">暂无协作消息，收到 #seq 消息或注册成员后将实时生成拓扑图。</div>';
+      el.graphCanvasHost.innerHTML = renderMascotEmptyState('暂无协作消息，收到 #seq 消息或注册成员后将实时生成拓扑图。');
       const detailHadFocus = el.graphDetailBar.contains(document.activeElement);
       el.graphDetailBar.classList.add('hidden');
       if (focusedNode || focusedEdge || detailHadFocus) el.tabButtons.find((btn) => btn.getAttribute('data-tab') === 'graph').focus();
@@ -7393,14 +8094,164 @@
     return { added, deleted };
   }
 
-  function renderUnifiedDiff(diffText) {
-    const text = String(diffText || '');
-    if (!text.trim()) {
-      return '<div class="empty-state">暂无未提交或未合入的代码变更。</div>';
+  function normalizeDiffPath(rawPath) {
+    let p = String(rawPath || '').trim();
+    if (!p) return '';
+    const tabIdx = p.indexOf('\t');
+    if (tabIdx >= 0) p = p.slice(0, tabIdx).trim();
+    if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) {
+      p = p.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+    p = p.replace(/\\/g, '/');
+    if (p === '/dev/null' || p === 'dev/null') return '';
+    if (p.startsWith('a/') || p.startsWith('b/')) p = p.slice(2);
+    if (p.startsWith('./')) p = p.slice(2);
+    return p;
+  }
+
+  function parseGitDiffHeaderPath(line) {
+    const rest = String(line || '').slice('diff --git '.length).trim();
+    const quoted = rest.match(/^"a\/(.+?)"\s+"b\/(.+?)"$/);
+    if (quoted) return normalizeDiffPath(quoted[2] || quoted[1]);
+    const bIdx = rest.lastIndexOf(' b/');
+    if (bIdx > 0) return normalizeDiffPath(rest.slice(bIdx + 1));
+    const parts = rest.split(/\s+/);
+    return normalizeDiffPath(parts[parts.length - 1] || parts[0] || '');
+  }
+
+  function parseUnifiedDiffFiles(diffText, statusFiles = []) {
+    const text = String(diffText || '').replace(/\r\n?/g, '\n');
+    if (!text.trim()) return [];
+    const lines = text.split('\n');
+    const statusByPath = new Map();
+    for (const entry of Array.isArray(statusFiles) ? statusFiles : []) {
+      const entryCode = String(entry.code || entry.status || '').trim();
+      const full = normalizeDiffPath(entry.path);
+      if (full && entryCode) statusByPath.set(full, entryCode);
+      if (String(entry.path || '').includes(' -> ')) {
+        const after = normalizeDiffPath(String(entry.path).split(' -> ').pop());
+        if (after) statusByPath.set(after, entryCode || 'R');
+      }
     }
 
-    const lines = text.replace(/\r\n?/g, '\n').split('\n');
-    const htmlLines = lines.map((line, idx) => {
+    const sections = [];
+    let current = null;
+    let oldRem = 0;
+    let newRem = 0;
+
+    const pushCurrent = () => {
+      if (!current) return;
+      while (current.lines.length > 0 && current.lines[current.lines.length - 1] === '') {
+        current.lines.pop();
+      }
+      if (current.lines.length === 0) return;
+      const path = current.path || current.oldPath || `文件 #${sections.length + 1}`;
+      const normPath = normalizeDiffPath(path) || path;
+      const code = statusByPath.get(normPath) || current.inferredCode || 'M';
+      sections.push({
+        index: sections.length,
+        path,
+        normPath,
+        code,
+        added: current.added,
+        deleted: current.deleted,
+        lines: current.lines,
+      });
+    };
+
+    const startSection = (path, hasGitHeader) => {
+      pushCurrent();
+      current = {
+        path: path || '',
+        oldPath: '',
+        inferredCode: '',
+        hasGitHeader: Boolean(hasGitHeader),
+        seenHeaderPair: false,
+        added: 0,
+        deleted: 0,
+        lines: [],
+      };
+      oldRem = 0;
+      newRem = 0;
+    };
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (line.startsWith('diff --git ')) {
+        startSection(parseGitDiffHeaderPath(line), true);
+        current.lines.push(line);
+        continue;
+      }
+
+      const inHunk = oldRem > 0 || newRem > 0;
+      if (!inHunk && line.startsWith('--- ') && i + 1 < lines.length && lines[i + 1].startsWith('+++ ')) {
+        const oldP = normalizeDiffPath(line.slice(4));
+        const newP = normalizeDiffPath(lines[i + 1].slice(4));
+        const nextPath = newP || oldP;
+        if (!current || !current.hasGitHeader || current.seenHeaderPair) {
+          startSection(nextPath, false);
+        }
+        current.seenHeaderPair = true;
+        if (oldP) current.oldPath = oldP;
+        if (nextPath) current.path = nextPath;
+        if (!oldP && newP) current.inferredCode = 'A';
+        else if (oldP && !newP) current.inferredCode = 'D';
+        current.lines.push(line);
+        current.lines.push(lines[i + 1]);
+        i += 1;
+        continue;
+      }
+
+      if (!current) {
+        if (!line.trim()) continue;
+        const fallbackPath = Array.isArray(statusFiles) && statusFiles.length === 1
+          ? (normalizeDiffPath(statusFiles[0].path) || statusFiles[0].path)
+          : '全部变更';
+        startSection(fallbackPath, false);
+      }
+
+      current.lines.push(line);
+      if (line.startsWith('rename to ')) {
+        const renamed = normalizeDiffPath(line.slice('rename to '.length));
+        if (renamed) current.path = renamed;
+        current.inferredCode = 'R';
+      } else if (line.startsWith('new file mode')) {
+        current.inferredCode = 'A';
+      } else if (line.startsWith('deleted file mode')) {
+        current.inferredCode = 'D';
+      } else if (line.startsWith('@@')) {
+        const hm = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+        if (hm) {
+          oldRem = hm[2] !== undefined ? Number(hm[2]) : 1;
+          newRem = hm[4] !== undefined ? Number(hm[4]) : 1;
+        }
+      } else if (inHunk) {
+        if (line.startsWith('+')) {
+          current.added += 1;
+          newRem = Math.max(0, newRem - 1);
+        } else if (line.startsWith('-')) {
+          current.deleted += 1;
+          oldRem = Math.max(0, oldRem - 1);
+        } else if (line.startsWith(' ')) {
+          oldRem = Math.max(0, oldRem - 1);
+          newRem = Math.max(0, newRem - 1);
+        } else if (!line.startsWith('\\')) {
+          oldRem = 0;
+          newRem = 0;
+        }
+      } else if (line.startsWith('+') && !line.startsWith('+++')) {
+        current.added += 1;
+      } else if (line.startsWith('-') && !line.startsWith('---')) {
+        current.deleted += 1;
+      }
+    }
+
+    pushCurrent();
+    return sections;
+  }
+
+  function renderDiffLinesHtml(lines) {
+    return lines.map((line, idx) => {
       let cls = 'diff-line-ctx';
       if (
         line.startsWith('diff --git ') ||
@@ -7408,7 +8259,10 @@
         line.startsWith('--- ') ||
         line.startsWith('+++ ') ||
         line.startsWith('new file mode') ||
-        line.startsWith('deleted file mode')
+        line.startsWith('deleted file mode') ||
+        line.startsWith('rename from ') ||
+        line.startsWith('rename to ') ||
+        line.startsWith('similarity index ')
       ) {
         cls = 'diff-line-header';
       } else if (line.startsWith('@@')) {
@@ -7418,11 +8272,50 @@
       } else if (line.startsWith('-')) {
         cls = 'diff-line-del';
       }
-
       return `<div class="diff-line ${cls}"><span class="diff-line-num tabular">${idx + 1}</span><span class="diff-line-text">${escapeHtml(line)}</span></div>`;
+    }).join('');
+  }
+
+  function renderUnifiedDiff(diffText, opts = {}) {
+    const text = String(diffText || '');
+    if (!text.trim()) {
+      return `<div class="empty-state">${escapeHtml(opts.emptyText || '暂无未提交或未合入的代码变更。')}</div>`;
+    }
+
+    const sections = parseUnifiedDiffFiles(text, opts.statusFiles || []);
+    if (sections.length === 0) {
+      return `<div class="empty-state">${escapeHtml(opts.emptyText || '暂无未提交或未合入的代码变更。')}</div>`;
+    }
+
+    const openMap = opts.openMap instanceof Map ? opts.openMap : null;
+    const defaultAllOpen = sections.length <= 3;
+
+    const blocks = sections.map((sec, idx) => {
+      const fileKey = sec.normPath || String(idx);
+      const isOpen = openMap && openMap.has(fileKey)
+        ? Boolean(openMap.get(fileKey))
+        : (defaultAllOpen || idx === 0);
+      const code = sec.code || 'M';
+      const codeCls = code === '??' ? 'git-code-untracked' : `git-code-${escapeHtml(code[0])}`;
+      return `
+        <details class="diff-file-block" data-diff-file="${escapeHtml(sec.normPath)}" data-diff-index="${idx}" ${isOpen ? 'open' : ''}>
+          <summary class="diff-file-summary">
+            <span class="diff-file-summary-left">
+              <span class="diff-file-chevron" aria-hidden="true"></span>
+              <span class="git-code ${codeCls}">${escapeHtml(code)}</span>
+              <span class="diff-file-path mono" title="${escapeHtml(sec.path)}">${escapeHtml(sec.path)}</span>
+            </span>
+            <span class="diff-file-stats mono tabular">
+              <span class="diff-stat-add">+${sec.added}</span>
+              <span class="diff-stat-del">-${sec.deleted}</span>
+            </span>
+          </summary>
+          <div class="diff-container ${state.diffWrap ? 'diff-wrap' : ''}">${renderDiffLinesHtml(sec.lines)}</div>
+        </details>
+      `;
     });
 
-    return `<div class="diff-container ${state.diffWrap ? 'diff-wrap' : ''}">${htmlLines.join('')}</div>`;
+    return `<div class="diff-files-list" data-diff-file-count="${sections.length}">${blocks.join('')}</div>`;
   }
 
   function renderMergePreviewBanner(preview) {
@@ -7472,16 +8365,120 @@
   }
 
   function renderWorkerControl(worker) {
-    const labels = {
-      pending: '待处理（等待协调者原生中断回执）',
-      applied: '已执行',
-      failed: '执行失败',
+    const requests = (state.controlRequests || [])
+      .filter((item) => String(item.worker_id) === String(worker?.id));
+    if (requests.length === 0) return '';
+
+    const toMs = (raw) => {
+      if (raw === null || raw === undefined || raw === '') return null;
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw < 1e12 ? raw * 1000 : raw;
+      const str = String(raw).trim();
+      if (!str) return null;
+      if (/^\d+(\.\d+)?$/.test(str)) {
+        const n = Number(str);
+        return n < 1e12 ? n * 1000 : n;
+      }
+      const parsed = Date.parse(str);
+      return Number.isNaN(parsed) ? null : parsed;
     };
-    const requests = state.controlRequests.filter((item) => String(item.worker_id) === String(worker.id));
-    return `<div class="inspector-section"><div class="kv-key">原生代理绑定</div>
-      <div class="kv-val mono">${escapeHtml(worker.agent_id || '未绑定（不可控制）')}</div>
-      <div class="actions-note">请求结束任务：协调者中断代理并停止分配任务，不终止操作系统进程；工作区文件保留。</div>
-      ${requests.map((item) => `<div class="actions-note">${escapeHtml(item.requested_status === 'stopped' ? '请求暂停' : '请求结束任务')} · ${escapeHtml(labels[item.status])}<div>${escapeHtml(item.result || '')}</div></div>`).join('')}</div>`;
+    const fmtClock = (raw) => {
+      const ms = toMs(raw);
+      if (ms === null) return '';
+      const d = new Date(ms);
+      const p = (v) => String(v).padStart(2, '0');
+      return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+    };
+
+    const ordered = [...requests].sort((a, b) => {
+      const aPending = a.status === 'pending' ? 0 : 1;
+      const bPending = b.status === 'pending' ? 0 : 1;
+      if (aPending !== bPending) return aPending - bPending;
+      return (toMs(b.resolved_at ?? b.created_at) ?? 0) - (toMs(a.resolved_at ?? a.created_at) ?? 0);
+    });
+
+    const cards = ordered.map((item) => {
+      const isStop = item.requested_status === 'stopped';
+      const actionLabel = isStop ? '请求暂停' : '请求结束任务';
+      const actionVerb = isStop ? '暂停' : '结束任务';
+      if (item.status === 'pending') {
+        const createdMs = toMs(item.created_at);
+        const elapsed = createdMs !== null ? Math.max(0, Math.floor((Date.now() - createdMs) / 1000)) : 0;
+        const recovery = isStop
+          ? '工作区文件保留；暂停生效后需在 Codex 终端指示恢复或重派'
+          : '工作区文件保留；结束任务生效后需在 Codex 终端指示恢复或重派';
+        return `<div class="control-status-bar is-pending" role="status" data-control-status="pending" data-control-id="${escapeHtml(item.id || '')}">
+          <div class="control-status-main">
+            <span class="control-status-dot" aria-hidden="true"></span>
+            <span>已提交${escapeHtml(actionVerb)}请求 · 等待协调者下一次轮询执行原生中断（通常 ≤30 秒，已等待 <strong class="control-wait-elapsed mono tabular" data-control-created="${escapeHtml(item.created_at ?? '')}">${elapsed}s</strong>）</span>
+          </div>
+          <div class="control-status-recovery">${escapeHtml(recovery)}</div>
+        </div>`;
+      }
+      const timeStr = fmtClock(item.resolved_at ?? item.created_at);
+      if (item.status === 'failed') {
+        return `<div class="control-receipt is-failed" role="alert" data-control-status="failed" data-control-id="${escapeHtml(item.id || '')}">
+          <div class="control-receipt-row">
+            <span class="pill-badge tint-danger">执行失败</span>
+            <span class="control-receipt-action">${escapeHtml(actionLabel)}</span>
+            ${timeStr ? `<span class="control-receipt-time mono tabular">${escapeHtml(timeStr)}</span>` : ''}
+          </div>
+          ${item.result ? `<div class="control-receipt-detail">${escapeHtml(item.result)}</div>` : ''}
+          <div class="control-receipt-hint">请在 Codex 终端核对原生子代理状态，确认是否仍需人工干预。</div>
+        </div>`;
+      }
+      return `<div class="control-receipt is-applied" data-control-status="applied" data-control-id="${escapeHtml(item.id || '')}">
+        <div class="control-receipt-row">
+          <span class="pill-badge tint-success">已执行</span>
+          <span class="control-receipt-action">${escapeHtml(actionLabel)}</span>
+          ${item.result ? `<span class="control-receipt-inline-detail" title="${escapeHtml(item.result)}">${escapeHtml(item.result)}</span>` : ''}
+          ${timeStr ? `<span class="control-receipt-time mono tabular">${escapeHtml(timeStr)}</span>` : ''}
+        </div>
+      </div>`;
+    });
+
+    return `<div class="inspector-control-receipts" data-inspector-region="control-status">${cards.join('')}</div>`;
+  }
+
+  function canControlWorker(worker) {
+    if (!worker) return false;
+    const workerStatus = String(worker.status || '').toLowerCase();
+    return state.run?.status === 'active' &&
+      Boolean(worker.agent_id) &&
+      ['working', 'waiting'].includes(workerStatus);
+  }
+
+  function renderWorkerControlSection(worker) {
+    if (!canControlWorker(worker)) return '';
+    const hasPending = state.controlRequests.some(
+      (item) => String(item.worker_id) === String(worker.id) && item.status === 'pending'
+    );
+    const controlDisabled = state.actionBusy || hasPending;
+    const detailKey = `${worker.id}:controls`;
+    const isOpen = state.inspectorDetailsOpen.has(detailKey);
+    return `
+      <details class="inspector-details inspector-control-details" data-inspector-detail="${escapeHtml(detailKey)}" data-inspector-region="worker-controls" ${isOpen ? 'open' : ''}>
+        <summary class="inspector-details-summary">
+          <span class="inspector-details-summary-left">
+            <span class="diff-file-chevron" aria-hidden="true"></span>
+            <span class="inspector-details-title">成员控制（紧急干预）</span>
+          </span>
+          <span class="pill-badge ${hasPending ? 'tint-warning' : 'tint-muted'}">${hasPending ? '等待回执' : '暂停 / 结束'}</span>
+        </summary>
+        <div class="inspector-details-body">
+          <div class="actions-grid">
+            <button type="button" class="btn btn-warning" data-action="status-stopped" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
+              请求暂停
+            </button>
+            <button type="button" class="btn btn-danger-outline" data-action="status-killed" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
+              请求结束任务
+            </button>
+          </div>
+          <div class="actions-note">
+            通过协调者下一次轮询执行原生中断，不终止操作系统进程；工作区文件保留。暂停生效后需在 Codex 终端指示恢复或重派。
+          </div>
+        </div>
+      </details>
+    `;
   }
 
   // 已结束任务的残留成员：无协调者可回执控制请求，只能由人工核实后把登记改为已停止。
@@ -7614,8 +8611,9 @@ ${situation}
       el.inspectorTitle.textContent = '工作区检查器';
       el.inspectorSubtitle.textContent = '请选择成员以检查工作区';
       el.refreshDiffBtn.classList.add('hidden');
-      el.inspectorBody.innerHTML =
-        '<div class="empty-state">在“成员”页签点击任意成员行，即可在右侧检查其隔离工作区、变更文件状态、代码差异与安全操作。</div>';
+      el.inspectorBody.innerHTML = renderMascotEmptyState(
+        '在“成员”页签点击任意成员行，即可在右侧检查其变更文件、分文件代码差异与工作区操作。'
+      );
       restoreInspectorFocus(focusedSelector);
       return;
     }
@@ -7624,47 +8622,38 @@ ${situation}
     const workerStatus = String(worker.status || 'waiting').toLowerCase();
     const workerHandle = `@${normalizeHandle(worker.name)}`;
     const roleLabel = labelRole(worker.role);
-    const controlDisabled = state.actionBusy || !worker.agent_id || state.run?.status !== 'active' ||
-      !['working', 'waiting'].includes(workerStatus) ||
-      state.controlRequests.some((item) => String(item.worker_id) === String(worker.id) && item.status === 'pending');
     const statusPill = isLeftoverWorker(worker)
       ? renderMemberStatusPill(workerStatus, false)
       : `<span class="pill-badge ${getWorkerStatusTone(workerStatus, isWorkerStalled(worker))}">${escapeHtml(labelWorkerStatus(workerStatus))}</span>`;
 
     el.inspectorTitle.innerHTML = `工作区检查器 · <span class="mono">${escapeHtml(workerHandle)}</span>`;
 
+    const leftoverHtml = renderLeftoverControl(worker);
+    const controlStatusHtml = renderWorkerControl(worker);
+    const controlPanelHtml = renderWorkerControlSection(worker);
+
+    const inspectorAvatarHtml = `<span class="inspector-summary-avatar">${renderSwarmAvatar(worker.name, worker.role, 'sm', mascotStateOf(worker))}</span>`;
+
     if (!ws) {
       el.inspectorSubtitle.textContent = `${roleLabel} · 未绑定工作区`;
       el.refreshDiffBtn.classList.add('hidden');
+      const unboundAlerts = [leftoverHtml, controlStatusHtml].filter(Boolean).join('');
       el.inspectorBody.innerHTML = `
-        ${renderWorkerControl(worker)}
-        ${renderLeftoverControl(worker)}
-        <div class="inspector-section">
+        ${unboundAlerts ? `<div class="inspector-alerts-stack" data-inspector-region="alerts">${unboundAlerts}</div>` : ''}
+        <div class="inspector-section inspector-unbound-overview" data-inspector-region="unbound-overview">
           <div class="inspector-kv-list">
             <div class="kv-key">成员名称</div>
-            <div class="kv-val mono">${escapeHtml(workerHandle)} ${statusPill}</div>
+            <div class="kv-val mono">${inspectorAvatarHtml}${escapeHtml(workerHandle)} ${statusPill}</div>
             <div class="kv-key">成员职责</div>
             <div class="kv-val">${escapeHtml(roleLabel)}</div>
             <div class="kv-key">当前任务</div>
             <div class="kv-val">${escapeHtml(worker.current_task || '—')}</div>
+            ${worker.agent_id ? `<div class="kv-key">原生绑定</div><div class="kv-val mono">${escapeHtml(worker.agent_id)}</div>` : ''}
             ${renderInspectorModelRows(worker)}
           </div>
         </div>
         ${renderInspectorSubagentsSection(worker)}
-        <div class="inspector-section">
-          <div class="inspector-section-head">
-            <span class="inspector-section-title">安全状态控制（保文件）</span>
-          </div>
-          <div class="actions-grid">
-            <button type="button" class="btn btn-warning" data-action="status-stopped" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
-              请求暂停
-            </button>
-            <button type="button" class="btn btn-danger-outline" data-action="status-killed" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
-              请求结束任务
-            </button>
-          </div>
-          <div class="actions-note">该成员未绑定隔离工作区；控制请求须等待协调者执行并回执。</div>
-        </div>
+        ${controlPanelHtml}
       `;
       restoreInspectorFocus(focusedSelector);
       return;
@@ -7672,157 +8661,275 @@ ${situation}
 
     const portText = ws.assigned_port ? ` · 端口 ${ws.assigned_port}` : '';
     el.inspectorSubtitle.textContent = `${ws.branch_name || '目录快照'}${portText}`;
-    el.refreshDiffBtn.classList.remove('hidden');
 
     const diffPayload = state.diffByWorkspace.get(ws.id);
     const isLoadingDiff = state.diffRequests.has(ws.id);
+    const diffError = state.diffErrors.get(ws.id);
     const statusFiles = extractStatusFiles(diffPayload || ws);
+    const totalFilesCount = typeof diffPayload?.total_files === 'number' ? diffPayload.total_files : statusFiles.length;
     const diffText = extractDiffText(diffPayload);
-    const diffStats = summarizeDiffLines(diffText);
-    const aheadCommits = diffPayload?.commits_ahead ?? diffPayload?.ahead_commits ?? null;
+    const parsedSections = diffText.trim() ? parseUnifiedDiffFiles(diffText, statusFiles) : [];
+    const hasAuthoritativeStats =
+      typeof diffPayload?.added_lines === 'number' &&
+      Number.isFinite(diffPayload.added_lines) &&
+      typeof diffPayload?.deleted_lines === 'number' &&
+      Number.isFinite(diffPayload.deleted_lines);
+    const diffStats = hasAuthoritativeStats
+      ? { added: diffPayload.added_lines, deleted: diffPayload.deleted_lines }
+      : summarizeDiffLines(diffText);
+    const aheadCommitsRaw = diffPayload?.commits_ahead ?? diffPayload?.ahead_commits ?? ws.commits_ahead ?? null;
+    const aheadCommits = aheadCommitsRaw !== null && aheadCommitsRaw !== undefined ? Number(aheadCommitsRaw) : null;
     const wsStatus = String(ws.status || 'active').toLowerCase();
     const wsMode = String(ws.mode || 'git_clone').toLowerCase();
     const isCleaned = wsStatus === 'cleaned';
+    const isArchived = Boolean(diffPayload?.archived);
+    const isArchiveMissing = Boolean(diffPayload?.archive_missing);
+    const isTruncated = Boolean(diffPayload?.truncated);
+    const fileStatusesTruncated = Boolean(diffPayload?.file_statuses_truncated);
+    const dirAvailable = !isCleaned && !isArchived && !isArchiveMissing;
+    const showCleanupBtn = wsStatus === 'merged' && !isCleaned;
     const preview = state.mergePreviewByWorkspace.get(ws.id);
     const banner = state.inspectorBannerByWorkspace.get(ws.id);
 
-    el.inspectorBody.innerHTML = `
-      ${renderWorkerControl(worker)}
-      ${renderLeftoverControl(worker)}
-      <!-- 工作区元数据 -->
-      <div class="inspector-section">
-        <div class="inspector-kv-list">
-          <div class="kv-key">成员状态</div>
-          <div class="kv-val">
-            <span class="mono">${escapeHtml(workerHandle)}</span>
-            ${statusPill}
-          </div>
-          ${renderInspectorModelRows(worker)}
-          <div class="kv-key">工作区</div>
-          <div class="kv-val">
-            <span class="pill-badge tint-primary">${escapeHtml(labelWsMode(wsMode))}</span>
-            <span class="pill-badge ${getWsStatusTone(wsStatus)}">${escapeHtml(labelWsStatus(wsStatus))}</span>
-          </div>
-          <div class="kv-key">本地路径</div>
-          <div class="kv-val mono">
-            <span>${escapeHtml(ws.path || '—')}</span>
-            ${ws.path ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-path" data-path="${escapeHtml(ws.path)}">复制</button>` : ''}
-          </div>
-          <div class="kv-key">Git 分支</div>
-          <div class="kv-val mono">${escapeHtml(ws.branch_name || '（目录快照）')}</div>
-          <div class="kv-key">验证端口</div>
-          <div class="kv-val mono tabular">${ws.assigned_port ? escapeHtml(ws.assigned_port) : '—'}</div>
-          <div class="kv-key">基线提交</div>
-          <div class="kv-val mono">${escapeHtml(ws.base_commit ? shortId(ws.base_commit) : '—')}</div>
-        </div>
-      </div>
-      ${renderInspectorSubagentsSection(worker)}
+    el.refreshDiffBtn.classList.toggle('hidden', !dirAvailable);
 
-      <!-- 仅保留 4 类安全操作 -->
-      <div class="inspector-section">
-        <div class="inspector-section-head">
-          <span class="inspector-section-title">安全操作</span>
-          <span class="pill-badge tint-muted">只读 / 受守卫保护</span>
-        </div>
-        <div class="actions-grid">
-          <button type="button" class="btn btn-accent" data-action="merge-preview" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy || isCleaned ? 'disabled' : ''}>
-            合并冲突预检
-          </button>
-          <button type="button" class="btn btn-secondary" data-action="open-explorer" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy || isCleaned ? 'disabled' : ''}>
-            打开本地目录
-          </button>
-          <button type="button" class="btn btn-warning" data-action="status-stopped" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
-            请求暂停
-          </button>
-          <button type="button" class="btn btn-danger-outline" data-action="status-killed" data-worker-id="${escapeHtml(worker.id)}" ${controlDisabled ? 'disabled' : ''}>
-            请求结束任务
-          </button>
-        </div>
-        <button
-          type="button"
-          class="btn ${wsStatus === 'merged' ? 'btn-success-outline' : 'btn-danger-outline'}"
-          data-action="cleanup-workspace"
-          data-workspace-id="${escapeHtml(ws.id)}"
-          ${state.actionBusy || isCleaned ? 'disabled' : ''}
-          title="受服务端安全守卫保护：仅在工作区状态为已合入且目录干净时允许清理"
-        >
-          ${isCleaned ? '工作区已清理' : (wsStatus === 'merged' ? '清理已合入工作区' : '清理已合入工作区（安全守卫：需先合入）')}
-        </button>
-        <div class="actions-note">
-          手动状态标记仅更新调度状态并完整保留磁盘文件；工作区清理受服务端守卫保护，未合入或仍有未提交改动时将返回 HTTP 409 拦截。
-        </div>
-      </div>
+    const bannerHtml = banner
+      ? `<div class="banner banner-${escapeHtml(banner.variant || 'danger')}">
+           <div class="banner-header">
+             <span>${escapeHtml(banner.title)}</span>
+             <button type="button" class="btn btn-ghost btn-xs" data-action="dismiss-banner" data-workspace-id="${escapeHtml(ws.id)}">关闭</button>
+           </div>
+           <div>${escapeHtml(banner.message)}</div>
+         </div>`
+      : '';
+    const previewHtml = renderMergePreviewBanner(preview);
+    const block0Parts = [leftoverHtml, controlStatusHtml, bannerHtml, previewHtml].filter(Boolean);
+    const block0Html = block0Parts.length > 0
+      ? `<div class="inspector-alerts-stack" data-inspector-region="alerts">${block0Parts.join('')}</div>`
+      : '';
 
-      ${
-        banner
-          ? `<div class="banner banner-${escapeHtml(banner.variant || 'danger')}">
-               <div class="banner-header">
-                 <span>${escapeHtml(banner.title)}</span>
-                 <button type="button" class="btn btn-ghost btn-xs" data-action="dismiss-banner" data-workspace-id="${escapeHtml(ws.id)}">关闭</button>
-               </div>
-               <div>${escapeHtml(banner.message)}</div>
-             </div>`
-          : ''
+    const summaryStatsParts = [];
+    if (isLoadingDiff && !diffPayload) {
+      summaryStatsParts.push('<span class="muted-caption">正在加载变更统计…</span>');
+    } else if (isArchiveMissing) {
+      summaryStatsParts.push('<span class="muted-caption">未保留历史差异归档</span>');
+    } else if (diffPayload) {
+      summaryStatsParts.push(`<span class="inspector-stat-chip mono tabular">${escapeHtml(String(totalFilesCount))} 个文件</span>`);
+      if (diffStats.added > 0 || diffStats.deleted > 0 || diffText.trim()) {
+        summaryStatsParts.push(`<span class="inspector-stat-chip mono tabular"><span class="diff-stat-add">+${diffStats.added}</span> / <span class="diff-stat-del">-${diffStats.deleted}</span></span>`);
       }
+      if (aheadCommits !== null && Number.isFinite(aheadCommits) && aheadCommits > 0) {
+        summaryStatsParts.push(`<span class="inspector-stat-chip tint-cyan mono tabular">领先 ${escapeHtml(String(aheadCommits))} 个提交</span>`);
+      }
+      if (isArchived) {
+        summaryStatsParts.push('<span class="pill-badge tint-muted">归档快照</span>');
+      }
+    } else if (diffError) {
+      summaryStatsParts.push('<span class="muted-caption">变更检查失败</span>');
+    } else {
+      summaryStatsParts.push('<span class="muted-caption">尚未检查变更</span>');
+    }
 
-      ${renderMergePreviewBanner(preview)}
+    const quickActionBtns = [];
+    if (dirAvailable) {
+      quickActionBtns.push(`
+        <button type="button" class="btn btn-secondary btn-xs" data-action="open-explorer" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy ? 'disabled' : ''}>
+          打开本地目录
+        </button>
+        <button type="button" class="btn btn-accent btn-xs" data-action="merge-preview" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy ? 'disabled' : ''}>
+          合并冲突预检
+        </button>
+        ${ws.path ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-path" data-path="${escapeHtml(ws.path)}">复制路径</button>` : ''}
+        <button type="button" class="btn btn-ghost btn-xs" data-action="reload-diff" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy ? 'disabled' : ''}>
+          刷新 Diff
+        </button>
+      `);
+    }
+    if (showCleanupBtn) {
+      quickActionBtns.push(`
+        <button type="button" class="btn btn-success-outline btn-xs" data-action="cleanup-workspace" data-workspace-id="${escapeHtml(ws.id)}" ${state.actionBusy ? 'disabled' : ''} title="受服务端安全守卫保护：仅在工作区状态为已合入且目录干净时允许清理">
+          清理已合入工作区
+        </button>
+      `);
+    }
 
-      <!-- 变更文件列表 -->
-      <div class="inspector-section">
-        <div class="inspector-section-head">
-          <span class="inspector-section-title">变更文件状态</span>
-          <div class="tp-meta">
-            ${aheadCommits !== null ? `<span class="pill-badge tint-muted tabular">领先 ${escapeHtml(aheadCommits)} 个提交</span>` : ''}
-            <span class="pill-badge ${statusFiles.length > 0 ? 'tint-warning' : 'tint-muted'} tabular">${diffPayload ? `${statusFiles.length} 个文件` : '尚未检查'}</span>
-          </div>
+    const block1Html = `
+      <div class="inspector-section inspector-summary-card" data-inspector-region="summary">
+        <div class="inspector-summary-line">
+          ${inspectorAvatarHtml}
+          <span class="inspector-summary-handle mono">${escapeHtml(workerHandle)}</span>
+          ${statusPill}
+          <span class="pill-badge tint-primary">${escapeHtml(labelWsMode(wsMode))}</span>
+          <span class="pill-badge ${getWsStatusTone(wsStatus)}">${escapeHtml(labelWsStatus(wsStatus))}</span>
         </div>
-        ${
-          isLoadingDiff && !diffPayload
-            ? '<div class="empty-state">正在加载工作区文件状态...</div>'
-            : !diffPayload
-              ? `<div class="empty-state">${escapeHtml(state.diffErrors.get(ws.id) ? `检查失败：${state.diffErrors.get(ws.id)}。请重新加载。` : '尚未检查工作区变更。')}</div>`
-            : statusFiles.length === 0
-              ? '<div class="empty-state">工作树干净（无已修改或未跟踪文件）。</div>'
-              : `<div class="status-files-list">
-                  ${statusFiles
-                    .map((f) => {
-                      const code = f.code || 'M';
-                      const codeCls = code === '??' ? 'git-code-untracked' : `git-code-${escapeHtml(code[0])}`;
-                      return `
-                        <div class="status-file-row">
-                          <span class="git-code ${codeCls}">${escapeHtml(code)}</span>
-                          <span>${escapeHtml(f.path)}</span>
-                        </div>
-                      `;
-                    })
-                    .join('')}
-                </div>`
-        }
-      </div>
-
-      <!-- 代码变更差异（Diff） -->
-      <div class="inspector-section">
-        <div class="inspector-section-head">
-          <span class="inspector-section-title">代码变更差异（Diff）</span>
-          <div class="tp-meta">
-            ${diffText.trim() ? `<span class="muted-caption mono tabular">+${diffStats.added} / -${diffStats.deleted}</span>` : ''}
-            <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap">
-              ${state.diffWrap ? '取消换行' : '自动换行'}
-            </button>
-            <button type="button" class="btn btn-ghost btn-xs" data-action="reload-diff" data-workspace-id="${escapeHtml(ws.id)}">
-              重新加载
-            </button>
-          </div>
-        </div>
-        <div class="diff-box">
-          ${
-            isLoadingDiff && !diffPayload
-              ? '<div class="empty-state">正在加载 Diff...</div>'
-              : !diffPayload ? '<div class="empty-state">尚未取得 Diff。</div>' : renderUnifiedDiff(diffText)
-          }
-        </div>
+        <div class="inspector-summary-stats">${summaryStatsParts.join('')}</div>
+        ${quickActionBtns.length > 0 ? `<div class="inspector-quick-actions" role="group" aria-label="工作区快捷操作">${quickActionBtns.join('')}</div>` : ''}
       </div>
     `;
+
+    let block2Html = '';
+    if (diffPayload && isArchiveMissing) {
+      block2Html = `
+        <div class="inspector-changes-stack" data-inspector-region="changes">
+          <div class="inspector-section inspector-archive-missing-card" data-archive-missing="true">
+            <div class="inspector-section-head">
+              <span class="inspector-section-title">代码变更与差异归档</span>
+              <span class="pill-badge tint-muted">无历史归档</span>
+            </div>
+            <div class="empty-state inspector-archive-missing">该工作区在历史版本中已清理，未保留差异归档。</div>
+          </div>
+        </div>
+      `;
+    } else {
+      let filesBodyHtml = '';
+      if (isLoadingDiff && !diffPayload) {
+        filesBodyHtml = '<div class="empty-state">正在加载工作区文件状态...</div>';
+      } else if (!diffPayload) {
+        filesBodyHtml = `<div class="empty-state">${escapeHtml(diffError ? `检查失败：${diffError}。请重新加载。` : '尚未检查工作区变更。')}${diffError ? ` <button type="button" class="btn btn-ghost btn-xs" data-action="reload-diff" data-workspace-id="${escapeHtml(ws.id)}">重试</button>` : ''}</div>`;
+      } else if (statusFiles.length === 0) {
+        filesBodyHtml = isArchived
+          ? '<div class="empty-state">归档快照无变更文件。</div>'
+          : '<div class="empty-state">工作树干净（无已修改或未跟踪文件）。</div>';
+      } else {
+        filesBodyHtml = `<div class="status-files-list" role="list">
+          ${statusFiles.map((f) => {
+            const code = f.code || 'M';
+            const codeCls = code === '??' ? 'git-code-untracked' : `git-code-${escapeHtml(code[0])}`;
+            const targetPath = String(f.path || '').includes(' -> ')
+              ? normalizeDiffPath(String(f.path).split(' -> ').pop())
+              : (normalizeDiffPath(f.path) || f.path);
+            return `
+              <button type="button" class="status-file-row status-file-btn" role="listitem" data-action="focus-diff-file" data-file-path="${escapeHtml(targetPath)}" title="定位并展开 ${escapeHtml(f.path)}">
+                <span class="git-code ${codeCls}">${escapeHtml(code)}</span>
+                <span class="status-file-path">${escapeHtml(f.path)}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>`;
+      }
+
+      let archiveBannerHtml = '';
+      if (isArchived) {
+        const capturedText = formatDateTimeMinute(diffPayload.captured_at);
+        const archiveSource = String(diffPayload.archive_source || diffPayload.source || 'merge').toLowerCase();
+        let archiveLabel = '';
+        if (archiveSource === 'discarded_clean') {
+          archiveLabel = `已归档的干净作废快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
+        } else if (archiveSource === 'pre_cleanup') {
+          archiveLabel = `已归档的清理前变更快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
+        } else {
+          archiveLabel = `已归档的合入变更快照（${capturedText ? `采集于 ${capturedText}，` : ''}工作区目录已清理）`;
+        }
+        archiveBannerHtml = `
+          <div class="inspector-archive-banner" role="status" data-diff-archived="true">
+            <span>${escapeHtml(archiveLabel)}</span>
+            ${diffPayload.capture_error ? `<span class="muted-caption">（采集备注：${escapeHtml(diffPayload.capture_error)}）</span>` : ''}
+          </div>
+        `;
+      }
+
+      let diffBodyHtml = '';
+      if (isLoadingDiff && !diffPayload) {
+        diffBodyHtml = '<div class="empty-state">正在加载 Diff...</div>';
+      } else if (!diffPayload) {
+        diffBodyHtml = '<div class="empty-state">尚未取得 Diff。</div>';
+      } else if (!diffText.trim() && isTruncated) {
+        diffBodyHtml = '<div class="empty-state">该归档未保留 Diff 正文，完整文件列表与增删统计见上方清单。</div>';
+      } else {
+        diffBodyHtml = renderUnifiedDiff(diffText, {
+          workspaceId: ws.id,
+          statusFiles,
+          openMap: state.diffOpenFilesByWorkspace.get(ws.id),
+          emptyText: statusFiles.length > 0
+            ? '当前变更文件暂无文本差异（可能为二进制或空文件）。'
+            : (isArchived ? '归档快照无代码差异。' : '暂无未提交或未合入的代码变更。'),
+        });
+      }
+
+      const truncationBannerHtml = isTruncated
+        ? '<div class="inspector-truncation-banner" role="status" data-diff-truncated="true">差异已按上限截断，完整文件列表见上方清单。</div>'
+        : '';
+
+      block2Html = `
+        <div class="inspector-changes-stack" data-inspector-region="changes">
+          <div class="inspector-section inspector-files-section">
+            <div class="inspector-section-head">
+              <span class="inspector-section-title">变更文件清单</span>
+              <div class="tp-meta">
+                ${fileStatusesTruncated ? `<span class="muted-caption">仅列前 ${statusFiles.length} 条</span>` : ''}
+                <span class="pill-badge ${totalFilesCount > 0 ? 'tint-warning' : 'tint-muted'} tabular">${diffPayload ? `${totalFilesCount} 个文件` : '尚未检查'}</span>
+              </div>
+            </div>
+            ${filesBodyHtml}
+          </div>
+
+          <div class="inspector-section inspector-diff-section">
+            <div class="inspector-section-head">
+              <span class="inspector-section-title">代码变更差异（Diff）</span>
+              <div class="inspector-diff-tools">
+                ${(diffStats.added > 0 || diffStats.deleted > 0 || diffText.trim()) ? `<span class="muted-caption mono tabular">+${diffStats.added} / -${diffStats.deleted}</span>` : ''}
+                ${parsedSections.length > 1 ? `
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="expand-all-diffs" data-workspace-id="${escapeHtml(ws.id)}">全部展开</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="collapse-all-diffs" data-workspace-id="${escapeHtml(ws.id)}">全部收起</button>
+                ` : ''}
+                ${diffText.trim() ? `
+                  <button type="button" class="btn btn-ghost btn-xs" data-action="toggle-diff-wrap">
+                    ${state.diffWrap ? '取消换行' : '自动换行'}
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+            ${archiveBannerHtml}
+            <div class="diff-box">${diffBodyHtml}</div>
+            ${truncationBannerHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    const baseCommit = ws.base_commit || diffPayload?.base_commit || null;
+    const mergedCommit = ws.merged_commit || diffPayload?.merged_commit || null;
+    const mergedTargetCommit = diffPayload?.merged_target_commit || null;
+    const mergedCommitParts = [
+      mergedCommit ? shortId(mergedCommit) : '',
+      mergedTargetCommit && mergedTargetCommit !== mergedCommit ? `目标 ${shortId(mergedTargetCommit)}` : '',
+    ].filter(Boolean);
+    const techDetailKey = `${worker.id}:tech`;
+    const techDetailsOpen = state.inspectorDetailsOpen.has(techDetailKey);
+
+    const block3Html = `
+      <details class="inspector-details inspector-tech-details" data-inspector-detail="${escapeHtml(techDetailKey)}" data-inspector-region="tech-details" ${techDetailsOpen ? 'open' : ''}>
+        <summary class="inspector-details-summary">
+          <span class="inspector-details-summary-left">
+            <span class="diff-file-chevron" aria-hidden="true"></span>
+            <span class="inspector-details-title">技术详情与环境</span>
+          </span>
+          <span class="muted-caption">绑定 · 模型 · 路径 · 提交</span>
+        </summary>
+        <div class="inspector-details-body">
+          <div class="inspector-kv-list">
+            <div class="kv-key">原生代理绑定</div>
+            <div class="kv-val mono">${escapeHtml(worker.agent_id || '未绑定')}</div>
+            ${renderInspectorModelRows(worker)}
+            <div class="kv-key">本地路径</div>
+            <div class="kv-val mono">
+              <span>${escapeHtml(ws.path || '—')}</span>
+              ${ws.path ? `<button type="button" class="btn btn-ghost btn-xs" data-action="copy-path" data-path="${escapeHtml(ws.path)}">复制</button>` : ''}
+            </div>
+            <div class="kv-key">Git 分支</div>
+            <div class="kv-val mono">${escapeHtml(ws.branch_name || '（目录快照）')}</div>
+            <div class="kv-key">验证端口</div>
+            <div class="kv-val mono tabular">${ws.assigned_port ? escapeHtml(ws.assigned_port) : '—'}</div>
+            <div class="kv-key">基线提交</div>
+            <div class="kv-val mono">${escapeHtml(baseCommit ? shortId(baseCommit) : '—')}</div>
+            ${mergedCommitParts.length > 0 ? `<div class="kv-key">合入提交</div><div class="kv-val mono">${escapeHtml(mergedCommitParts.join(' · '))}</div>` : ''}
+          </div>
+          ${renderInspectorSubagentsSection(worker)}
+        </div>
+      </details>
+    `;
+
+    el.inspectorBody.innerHTML = `${block0Html}${block1Html}${block2Html}${block3Html}${controlPanelHtml}`;
     restoreInspectorFocus(focusedSelector);
   }
 
@@ -7892,7 +8999,7 @@ ${situation}
     const root = `<div class="overview-section-heading"><h2>任务依赖</h2><button type="button" class="btn btn-ghost btn-xs" data-swarm-overview>主协调者 · 运行概览</button></div>`;
     const steps = state.workflow?.steps ?? [];
     if (!steps.length) {
-      return `<section class="swarm-task-map">${root}<p class="empty-state">当前没有结构化步骤，暂无任务图。可切到「提及」查看已加载消息。</p></section>`;
+      return `<section class="swarm-task-map">${root}${renderMascotEmptyState('当前没有结构化步骤，暂无任务图。可切到「Mentions」查看已加载消息。')}</section>`;
     }
     const model = buildTaskGraphModel(steps, state.progressStatus?.dependency_waits ?? []);
     const { ordered, byId, business, integration, edges, outgoing, incoming, layers, missing, unordered } = model;
@@ -7934,7 +9041,7 @@ ${situation}
       return items.join('') || '<span class="muted-caption">无登记</span>';
     };
 
-    const nodeWidth = 138, nodeHeight = 68, xGap = 44, yGap = 14, padding = 12;
+    const nodeWidth = 184, nodeHeight = 84, xGap = 44, yGap = 14, padding = 12;
     const plotLayers = integration ? [...layers, [integration]] : layers;
     const plotColumns = new Map(plotLayers.flatMap((column, x) => column.map((step) => [step.id, x])));
     const plotEdges = edges.filter(({ previous, next }) => plotColumns.has(previous.id) && plotColumns.has(next.id));
@@ -7956,7 +9063,8 @@ ${situation}
       const top = lanePadding + padding + (maxRows - column.length) * (nodeHeight + yGap) / 2 + y * (nodeHeight + yGap);
       positions.set(step.id, {left, top});
       const label = escapeHtml(step.step_key);
-      return `<button type="button" class="swarm-task-node" data-swarm-step="${escapeHtml(step.id)}" aria-pressed="${step === selected}" title="${label}" style="left:${left}px;top:${top}px;width:${nodeWidth}px;height:${nodeHeight}px"><strong>${label}</strong><span class="swarm-task-node-meta">${status(step)}<span class="swarm-task-owner">@${escapeHtml(step.owner)}</span></span></button>`;
+      const ownerChip = step.owner ? renderSwarmOverviewChip(step.owner) : '<span class="swarm-task-owner">未登记</span>';
+      return `<button type="button" class="swarm-task-node" data-swarm-step="${escapeHtml(step.id)}" aria-pressed="${step === selected}" title="${label}" style="left:${left}px;top:${top}px;width:${nodeWidth}px;height:${nodeHeight}px"><strong>${label}</strong><span class="swarm-task-node-meta">${status(step)}${ownerChip}</span></button>`;
     })).join('');
     const paths = plotEdges.map((edge) => {
       const {previous, next} = edge;
@@ -7978,13 +9086,14 @@ ${situation}
     }).join('');
     const plot = nodes ? `<div class="swarm-task-viewport"><div class="swarm-task-stage" style="min-width:${width}px;height:${height}px"><svg class="swarm-task-edges" width="${width}" height="${height}" aria-label="步骤方向：前序指向后续"><defs><marker id="swarmTaskArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow" d="M0 0L10 5L0 10z"></path></marker><marker id="swarmTaskArrowBlocking" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path class="swarm-task-arrow is-blocking" d="M0 0L10 5L0 10z"></path></marker></defs>${paths}</svg>${nodes}</div></div>` : '';
 
-    const rows = [...plotLayers.flat(), ...unordered].map((step) => `<li><div class="swarm-task-list-title">${button(step)}${status(step)}<span class="swarm-task-owner">@${escapeHtml(step.owner)}</span></div><div class="swarm-task-links">前序 ${related(step, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(step, outgoing, 'next')}</div></li>`).join('');
+    const rows = [...plotLayers.flat(), ...unordered].map((step) => `<li class="swarm-task-list-row"><div class="swarm-task-list-title">${button(step)}${status(step)}${step.owner ? renderSwarmOverviewChip(step.owner) : '<span class="swarm-task-owner">未登记</span>'}</div><div class="swarm-task-links">前序 ${related(step, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(step, outgoing, 'next')}</div></li>`).join('');
     const list = rows ? `<ul class="swarm-task-list${unordered.length ? ' is-invalid' : ''}" aria-label="任务依赖列表">${rows}</ul>` : '';
     const invalid = unordered.length ? '<p class="workflow-warning" role="status">部分步骤无法按依赖排序，具体关系仍可在列表核对。</p>' : '';
     const absent = missing.length ? `<p class="workflow-warning" role="status">${missing.length} 条前序记录未加载；只绘制已登记且可定位的连接。</p>` : '';
     const gate = `<div class="swarm-task-gate"><h3>最终集成</h3><div class="swarm-task-links">${integration ? button(integration) : ''}<span class="muted-caption">${escapeHtml(swarmIntegrationLabel(state.run, business, integration))}</span></div></div>`;
     const next = renderSwarmNext(statuses.get(selected.id), byId);
-    const detail = `<section class="swarm-task-detail" aria-labelledby="swarmTaskDetailHeading"><div class="overview-section-heading"><h3 id="swarmTaskDetailHeading" tabindex="-1">${escapeHtml(selected.step_key)}</h3>${status(selected)}</div><div class="swarm-task-links">${renderSwarmPeople(selected)}</div>${next ? `<p class="muted-caption">下一步：${next}</p>` : ''}<div class="swarm-task-links">前序 ${related(selected, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(selected, outgoing, 'next')}</div><div class="swarm-task-links">证据 ${renderSwarmStepEvidence(selected, true)}</div></section>`;
+    const detailPeople = `${selected.kind === 'integration' ? '' : renderSwarmOverviewRoleChip('原作者', selected.owner)}${renderSwarmOverviewRoleChip('验收者', selected.verifier)}`;
+    const detail = `<section class="swarm-task-detail" aria-labelledby="swarmTaskDetailHeading"><div class="overview-section-heading"><h3 id="swarmTaskDetailHeading" tabindex="-1">${escapeHtml(selected.step_key)}</h3>${status(selected)}</div><div class="swarm-task-links">${detailPeople}</div>${next ? `<p class="muted-caption">下一步：${next}</p>` : ''}<div class="swarm-task-links">前序 ${related(selected, incoming, 'previous')}</div><div class="swarm-task-links">后续 ${related(selected, outgoing, 'next')}</div><div class="swarm-task-links">证据 ${renderSwarmStepEvidence(selected, true)}</div></section>`;
     const legend = anyBlocked ? '箭头：前序 → 后续；强调线：登记为等待的连接。' : '箭头：前序 → 后续。';
     return `<section class="swarm-task-map">${root}<p class="muted-caption">${legend}仅显示当前登记，不回放历史任务状态。</p>${invalid}${absent}<div class="swarm-task-layout"><div>${plot}${list}${gate}</div>${detail}</div></section>`;
   }
@@ -8079,14 +9188,16 @@ ${situation}
       ? `${state.workers.length} 名成员 · ${labelRunStatus(state.run?.status)}`
       : `${done}/${business.length} 步已完成`;
 
+    const hiveProfile = getModeUiProfile(state.run?.mode || PAGE_MODE);
     const isReplaying = state.graphStep !== null;
     const coordState = isReplaying ? (coordHot ? 'working' : null) : mascotStateOf('coordinator');
     const coordSprite = mascotSvgImage('coordinator', 'full', -26, -58, 52, coordState);
+    const coordDotColor = coordState === 'working' ? '#22c55e' : coordState === 'stalled' ? '#f59e0b' : coordState === 'waiting' ? '#60a5fa' : null;
     const coordVisual = coordSprite
-      ? `${coordSprite}${coordState === 'working' ? '<circle cx="22" cy="-52" r="4" fill="#22c55e" stroke="var(--bg-card)" stroke-width="1.4"></circle>' : ''}`
+      ? `${coordSprite}${coordDotColor ? `<circle cx="22" cy="-52" r="4" fill="${coordDotColor}" stroke="var(--bg-card)" stroke-width="1.4"></circle>` : ''}`
       : `<rect x="-15" y="-42" width="30" height="30" rx="8" fill="#18181b"></rect>
          <polygon points="0,-36 7,-32 7,-22 0,-18 -7,-22 -7,-32" fill="none" stroke="#f59e0b" stroke-width="1.6"></polygon>
-         <circle cx="0" cy="-27" r="2.2" fill="#f59e0b"></circle>`;
+         <circle cx="0" cy="-27" r="2.2" fill="#f59e0b"></circle>${coordDotColor ? `<circle cx="14" cy="-40" r="4" fill="${coordDotColor}" stroke="var(--bg-card)" stroke-width="1.4"></circle>` : ''}`;
 
     const centerHex = `
       <g class="ag-hex-group" data-hive-center tabindex="0" role="button" aria-label="Coordinator ${escapeHtml(centerSub)}">
@@ -8121,11 +9232,11 @@ ${situation}
         const shortM = modelTxt.length > 18 ? `${modelTxt.slice(0, 17)}…` : modelTxt;
         const actorState = isReplaying ? (isHot ? 'working' : null) : mascotStateOf(w);
         const spriteSvg = mascotSvgImage(mascotVariant(handle, w.role), 'head', (cx - 18).toFixed(1), (cy - 4).toFixed(1), 36, actorState);
-        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : null;
+        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : actorState === 'waiting' ? '#60a5fa' : null;
         const workerVisual = spriteSvg
           ? `${spriteSvg}${dotColor ? `<circle cx="${(cx + 15).toFixed(1)}" cy="${(cy - 1).toFixed(1)}" r="3.6" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.3"></circle>` : ''}`
           : `<circle cx="${cx.toFixed(1)}" cy="${(cy + 15).toFixed(1)}" r="14" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
-             <text x="${cx.toFixed(1)}" y="${(cy + 19).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>`;
+             <text x="${cx.toFixed(1)}" y="${(cy + 19).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>${dotColor ? `<circle cx="${(cx + 11).toFixed(1)}" cy="${(cy + 4).toFixed(1)}" r="3.6" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.3"></circle>` : ''}`;
         return `
           <g class="ag-hex-group" data-worker-id="${escapeHtml(w.id)}" tabindex="0" role="button" aria-label="@${escapeHtml(handle)} ${escapeHtml(roleLabel)} ${escapeHtml(statusLabel)}">
             <title>@${escapeHtml(handle)} · ${escapeHtml(roleLabel)} · ${escapeHtml(statusLabel)}${modelTxt ? ` · ${escapeHtml(modelTxt)}` : ''}</title>
@@ -8185,14 +9296,14 @@ ${situation}
         const actorRole = matchedW?.role || (handle.toLowerCase() === 'coordinator' ? 'coordinator' : 'unknown');
         const actorState = isReplaying ? (activeActors.has(handle.toLowerCase()) ? 'working' : null) : mascotStateOf(matchedW || handle);
         const spriteSvg = mascotSvgImage(mascotVariant(handle, actorRole), 'head', (px - sz / 2).toFixed(1), (py - sz / 2).toFixed(1), sz, actorState);
-        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : null;
+        const dotColor = actorState === 'working' ? '#22c55e' : actorState === 'stalled' ? '#f59e0b' : actorState === 'waiting' ? '#60a5fa' : null;
         const t = swarmAvatarTone(handle);
         const init = (handle.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '').slice(0, 2) || '?').toUpperCase();
         const shortH = handle.length > peopleLayout.maxName ? `${handle.slice(0, peopleLayout.maxName - 1)}…` : handle;
         const avatarMarkup = spriteSvg
           ? `${spriteSvg}${dotColor ? `<circle cx="${(px + sz / 2 - 2).toFixed(1)}" cy="${(py - sz / 2 + 2).toFixed(1)}" r="3.2" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.2"></circle>` : ''}`
           : `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="13" fill="${avatarBgs[t]}" stroke="var(--bg-card)" stroke-width="1.5"></circle>
-             <text x="${px.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>`;
+             <text x="${px.toFixed(1)}" y="${(py + 3.5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="${avatarColors[t]}">${escapeHtml(init)}</text>${dotColor ? `<circle cx="${(px + 10).toFixed(1)}" cy="${(py - 9).toFixed(1)}" r="3.2" fill="${dotColor}" stroke="var(--bg-card)" stroke-width="1.2"></circle>` : ''}`;
         return `
           ${avatarMarkup}
           <text x="${px.toFixed(1)}" y="${(py + sz / 2 + 12).toFixed(1)}" text-anchor="middle" font-size="9.5" fill="var(--text-muted)">${escapeHtml(shortH)}</text>
@@ -8305,7 +9416,7 @@ ${situation}
           </div>
           <button type="button" class="ag-section-link" data-swarm-step="${escapeHtml(selectedStep.id)}">查看任务依赖 ›</button>
         </div>
-        <div class="swarm-task-links">${renderSwarmPeople(selectedStep)}</div>
+        <div class="swarm-task-links">${selectedStep.kind === 'integration' ? '' : renderSwarmOverviewRoleChip('原作者', selectedStep.owner)}${renderSwarmOverviewRoleChip('验收者', selectedStep.verifier)}</div>
         ${renderSwarmStepEvidence(selectedStep, true)}
       </div>`;
     })() : '';
@@ -8315,7 +9426,7 @@ ${situation}
 
     return `<section class="ag-hive-wrap">
       ${cells.length
-        ? `<svg class="ag-hive-svg" viewBox="${Math.round(minX)} ${Math.round(minY)} ${vbW} ${vbH}" role="group" aria-label="蜂巢任务视图">
+        ? `<svg class="ag-hive-svg" viewBox="${Math.round(minX)} ${Math.round(minY)} ${vbW} ${vbH}" role="group" aria-label="${escapeHtml(hiveProfile.hiveAriaLabel)}">
             <defs>
               <marker id="hiveWaitArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ag-amber)"></path>
@@ -8329,11 +9440,11 @@ ${situation}
             ${waitsSvg}
             ${sentArrowsSvg}
           </svg>`
-        : '<p class="empty-state">尚无已登记任务；可切到「Mentions」查看已加载消息。</p>'}
+        : renderMascotEmptyState('尚无已登记任务；可切到「Mentions」查看已加载消息。')}
       <div class="ag-graph-legend">
-        <span class="ag-legend-item"><span class="ag-legend-swatch is-done"></span>Tasks done</span>
-        <span class="ag-legend-item"><span class="ag-legend-swatch is-sent"></span>Message just sent</span>
-        <span class="ag-legend-item"><span class="ag-legend-swatch is-wait"></span>Waiting on</span>
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-done"></span>已完成</span>
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-sent"></span>刚刚发送</span>
+        <span class="ag-legend-item"><span class="ag-legend-swatch is-wait"></span>等待前序</span>
         ${ordered.length > cells.length ? `<button type="button" class="ag-section-link" data-swarm-dependencies style="margin-inline-start:auto;">其余 ${ordered.length - cells.length} 个步骤 · 查看完整依赖 ›</button>` : ''}
       </div>
       ${frameBarHtml}
@@ -8505,11 +9616,10 @@ ${situation}
 
   async function handleHumanSubmit(evt) {
     evt.preventDefault();
-    if (!state.selectedRunId || state.loadState !== 'ready' || state.sending) return;
+    if (!state.selectedRunId || !canSendHumanMessage() || state.sending) return;
     const version = state.contextVersion;
     const runId = state.selectedRunId;
     const draft = el.humanMessageInput.value;
-    const mentionDraft = el.humanMentionCustom.value;
 
     const rawChannel =
       el.humanChannelSelect.value === '__custom__'
@@ -8523,10 +9633,16 @@ ${situation}
     }
 
     const mentions = [];
-    const selectMention = normalizeHandle(el.humanMentionSelect.value);
-    const customMention = normalizeHandle(el.humanMentionCustom.value);
-    if (selectMention) mentions.push(selectMention);
-    if (customMention && !mentions.includes(customMention)) mentions.push(customMention);
+    if (state.humanTargetMode === 'member') {
+      const relayable = getRelayableHumanWorkers();
+      const selectedMention = normalizeHandle(el.humanMentionSelect.value);
+      const validMember = relayable.find((item) => item.handle === selectedMention);
+      if (!validMember) {
+        showToast('无有效转达成员', '当前没有可转达的活跃绑定成员，请切换为「发给协调者」。', 'warning', 3500);
+        return;
+      }
+      mentions.push(validMember.handle);
+    }
 
     for (const m of mentions) {
       const token = `@${m}`;
@@ -8536,7 +9652,7 @@ ${situation}
     }
 
     state.sending = true;
-    el.humanSendBtn.disabled = true;
+    syncHumanSendButtonState();
     try {
       const resp = await apiRequest(`/api/runs/${encodeURIComponent(runId)}/human-message`, {
         method: 'POST',
@@ -8546,17 +9662,58 @@ ${situation}
           mentions,
         }),
       });
-      if (version !== state.contextVersion) return;
-      if (el.humanMessageInput.value === draft) el.humanMessageInput.value = '';
-      if (el.humanMentionCustom.value === mentionDraft) el.humanMentionCustom.value = '';
-      const postedMsg = resp?.message || (resp?.seq ? resp : null);
-      if (postedMsg && postedMsg.seq !== undefined) {
-        upsertBoardMessage(postedMsg);
-      } else {
-        await refreshSnapshot(state.selectedRunId, { silent: true });
+      if (state.humanDrafts.get(String(runId)) === draft) {
+        state.humanDrafts.delete(String(runId));
       }
       if (version !== state.contextVersion) return;
-      showToast('人工消息已发送', `已投递至「${labelChannel(channel)}」频道`, 'success', 2500);
+      if (el.humanMessageInput.value === draft) {
+        el.humanMessageInput.value = '';
+        state.humanDrafts.delete(String(runId));
+      }
+      const postedMsg = resp?.message || (resp?.seq ? resp : null);
+      const seq = postedMsg?.seq ?? resp?.seq;
+      if (seq !== undefined && seq !== null) {
+        const targetWorker = mentions.length === 1 ? mentions[0] : null;
+        state.humanMessageStates[String(seq)] = targetWorker
+          ? {
+              state: 'pending_relay',
+              target: targetWorker,
+              detail: `已发送，等待协调者下一次轮询转达给 @${targetWorker}`,
+              acked: false,
+              error: null,
+              action_id: null,
+              action_status: null,
+              updated_at: Date.now() / 1000,
+            }
+          : {
+              state: 'pending_coordinator',
+              target: null,
+              detail: '已发送，等待协调者读取并统筹处理',
+              acked: false,
+              error: null,
+              action_id: null,
+              action_status: null,
+              updated_at: Date.now() / 1000,
+            };
+      }
+      if (postedMsg && postedMsg.seq !== undefined) {
+        upsertBoardMessage({
+          msg_type: 'human',
+          sender: 'human',
+          sender_role: 'human',
+          channel,
+          mentions,
+          ...postedMsg,
+        });
+        void refreshSnapshot(runId, { silent: true });
+      } else {
+        await refreshSnapshot(runId, { silent: true });
+      }
+      if (version !== state.contextVersion) return;
+      const targetDesc = mentions.length === 1
+        ? `已提交转达给 @${mentions[0]}（频道：${labelChannel(channel)}）`
+        : `已投递给协调者（频道：${labelChannel(channel)}）`;
+      showToast('人工消息已发送', targetDesc, 'success', 2500);
     } catch (err) {
       if (version === state.contextVersion) showToast('发送人工消息失败', err.message, 'error');
     } finally {
@@ -8618,6 +9775,60 @@ ${situation}
     if (action === 'toggle-diff-wrap') {
       state.diffWrap = !state.diffWrap;
       renderInspector();
+      return;
+    }
+
+    if (action === 'expand-all-diffs' || action === 'collapse-all-diffs') {
+      const nextOpen = action === 'expand-all-diffs';
+      const blocks = Array.from(el.inspectorBody.querySelectorAll('.diff-file-block'));
+      const openMap = workspaceId ? (state.diffOpenFilesByWorkspace.get(workspaceId) || new Map()) : null;
+      blocks.forEach((block, idx) => {
+        block.open = nextOpen;
+        if (openMap) {
+          const key = block.getAttribute('data-diff-file') || String(idx);
+          openMap.set(key, nextOpen);
+        }
+      });
+      if (workspaceId && openMap) state.diffOpenFilesByWorkspace.set(workspaceId, openMap);
+      return;
+    }
+
+    if (action === 'focus-diff-file') {
+      const rawTarget = targetEl.getAttribute('data-file-path') || '';
+      const targetNorm = normalizeDiffPath(rawTarget) || rawTarget;
+      const blocks = Array.from(el.inspectorBody.querySelectorAll('.diff-file-block'));
+      let matched = blocks.find((b) => (b.getAttribute('data-diff-file') || '') === targetNorm);
+      if (!matched && targetNorm) {
+        matched = blocks.find((b) => {
+          const fileAttr = b.getAttribute('data-diff-file') || '';
+          return fileAttr.endsWith(`/${targetNorm}`) || targetNorm.endsWith(`/${fileAttr}`);
+        });
+      }
+      if (matched) {
+        matched.open = true;
+        const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
+        const ws = getWorkerWorkspace(worker);
+        if (ws) {
+          const openMap = state.diffOpenFilesByWorkspace.get(ws.id) || new Map();
+          const key = matched.getAttribute('data-diff-file') || matched.getAttribute('data-diff-index') || '0';
+          openMap.set(key, true);
+          state.diffOpenFilesByWorkspace.set(ws.id, openMap);
+        }
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+        matched.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+        if (!reduced) {
+          matched.classList.remove('diff-file-highlight');
+          matched.classList.add('diff-file-highlight');
+          setTimeout(() => matched.classList.remove('diff-file-highlight'), 1400);
+        }
+      } else {
+        const truncNotice = el.inspectorBody.querySelector('.inspector-truncation-banner');
+        if (truncNotice) {
+          const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+          truncNotice.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+        }
+        showToast('未在当前 Diff 正文中定位到该文件', `${rawTarget} 可能因截断、二进制或未纳入补丁正文。`, 'info', 3500);
+      }
       return;
     }
 
@@ -8739,7 +9950,7 @@ ${situation}
 
     const worker = state.workers.find((w) => String(w.id) === String(workerId));
     const ws = getWorkerWorkspace(worker);
-    if (ws && ws.status !== 'cleaned') {
+    if (ws) {
       await loadWorkspaceDiff(ws.id);
     }
   }
@@ -9632,7 +10843,7 @@ ${situation}
         renderInspector();
         const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
         const ws = getWorkerWorkspace(worker);
-        if (ws && ws.status !== 'cleaned' && !state.diffByWorkspace.has(ws.id)) {
+        if (ws && !state.diffByWorkspace.has(ws.id)) {
           loadWorkspaceDiff(ws.id, { silent: true });
         }
       }
@@ -9983,7 +11194,7 @@ ${situation}
             (!swarmLayerContains(swarmIdle.top, focused) && state.swarmFrontLayer === 'sidebar'));
           const filters = state.sidebarOpen && el.swarmSidebarFilters.open;
           const inFilters = filters && el.swarmSidebarFilters.contains(focused);
-          const closeBottom = swarmAutoChrome() && state.swarmBottomOpen && !state.swarmBottomPinned;
+          const closeBottom = canSendHumanMessage() && swarmAutoChrome() && state.swarmBottomOpen && !state.swarmBottomPinned;
           const closeTop = swarmAutoChrome() && state.swarmTopbarOpen && !state.swarmTopbarPinned;
           if (filters && (inFilters || closeSidebar)) {
             evt.preventDefault();
@@ -10119,12 +11330,50 @@ ${situation}
       }
     });
 
+    el.humanTargetGroup?.addEventListener('click', (evt) => {
+      const btn = evt.target.closest?.('[data-human-target]');
+      if (!btn) return;
+      setHumanTargetMode(btn.getAttribute('data-human-target'));
+    });
+
+    el.humanTargetGroup?.addEventListener('keydown', (evt) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(evt.key)) return;
+      evt.preventDefault();
+      const nextMode = evt.key === 'Home'
+        ? 'coordinator'
+        : evt.key === 'End'
+          ? 'member'
+          : (state.humanTargetMode === 'coordinator' ? 'member' : 'coordinator');
+      setHumanTargetMode(nextMode);
+      (nextMode === 'member' ? el.humanTargetMemberBtn : el.humanTargetCoordinatorBtn)?.focus();
+    });
+
+    el.humanMentionSelect?.addEventListener('change', () => {
+      syncHumanComposerControls();
+    });
+
+    el.humanAdvancedToggleBtn?.addEventListener('click', () => {
+      setHumanAdvancedOpen(!state.humanAdvancedOpen);
+    });
+
     el.humanChannelSelect.addEventListener('change', () => {
       const isCustom = el.humanChannelSelect.value === '__custom__';
       el.humanChannelCustom.classList.toggle('hidden', !isCustom);
+      syncHumanComposerControls();
       if (isCustom) {
         el.humanChannelCustom.focus();
       }
+    });
+
+    el.humanChannelCustom?.addEventListener('input', () => {
+      syncHumanComposerControls();
+    });
+
+    el.humanMessageInput.addEventListener('input', () => {
+      const key = state.selectedRunId ? String(state.selectedRunId) : '';
+      if (!key) return;
+      state.humanDraftRunId = key;
+      saveHumanDraft(key);
     });
 
     el.humanMessageInput.addEventListener('keydown', (evt) => {
@@ -10150,6 +11399,27 @@ ${situation}
       const action = btn.getAttribute('data-action');
       runInspectorAction(action, btn);
     });
+
+    el.inspectorBody.addEventListener('toggle', (evt) => {
+      const detail = evt.target;
+      if (!detail || !detail.isConnected) return;
+      if (detail.classList?.contains('diff-file-block')) {
+        const worker = state.workers.find((w) => String(w.id) === String(state.selectedWorkerId));
+        const ws = getWorkerWorkspace(worker);
+        if (ws) {
+          const openMap = state.diffOpenFilesByWorkspace.get(ws.id) || new Map();
+          const key = detail.getAttribute('data-diff-file') || detail.getAttribute('data-diff-index') || '0';
+          openMap.set(key, Boolean(detail.open));
+          state.diffOpenFilesByWorkspace.set(ws.id, openMap);
+        }
+        return;
+      }
+      const inspectorKey = detail.getAttribute?.('data-inspector-detail');
+      if (inspectorKey) {
+        if (detail.open) state.inspectorDetailsOpen.add(inspectorKey);
+        else state.inspectorDetailsOpen.delete(inspectorKey);
+      }
+    }, true);
 
     el.graphPlayBtn.addEventListener('click', () => {
       if (state.graphPlaying) {
@@ -10313,6 +11583,7 @@ ${situation}
     if (el.dashboardShell?.setAttribute) {
       el.dashboardShell.setAttribute('data-mode', PAGE_MODE);
     }
+    syncModeChromeMascot(PAGE_MODE);
     el.modeDescription.textContent = MODE_DESCRIPTIONS[PAGE_MODE];
     if (isSwarmDashboard()) initSwarmDisplay();
     setSidebarOpen(window.innerWidth > 1080);

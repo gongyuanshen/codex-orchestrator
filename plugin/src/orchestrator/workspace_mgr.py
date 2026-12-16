@@ -345,6 +345,148 @@ def _synthesize_unified_diff(
     return header + "".join(normalized)
 
 
+DIFF_ARCHIVE_VERSION = 1
+DIFF_ARCHIVE_DEFAULT_MAX_BYTES = 256 * 1024
+DIFF_ARCHIVE_MAX_FILE_STATUSES = 500
+
+
+def _diff_archive_max_bytes() -> int:
+    """Return UTF-8 byte cap for stored diff archive text (default 256 KiB; 0 omits diff body)."""
+    raw = os.environ.get("TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES", "").strip()
+    if not raw:
+        return DIFF_ARCHIVE_DEFAULT_MAX_BYTES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        logger.warning(
+            "Invalid TRI_ORCH_DIFF_ARCHIVE_MAX_BYTES=%r; using default %d",
+            raw,
+            DIFF_ARCHIVE_DEFAULT_MAX_BYTES,
+        )
+        return DIFF_ARCHIVE_DEFAULT_MAX_BYTES
+
+
+def _count_diff_lines(diff_text: str) -> tuple[int, int]:
+    """Count unified diff added/deleted lines (+ excluding +++, - excluding ---)."""
+    added = 0
+    deleted = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            deleted += 1
+    return added, deleted
+
+
+def _truncate_diff_utf8(diff_text: str, max_bytes: int) -> tuple[str, int, bool]:
+    """Truncate unified diff text by UTF-8 byte length at a clean newline boundary."""
+    if not diff_text:
+        return "", 0, False
+    if max_bytes <= 0:
+        return "", 0, True
+    raw = diff_text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return diff_text, len(raw), False
+    prefix = raw[:max_bytes]
+    nl = prefix.rfind(b"\n")
+    cut = prefix[: nl + 1] if nl != -1 else b""
+    return cut.decode("utf-8"), len(cut), True
+
+
+def _error_diff_archive(
+    *,
+    source: str,
+    mode: str,
+    capture_error: str,
+    base_commit: str | None = None,
+    merged_commit: str | None = None,
+    merged_target_commit: str | None = None,
+    commits_ahead: int = 0,
+) -> dict[str, Any]:
+    """Construct a fail-open error archive without calling diff/build helpers."""
+    return {
+        "version": DIFF_ARCHIVE_VERSION,
+        "source": source,
+        "captured_at": float(time.time()),
+        "mode": mode,
+        "base_commit": base_commit,
+        "merged_commit": merged_commit,
+        "merged_target_commit": merged_target_commit,
+        "commits_ahead": int(commits_ahead or 0),
+        "total_files": 0,
+        "file_statuses": [],
+        "file_statuses_truncated": False,
+        "added_lines": 0,
+        "deleted_lines": 0,
+        "diff": "",
+        "truncated": False,
+        "diff_bytes": 0,
+        "capture_error": str(capture_error),
+    }
+
+
+def _build_diff_archive(
+    *,
+    source: str,
+    mode: str,
+    file_statuses: Iterable[dict[str, Any]] = (),
+    diff: str = "",
+    base_commit: str | None = None,
+    merged_commit: str | None = None,
+    merged_target_commit: str | None = None,
+    commits_ahead: int = 0,
+    total_files: int | None = None,
+    captured_at: float | None = None,
+    max_bytes: int | None = None,
+    capture_error: str | None = None,
+) -> dict[str, Any]:
+    """Build schema-11-compatible snapshot_manifest['diff_archive'] dict with hard limits."""
+    normalized_statuses: list[dict[str, str]] = [
+        {"path": str(item.get("path", "")), "status": str(item.get("status", ""))}
+        for item in file_statuses
+        if isinstance(item, dict) and item.get("path") is not None
+    ]
+    actual_total_files = (
+        max(len(normalized_statuses), int(total_files))
+        if total_files is not None
+        else len(normalized_statuses)
+    )
+    file_statuses_truncated = (
+        len(normalized_statuses) > DIFF_ARCHIVE_MAX_FILE_STATUSES
+        or actual_total_files > DIFF_ARCHIVE_MAX_FILE_STATUSES
+    )
+    capped_statuses = normalized_statuses[:DIFF_ARCHIVE_MAX_FILE_STATUSES]
+
+    diff_text = diff if isinstance(diff, str) else str(diff or "")
+    added_lines, deleted_lines = _count_diff_lines(diff_text)
+    limit = _diff_archive_max_bytes() if max_bytes is None else max(0, int(max_bytes))
+    stored_diff, diff_bytes, truncated = _truncate_diff_utf8(diff_text, limit)
+
+    archive: dict[str, Any] = {
+        "version": DIFF_ARCHIVE_VERSION,
+        "source": source,
+        "captured_at": float(time.time() if captured_at is None else captured_at),
+        "mode": mode,
+        "base_commit": base_commit,
+        "merged_commit": merged_commit,
+        "merged_target_commit": merged_target_commit,
+        "commits_ahead": int(commits_ahead or 0),
+        "total_files": actual_total_files,
+        "file_statuses": capped_statuses,
+        "file_statuses_truncated": file_statuses_truncated,
+        "added_lines": added_lines,
+        "deleted_lines": deleted_lines,
+        "diff": stored_diff,
+        "truncated": truncated,
+        "diff_bytes": diff_bytes,
+    }
+    if capture_error is not None:
+        archive["capture_error"] = str(capture_error)
+    return archive
+
+
 def _is_reparse_or_symlink(path: Path) -> bool:
     if path.is_symlink():
         return True
@@ -1878,6 +2020,283 @@ class WorkspaceManager:
             "summary": summary,
         }
 
+    @staticmethod
+    def _merge_manifest_with_diff_archive(
+        ws: dict[str, Any],
+        diff_archive: dict[str, Any],
+        **extra: Any,
+    ) -> dict[str, Any]:
+        existing = ws.get("snapshot_manifest")
+        base = dict(existing) if isinstance(existing, dict) else {}
+        base.update(extra)
+        base["diff_archive"] = diff_archive
+        return base
+
+    def _capture_snapshot_diff_archive(
+        self,
+        workspace_id: str,
+        *,
+        changes: list[str],
+        baseline: dict[str, str],
+        approved: dict[str, str],
+        before: dict[str, str],
+        source_dir: Path,
+        before_dir: Path,
+        source: str,
+    ) -> dict[str, Any]:
+        """Fail-open snapshot diff archive capture; never raises to callers."""
+        try:
+            file_statuses: list[dict[str, str]] = []
+            diff_chunks: list[str] = []
+            errors: list[str] = []
+
+            for rel_path in changes:
+                b_hash = baseline.get(rel_path)
+                w_hash = approved.get(rel_path)
+                r_hash = before.get(rel_path)
+                code = "A" if b_hash is None else "D" if w_hash is None else "M"
+                file_statuses.append({"path": rel_path, "status": code})
+
+                try:
+                    w_lines = r_lines = None
+                    w_bin = r_bin = False
+                    if w_hash is not None:
+                        w_lines, w_bin = _read_text_lines_or_binary(source_dir / rel_path, w_hash)
+                    if b_hash is not None:
+                        if r_hash is not None:
+                            r_lines, r_bin = _read_text_lines_or_binary(before_dir / rel_path, r_hash)
+                        else:
+                            r_lines = []
+                    chunk = _synthesize_unified_diff(
+                        rel_path,
+                        r_lines,
+                        w_lines,
+                        is_binary=w_bin or r_bin,
+                    )
+                    if chunk:
+                        diff_chunks.append(chunk)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to capture snapshot diff entry %r for %s (%s): %s",
+                        rel_path,
+                        workspace_id,
+                        source,
+                        exc,
+                    )
+                    errors.append(f"{rel_path}: {type(exc).__name__}: {exc}")
+
+            capture_error: str | None = None
+            if errors:
+                head = "; ".join(errors[:3])
+                if len(errors) > 3:
+                    head += f" (+{len(errors) - 3} more)"
+                capture_error = head
+
+            return _build_diff_archive(
+                source=source,
+                mode="snapshot",
+                file_statuses=file_statuses,
+                diff="".join(diff_chunks),
+                base_commit=None,
+                merged_commit=None,
+                merged_target_commit=None,
+                commits_ahead=0,
+                total_files=len(changes),
+                capture_error=capture_error,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to capture snapshot diff archive for %s (%s): %s",
+                workspace_id,
+                source,
+                exc,
+            )
+            return _error_diff_archive(
+                source=source,
+                mode="snapshot",
+                capture_error=f"{type(exc).__name__}: {exc}",
+            )
+
+    def _capture_git_diff_archive(
+        self,
+        repo_dir: Path,
+        *,
+        source: str,
+        base_commit: str | None,
+        merged_commit: str | None,
+        merged_target_commit: str | None,
+        diff_from: str | None = None,
+        diff_to: str | None = None,
+        commits_ahead: int | None = None,
+    ) -> dict[str, Any]:
+        """Fail-open git diff archive capture; never raises to callers."""
+        from_ref = diff_from or base_commit
+        to_ref = diff_to or merged_commit or merged_target_commit
+        resolved_commits_ahead = int(commits_ahead) if commits_ahead is not None else 0
+        try:
+            if not from_ref or not to_ref:
+                return _build_diff_archive(
+                    source=source,
+                    mode="git_clone",
+                    base_commit=base_commit,
+                    merged_commit=merged_commit,
+                    merged_target_commit=merged_target_commit,
+                    commits_ahead=resolved_commits_ahead,
+                )
+
+            if commits_ahead is None:
+                cnt_proc = _run_git(repo_dir, "rev-list", "--count", f"{from_ref}..{to_ref}")
+                if cnt_proc.returncode == 0 and cnt_proc.stdout.strip().isdigit():
+                    resolved_commits_ahead = int(cnt_proc.stdout.strip())
+
+            ns_proc = _run_git(
+                repo_dir,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-status",
+                f"{from_ref}..{to_ref}",
+                check=True,
+            )
+            diff_proc = _run_git(
+                repo_dir,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-color",
+                f"{from_ref}..{to_ref}",
+                check=True,
+            )
+            file_statuses: list[dict[str, str]] = []
+            for line in ns_proc.stdout.splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("\t")
+                code = parts[0].strip()
+                fpath = parts[-1].strip()
+                if fpath:
+                    file_statuses.append({"path": fpath, "status": code})
+
+            return _build_diff_archive(
+                source=source,
+                mode="git_clone",
+                file_statuses=file_statuses,
+                diff=diff_proc.stdout or "",
+                base_commit=base_commit,
+                merged_commit=merged_commit,
+                merged_target_commit=merged_target_commit,
+                commits_ahead=resolved_commits_ahead,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to capture git diff archive (%s) in %s (%s..%s): %s",
+                source,
+                repo_dir,
+                from_ref,
+                to_ref,
+                exc,
+            )
+            return _error_diff_archive(
+                source=source,
+                mode="git_clone",
+                capture_error=f"{type(exc).__name__}: {exc}",
+                base_commit=base_commit,
+                merged_commit=merged_commit,
+                merged_target_commit=merged_target_commit,
+                commits_ahead=resolved_commits_ahead,
+            )
+
+    def _capture_pre_cleanup_diff_archive(self, ws: dict[str, Any]) -> dict[str, Any]:
+        """Fail-open fallback capture for merged workspaces missing diff_archive before cleanup."""
+        mode = ws["mode"]
+        ws_path = Path(ws["path"])
+        base_commit = ws.get("base_commit")
+        merged_commit = ws.get("merged_commit")
+        merged_target_commit = ws.get("merged_target_commit")
+        try:
+            if mode == "git_clone":
+                if (ws_path / ".git").exists():
+                    return self._capture_git_diff_archive(
+                        ws_path,
+                        source="pre_cleanup",
+                        base_commit=base_commit,
+                        merged_commit=merged_commit,
+                        merged_target_commit=merged_target_commit,
+                        diff_from=base_commit,
+                        diff_to=merged_commit or "HEAD",
+                    )
+                if base_commit and merged_commit:
+                    return self._capture_git_diff_archive(
+                        self.workspace_source_root(ws),
+                        source="pre_cleanup",
+                        base_commit=base_commit,
+                        merged_commit=merged_commit,
+                        merged_target_commit=merged_target_commit,
+                        diff_from=base_commit,
+                        diff_to=merged_commit,
+                    )
+                return _build_diff_archive(
+                    source="pre_cleanup",
+                    mode="git_clone",
+                    base_commit=base_commit,
+                    merged_commit=merged_commit,
+                    merged_target_commit=merged_target_commit,
+                )
+
+            snapshot = self._compare_snapshot(ws)
+            changes = sorted(
+                p for p in set(snapshot.baseline) | set(snapshot.files)
+                if snapshot.baseline.get(p) != snapshot.files.get(p)
+            )
+            before = snapshot.root_files if changes else {}
+            return self._capture_snapshot_diff_archive(
+                ws["id"],
+                changes=changes,
+                baseline=snapshot.baseline,
+                approved=snapshot.files,
+                before=before,
+                source_dir=ws_path,
+                before_dir=snapshot.root,
+                source="pre_cleanup",
+            )
+        except Exception as exc:
+            logger.warning("Pre-cleanup diff archive capture failed for %s: %s", ws.get("id"), exc)
+            return _error_diff_archive(
+                source="pre_cleanup",
+                mode=mode,
+                capture_error=f"{type(exc).__name__}: {exc}",
+                base_commit=base_commit,
+                merged_commit=merged_commit,
+                merged_target_commit=merged_target_commit,
+            )
+
+    def _prepare_pre_cleanup_manifest(
+        self,
+        ws: dict[str, Any],
+        ws_path: Path,
+    ) -> dict[str, Any] | None:
+        """If a workspace lacks diff_archive and its dir still exists, capture pre_cleanup archive."""
+        manifest = ws.get("snapshot_manifest")
+        existing = manifest if isinstance(manifest, dict) else {}
+        existing_archive = existing.get("diff_archive")
+        if isinstance(existing_archive, dict) and existing_archive:
+            return None
+        if not ws_path.exists() or not ws_path.is_dir() or _is_reparse_or_symlink(ws_path):
+            return None
+        try:
+            fallback_archive = self._capture_pre_cleanup_diff_archive(ws)
+        except Exception as exc:
+            logger.warning("Pre-cleanup diff archive wrapper failed for %s: %s", ws.get("id"), exc)
+            fallback_archive = _error_diff_archive(
+                source="pre_cleanup",
+                mode=ws["mode"],
+                capture_error=f"{type(exc).__name__}: {exc}",
+                base_commit=ws.get("base_commit"),
+                merged_commit=ws.get("merged_commit"),
+                merged_target_commit=ws.get("merged_target_commit"),
+            )
+        return self._merge_manifest_with_diff_archive(ws, fallback_archive)
+
     def workspace_merge(
         self, workspace_id: str, target_branch: str | None = None,
         strategy: str = "merge", reconcile: bool = False,
@@ -1985,6 +2404,16 @@ class WorkspaceManager:
                     shutil.copy2(self._merge_file(root, rel), backup)
                     if _sha256_file(backup) != before[rel]:
                         raise WorkspaceConflictError(f"Target changed while staging: {rel}")
+            diff_archive = self._capture_snapshot_diff_archive(
+                ws["id"],
+                changes=changes,
+                baseline=baseline,
+                approved=approved,
+                before=before,
+                source_dir=staging / "source",
+                before_dir=staging / "before",
+                source="merge",
+            )
             checkpoint = {"merge_id": merge_id, "workspace_id": ws["id"], "mode": "snapshot",
                           "project_root": str(root), "source_manifest": approved,
                           "before_manifest": before, "desired_manifest": desired,
@@ -2021,8 +2450,16 @@ class WorkspaceManager:
             with service.snapshot_transaction(ws["run_id"], [root] if guarded else [], steps=[pending]) as (_, gate):
                 if self._require_workspace(ws["id"]) != ws:
                     raise WorkspaceConflictError("Workspace changed during merge apply")
-                self.db.update_workspace(ws["id"], status="merged", snapshot_manifest={
-                    **ws["snapshot_manifest"], "files": approved, "triignore": triignore.text})
+                self.db.update_workspace(
+                    ws["id"],
+                    status="merged",
+                    snapshot_manifest=self._merge_manifest_with_diff_archive(
+                        ws,
+                        diff_archive,
+                        files=approved,
+                        triignore=triignore.text,
+                    ),
+                )
                 gate.finish_merge(step["id"], proof)
             merge_finished = True
             return {"workspace_id": ws["id"], "mode": "snapshot", "merged": True,
@@ -2091,9 +2528,26 @@ class WorkspaceManager:
                 target_commit = _run_git(root, "rev-parse", "HEAD", check=True).stdout.strip()
                 proof = {"merge_id": merge_id, "mode": "git_clone", "project_root": str(root),
                          "source_commit": commit, "target_commit": target_commit, "target_tree": actual_tree}
+                base_commit = ws.get("base_commit")
+                diff_archive = self._capture_git_diff_archive(
+                    root,
+                    source="merge",
+                    base_commit=base_commit,
+                    merged_commit=commit,
+                    merged_target_commit=target_commit,
+                    diff_from=base_commit or before,
+                    diff_to=commit if base_commit else target_commit,
+                    commits_ahead=None if base_commit else len(commits),
+                )
+                merged_manifest = self._merge_manifest_with_diff_archive(ws, diff_archive)
                 with self.db.transaction():
-                    self.db.update_workspace(ws["id"], status="merged", merged_commit=commit,
-                                             merged_target_commit=target_commit)
+                    self.db.update_workspace(
+                        ws["id"],
+                        status="merged",
+                        merged_commit=commit,
+                        merged_target_commit=target_commit,
+                        snapshot_manifest=merged_manifest,
+                    )
                     service.finish_merge(step["id"], proof)
                 merge_finished = True
                 return {"workspace_id": ws["id"], "mode": "git_clone", "merged": True,
@@ -2132,8 +2586,33 @@ class WorkspaceManager:
                 state = "not_applied" if current == checkpoint["before_manifest"] else "partially_applied_or_changed"
                 raise WorkspaceConflictError(f"Merge reconciliation needs a decision: {state}; no files replayed")
             proof.update(source_manifest=checkpoint["source_manifest"], target_manifest=current)
-            updates = {"snapshot_manifest": {**ws["snapshot_manifest"], "files": checkpoint["source_manifest"],
-                                             "triignore": triignore.text}}
+            reconcile_extra: dict[str, Any] = {
+                "files": checkpoint["source_manifest"],
+                "triignore": triignore.text,
+            }
+            staging_dir = checkpoint.get("staging_dir")
+            if staging_dir and (Path(staging_dir) / "source").is_dir():
+                baseline = _filter_snapshot_baseline(
+                    dict((ws.get("snapshot_manifest") or {}).get("files") or {}),
+                    triignore=triignore,
+                )
+                reconcile_archive = self._capture_snapshot_diff_archive(
+                    ws["id"],
+                    changes=list(checkpoint.get("operations") or []),
+                    baseline=baseline,
+                    approved=checkpoint["source_manifest"],
+                    before=checkpoint["before_manifest"],
+                    source_dir=Path(staging_dir) / "source",
+                    before_dir=Path(staging_dir) / "before",
+                    source="merge",
+                )
+                updates = {
+                    "snapshot_manifest": self._merge_manifest_with_diff_archive(
+                        ws, reconcile_archive, **reconcile_extra
+                    )
+                }
+            else:
+                updates = {"snapshot_manifest": {**(ws.get("snapshot_manifest") or {}), **reconcile_extra}}
         else:
             if self._current_branch_or_head(root) != checkpoint["target_branch"] and checkpoint["target_branch"] != "HEAD":
                 raise WorkspaceConflictError("Git target branch differs from merge checkpoint")
@@ -2146,7 +2625,23 @@ class WorkspaceManager:
             if _run_git(root, "merge-base", "--is-ancestor", checkpoint["target_before_commit"], head).returncode:
                 raise WorkspaceConflictError("Git target no longer descends from merge checkpoint")
             proof.update(source_commit=checkpoint["source_commit"], target_commit=head, target_tree=tree)
-            updates = {"merged_commit": checkpoint["source_commit"], "merged_target_commit": head}
+            ws_path = Path(ws["path"])
+            base_commit = ws.get("base_commit")
+            use_ws_repo = bool(base_commit) and (ws_path / ".git").exists()
+            reconcile_archive = self._capture_git_diff_archive(
+                ws_path if use_ws_repo else root,
+                source="merge",
+                base_commit=base_commit,
+                merged_commit=checkpoint["source_commit"],
+                merged_target_commit=head,
+                diff_from=base_commit if use_ws_repo else checkpoint["target_before_commit"],
+                diff_to=checkpoint["source_commit"] if use_ws_repo else head,
+            )
+            updates = {
+                "merged_commit": checkpoint["source_commit"],
+                "merged_target_commit": head,
+                "snapshot_manifest": self._merge_manifest_with_diff_archive(ws, reconcile_archive),
+            }
         with self.db.transaction():
             self.db.update_workspace(ws["id"], status="merged", **updates)
             service.finish_merge(step["id"], proof)
@@ -2216,6 +2711,7 @@ class WorkspaceManager:
                 files_changed: list[str] = []
 
                 try:
+                    before_commit = _run_git(repo_root, "rev-parse", "HEAD", check=True).stdout.strip()
                     self._fetch_workspace_branch_to_ref(
                         repo_root, ws, ws_path, ws_branch, merge_ref
                     )
@@ -2255,9 +2751,24 @@ class WorkspaceManager:
                     commits_to_apply = [ln.strip() for ln in rev_proc.stdout.splitlines() if ln.strip()]
 
                     if not commits_to_apply:
+                        target_commit = _run_git(repo_root, "rev-parse", "HEAD", check=True).stdout.strip()
+                        base_commit = ws.get("base_commit")
+                        diff_archive = self._capture_git_diff_archive(
+                            repo_root,
+                            source="merge",
+                            base_commit=base_commit,
+                            merged_commit=source_commit,
+                            merged_target_commit=target_commit,
+                            diff_from=base_commit or before_commit,
+                            diff_to=source_commit if base_commit else target_commit,
+                            commits_ahead=None if base_commit else 0,
+                        )
                         self.db.update_workspace(
-                            workspace_id, status="merged", merged_commit=source_commit,
-                            merged_target_commit=_run_git(repo_root, "rev-parse", "HEAD", check=True).stdout.strip(),
+                            workspace_id,
+                            status="merged",
+                            merged_commit=source_commit,
+                            merged_target_commit=target_commit,
+                            snapshot_manifest=self._merge_manifest_with_diff_archive(ws, diff_archive),
                         )
                         return {
                             "workspace_id": workspace_id,
@@ -2352,9 +2863,24 @@ class WorkspaceManager:
                             "message": f"{strategy} aborted due to conflict: {err_detail}",
                         }
 
+                    target_commit = _run_git(repo_root, "rev-parse", "HEAD", check=True).stdout.strip()
+                    base_commit = ws.get("base_commit")
+                    diff_archive = self._capture_git_diff_archive(
+                        repo_root,
+                        source="merge",
+                        base_commit=base_commit,
+                        merged_commit=source_commit,
+                        merged_target_commit=target_commit,
+                        diff_from=base_commit or before_commit,
+                        diff_to=source_commit if base_commit else target_commit,
+                        commits_ahead=None if base_commit else len(commits_to_apply),
+                    )
                     self.db.update_workspace(
-                        workspace_id, status="merged", merged_commit=source_commit,
-                        merged_target_commit=_run_git(repo_root, "rev-parse", "HEAD", check=True).stdout.strip(),
+                        workspace_id,
+                        status="merged",
+                        merged_commit=source_commit,
+                        merged_target_commit=target_commit,
+                        snapshot_manifest=self._merge_manifest_with_diff_archive(ws, diff_archive),
                     )
                     return {
                         "workspace_id": workspace_id,
@@ -2420,6 +2946,17 @@ class WorkspaceManager:
                     "message": f"Snapshot merge aborted due to conflict on: {', '.join(conflict_files)}",
                 }
 
+            diff_archive = self._capture_snapshot_diff_archive(
+                workspace_id,
+                changes=files_changed,
+                baseline=baseline,
+                approved=ws_files,
+                before=root_files,
+                source_dir=ws_path,
+                before_dir=project_root,
+                source="merge",
+            )
+
             for kind, rel_path in ops:
                 target_file = project_root / rel_path
                 if kind == "delete":
@@ -2435,6 +2972,7 @@ class WorkspaceManager:
                 "copy_env": bool(manifest.get("copy_env", True)),
                 "files": ws_files,
                 "triignore": triignore.text,
+                "diff_archive": diff_archive,
             }
             self.db.update_workspace(
                 workspace_id,
@@ -2547,6 +3085,7 @@ class WorkspaceManager:
                     f"Refusing cleanup for workspace {workspace_id}: unsupported run status {run['status']!r}"
                 )
 
+            cleaned_manifest = self._prepare_pre_cleanup_manifest(ws, ws_path)
             self.remove_workspace_checkout(ws)
             parent = ws_path.parent
             if parent.name == WORKSPACES_DIRNAME and parent.exists():
@@ -2555,7 +3094,10 @@ class WorkspaceManager:
                 except OSError:
                     pass
 
-            self.db.update_workspace(workspace_id, status="cleaned")
+            if cleaned_manifest is not None:
+                self.db.update_workspace(workspace_id, status="cleaned", snapshot_manifest=cleaned_manifest)
+            else:
+                self.db.update_workspace(workspace_id, status="cleaned")
             return {
                 "workspace_id": workspace_id,
                 "cleaned": True,
@@ -2973,6 +3515,7 @@ class WorkspaceManager:
                         f"Refusing GC cleanup for workspace {workspace_id}: {safety['reason']}"
                     )
 
+                cleaned_manifest = self._prepare_pre_cleanup_manifest(ws, ws_path)
                 self.remove_workspace_checkout(ws)
                 parent = ws_path.parent
                 if parent.name == WORKSPACES_DIRNAME and parent.exists():
@@ -2981,7 +3524,10 @@ class WorkspaceManager:
                     except OSError:
                         pass
 
-                self.db.update_workspace(workspace_id, status="cleaned")
+                if cleaned_manifest is not None:
+                    self.db.update_workspace(workspace_id, status="cleaned", snapshot_manifest=cleaned_manifest)
+                else:
+                    self.db.update_workspace(workspace_id, status="cleaned")
                 return {
                     "workspace_id": workspace_id,
                     "cleaned": True,
@@ -3162,7 +3708,28 @@ class WorkspaceManager:
                         parent.rmdir()
                     except OSError:
                         pass
-                self.db.update_workspace(workspace_id, status="cleaned")
+                try:
+                    discard_archive = _build_diff_archive(
+                        source="discarded_clean",
+                        mode=ws["mode"],
+                        base_commit=ws.get("base_commit"),
+                        merged_commit=None,
+                        merged_target_commit=None,
+                        commits_ahead=0,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to build discard diff archive for %s: %s", workspace_id, exc)
+                    discard_archive = _error_diff_archive(
+                        source="discarded_clean",
+                        mode=ws["mode"],
+                        capture_error=f"{type(exc).__name__}: {exc}",
+                        base_commit=ws.get("base_commit"),
+                        merged_commit=None,
+                        merged_target_commit=None,
+                        commits_ahead=0,
+                    )
+                discard_manifest = self._merge_manifest_with_diff_archive(ws, discard_archive)
+                self.db.update_workspace(workspace_id, status="cleaned", snapshot_manifest=discard_manifest)
                 self.db.insert_board_message(
                     ws["run_id"],
                     sender="orchestrator",

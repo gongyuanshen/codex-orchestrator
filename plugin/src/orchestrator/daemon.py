@@ -905,6 +905,424 @@ def _publish_gc_events(
     )
 
 
+def _parse_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str) and raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return []
+
+
+def _human_target(recipient: Any) -> str | None:
+    if isinstance(recipient, str):
+        clean = recipient.strip()
+        if clean and clean != "coordinator":
+            return clean
+    return None
+
+
+def _extract_reconciliation_detail(row: Any, *, lease_expired: bool) -> str:
+    if lease_expired:
+        return "转达租约已过期，待协调者核对"
+    result_text = str(row["result"] or "").strip()
+    if result_text:
+        return result_text
+    history = _parse_json_list(row["history_json"])
+    if history and isinstance(history[-1], dict):
+        last = history[-1]
+        for key in ("source_race", "group_uncertainty", "reason", "result"):
+            val = str(last.get(key) or "").strip()
+            if val:
+                return val
+    return "转达结果待核对"
+
+
+def _build_human_message_states(
+    database: Database,
+    run_id: str,
+    status_summary: dict[str, Any],
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build Web-only read-only state map keyed by str(seq) for human board messages."""
+    ts = float(now) if now is not None else time.time()
+    run_info = status_summary.get("run") or {}
+    run_status = str(run_info.get("status") or "active")
+
+    with database.read_connection() as conn:
+        human_rows = conn.execute(
+            """
+            SELECT seq, mentions_json, created_at
+            FROM board_messages
+            WHERE run_id = ? AND msg_type = 'human' AND sender = 'human'
+            ORDER BY seq ASC;
+            """,
+            (run_id,),
+        ).fetchall()
+        if not human_rows:
+            return {}
+        action_rows = conn.execute(
+            """
+            SELECT action_id, source_id, recipient, action_type, status,
+                   revision, lease_expires_at, outcome, result, history_json, updated_at
+            FROM native_actions
+            WHERE run_id = ? AND source_type = 'human'
+            ORDER BY updated_at ASC, revision ASC, rowid ASC;
+            """,
+            (run_id,),
+        ).fetchall()
+
+    actions_by_seq: dict[str, list[Any]] = {}
+    for row in action_rows:
+        actions_by_seq.setdefault(str(row["source_id"]), []).append(row)
+
+    native = status_summary.get("native_actions") or {}
+    next_actions_by_seq: dict[str, dict[str, Any]] = {}
+    for item in native.get("next_actions") or []:
+        if isinstance(item, dict) and item.get("source_type") == "human":
+            next_actions_by_seq[str(item.get("source_id"))] = item
+
+    clarifications_by_seq: dict[str, dict[str, Any]] = {}
+    for item in native.get("needs_clarification") or []:
+        if isinstance(item, dict) and item.get("source_type") == "human":
+            clarifications_by_seq[str(item.get("source_id"))] = item
+
+    workers_by_name = {
+        str(w["name"]): w
+        for w in (status_summary.get("workers") or [])
+        if isinstance(w, dict) and w.get("name")
+    }
+    pending_control_worker_ids = {
+        str(c["worker_id"])
+        for c in (status_summary.get("control_requests") or [])
+        if isinstance(c, dict) and c.get("status") == "pending" and c.get("worker_id")
+    }
+
+    def _entry(
+        state: str,
+        *,
+        target: str | None = None,
+        detail: str = "",
+        acked: bool = False,
+        error: str | None = None,
+        action_id: str | None = None,
+        action_status: str | None = None,
+        updated_at: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "state": state,
+            "target": target,
+            "detail": detail,
+            "acked": acked,
+            "error": error,
+            "action_id": action_id,
+            "action_status": action_status,
+            "updated_at": float(updated_at) if updated_at is not None else None,
+        }
+
+    states: dict[str, dict[str, Any]] = {}
+    for msg in human_rows:
+        sid = str(msg["seq"])
+        mentions = [str(m).strip() for m in _parse_json_list(msg["mentions_json"]) if str(m).strip()]
+        mention_target = _human_target(mentions[0]) if len(mentions) == 1 else None
+        actions = actions_by_seq.get(sid) or []
+
+        if actions:
+            confirmed = [r for r in actions if r["status"] == "confirmed"]
+            if confirmed:
+                row = confirmed[-1]
+                target = _human_target(row["recipient"]) or mention_target
+                res = str(row["result"] or "").strip()
+                detail = res or (f"已转达给 @{target}" if target else "已转达")
+                states[sid] = _entry(
+                    "delivered",
+                    target=target,
+                    detail=detail,
+                    action_id=row["action_id"],
+                    action_status=row["status"],
+                    updated_at=row["updated_at"],
+                )
+                continue
+
+            dismissed = [
+                r
+                for r in actions
+                if r["status"] == "cancelled" and r["action_type"] == "dismiss_clarification"
+            ]
+            if dismissed:
+                row = dismissed[-1]
+                target = _human_target(row["recipient"]) or mention_target
+                res = str(row["result"] or "").strip()
+                states[sid] = _entry(
+                    "handled",
+                    target=target,
+                    detail=res or "协调者已处理",
+                    action_id=row["action_id"],
+                    action_status=row["status"],
+                    updated_at=row["updated_at"],
+                )
+                continue
+
+            reconcile_rows = [
+                (r, r["status"] in ("claimed", "invoking"))
+                for r in actions
+                if r["status"] == "needs_reconciliation"
+                or (
+                    r["status"] in ("claimed", "invoking")
+                    and r["lease_expires_at"] is not None
+                    and float(r["lease_expires_at"]) <= ts
+                )
+            ]
+            if reconcile_rows:
+                row, lease_expired = reconcile_rows[-1]
+                target = _human_target(row["recipient"]) or mention_target
+                states[sid] = _entry(
+                    "needs_reconciliation",
+                    target=target,
+                    detail=_extract_reconciliation_detail(row, lease_expired=lease_expired),
+                    action_id=row["action_id"],
+                    action_status=row["status"],
+                    updated_at=row["updated_at"],
+                )
+                continue
+
+            active_rows = [r for r in actions if r["status"] in ("claimed", "invoking")]
+            if active_rows:
+                row = active_rows[-1]
+                target = _human_target(row["recipient"]) or mention_target
+                if row["status"] == "invoking":
+                    detail = f"正在调用原生通道转达给 @{target}" if target else "正在调用原生通道转达"
+                else:
+                    detail = f"协调者已领取，准备转达给 @{target}" if target else "协调者已领取，准备转达"
+                states[sid] = _entry(
+                    "in_flight",
+                    target=target,
+                    detail=detail,
+                    action_id=row["action_id"],
+                    action_status=row["status"],
+                    updated_at=row["updated_at"],
+                )
+                continue
+
+            other_cancelled = [r for r in actions if r["status"] == "cancelled"]
+            if other_cancelled:
+                row = other_cancelled[-1]
+                target = _human_target(row["recipient"]) or mention_target
+                res = str(row["result"] or "").strip()
+                states[sid] = _entry(
+                    "handled",
+                    target=target,
+                    detail=res or "协调者已取消转达",
+                    action_id=row["action_id"],
+                    action_status=row["status"],
+                    updated_at=row["updated_at"],
+                )
+                continue
+
+            latest = actions[-1]
+            if latest["status"] == "failed":
+                target = _human_target(latest["recipient"]) or mention_target
+                history = _parse_json_list(latest["history_json"])
+                last_hist = history[-1] if history and isinstance(history[-1], dict) else None
+                acked = bool(last_hist is not None and last_hist.get("operation") == "ack_failure")
+                ack_reason = str(last_hist.get("reason") or "").strip() if acked and last_hist else ""
+                raw_err = str(latest["result"] or "").strip()
+                if acked:
+                    if raw_err and ack_reason:
+                        detail = f"{raw_err}（已确认：{ack_reason}）"
+                    else:
+                        detail = ack_reason or raw_err or "转达失败（已确认）"
+                else:
+                    detail = raw_err or f"转达失败（{latest['outcome'] or 'failed'}）"
+                states[sid] = _entry(
+                    "failed",
+                    target=target,
+                    detail=detail,
+                    acked=acked,
+                    error=raw_err or None,
+                    action_id=latest["action_id"],
+                    action_status=latest["status"],
+                    updated_at=latest["updated_at"],
+                )
+                continue
+
+        if run_status != "active":
+            states[sid] = _entry(
+                "unhandled_ended",
+                target=mention_target,
+                detail="任务结束前未处理",
+            )
+            continue
+
+        if sid in next_actions_by_seq:
+            item = next_actions_by_seq[sid]
+            target = _human_target(item.get("recipient")) or mention_target
+            states[sid] = _entry(
+                "pending_relay",
+                target=target,
+                detail=f"等待协调者转达给 @{target}" if target else "等待协调者转达",
+            )
+            continue
+
+        if sid in clarifications_by_seq:
+            item = clarifications_by_seq[sid]
+            target = _human_target(item.get("recipient")) or mention_target
+            reason = str(item.get("reason") or "").strip()
+            states[sid] = _entry(
+                "pending_coordinator",
+                target=target,
+                detail=reason or "等待协调者处理",
+            )
+            continue
+
+        # Fallback when native_actions projection hit its limit=50 cap.
+        if mention_target is not None:
+            worker = workers_by_name.get(mention_target)
+            if (
+                worker is not None
+                and worker.get("agent_id")
+                and worker.get("status") not in {"stopped", "killed"}
+                and str(worker.get("id") or "") not in pending_control_worker_ids
+            ):
+                states[sid] = _entry(
+                    "pending_relay",
+                    target=mention_target,
+                    detail=f"等待协调者转达给 @{mention_target}",
+                )
+                continue
+            states[sid] = _entry(
+                "pending_coordinator",
+                target=mention_target,
+                detail="收件人当前不可直接转达，等待协调者处理",
+            )
+            continue
+
+        states[sid] = _entry(
+            "pending_coordinator",
+            target=None,
+            detail="Recipient is ambiguous",
+        )
+
+    return states
+
+
+def _build_archived_workspace_diff(ws: dict[str, Any]) -> dict[str, Any]:
+    """Build a live-compatible workspace diff response from snapshot_manifest['diff_archive']."""
+    workspace_id = ws["id"]
+    ws_status = ws.get("status") or "cleaned"
+    manifest = ws.get("snapshot_manifest")
+    archive = manifest.get("diff_archive") if isinstance(manifest, dict) else None
+
+    if not isinstance(archive, dict) or not archive:
+        return {
+            "workspace_id": workspace_id,
+            "mode": ws["mode"],
+            "status": ws_status,
+            "branch_name": ws.get("branch_name"),
+            "base_commit": ws.get("base_commit"),
+            "merged_commit": ws.get("merged_commit"),
+            "merged_target_commit": ws.get("merged_target_commit"),
+            "files": [],
+            "file_statuses": [],
+            "status_files": [],
+            "diff": "",
+            "commits_ahead": 0,
+            "added_lines": 0,
+            "deleted_lines": 0,
+            "total_files": 0,
+            "truncated": False,
+            "file_statuses_truncated": False,
+            "diff_bytes": 0,
+            "dirty": False,
+            "unmerged_count": 0,
+            "archived": False,
+            "archive_missing": True,
+            "summary": "Workspace cleaned" if ws_status == "cleaned" else "Workspace directory missing",
+        }
+
+    raw_file_statuses = archive.get("file_statuses")
+    file_statuses: list[dict[str, str]] = []
+    if isinstance(raw_file_statuses, list):
+        for item in raw_file_statuses:
+            if isinstance(item, dict) and item.get("path"):
+                file_statuses.append({
+                    "path": str(item["path"]),
+                    "status": str(item.get("status") or "M"),
+                })
+    files = [item["path"] for item in file_statuses]
+    diff_text = archive.get("diff") if isinstance(archive.get("diff"), str) else ""
+    commits_ahead = int(archive.get("commits_ahead") or 0)
+    added_lines = int(archive.get("added_lines") or 0)
+    deleted_lines = int(archive.get("deleted_lines") or 0)
+    raw_total = archive.get("total_files")
+    total_files = (
+        int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else len(files)
+    )
+    truncated = bool(archive.get("truncated", False))
+    file_statuses_truncated = bool(archive.get("file_statuses_truncated", False))
+    raw_diff_bytes = archive.get("diff_bytes")
+    diff_bytes = (
+        int(raw_diff_bytes)
+        if isinstance(raw_diff_bytes, int) and not isinstance(raw_diff_bytes, bool)
+        else len(diff_text.encode("utf-8"))
+    )
+    archive_source = archive.get("source")
+    captured_at = archive.get("captured_at")
+    mode = archive.get("mode") or ws["mode"]
+    base_commit = (
+        archive.get("base_commit") if archive.get("base_commit") is not None else ws.get("base_commit")
+    )
+    merged_commit = (
+        archive.get("merged_commit") if archive.get("merged_commit") is not None else ws.get("merged_commit")
+    )
+    merged_target_commit = (
+        archive.get("merged_target_commit")
+        if archive.get("merged_target_commit") is not None
+        else ws.get("merged_target_commit")
+    )
+    if archive_source == "discarded_clean":
+        summary = "Workspace discarded (clean)"
+    else:
+        summary = f"Archived diff ({total_files} file(s), +{added_lines}/-{deleted_lines})"
+
+    payload: dict[str, Any] = {
+        "workspace_id": workspace_id,
+        "mode": mode,
+        "status": ws_status,
+        "branch_name": ws.get("branch_name"),
+        "base_commit": base_commit,
+        "merged_commit": merged_commit,
+        "merged_target_commit": merged_target_commit,
+        "files": files,
+        "file_statuses": file_statuses,
+        "status_files": file_statuses,
+        "diff": diff_text,
+        "commits_ahead": commits_ahead,
+        "added_lines": added_lines,
+        "deleted_lines": deleted_lines,
+        "total_files": total_files,
+        "truncated": truncated,
+        "file_statuses_truncated": file_statuses_truncated,
+        "diff_bytes": diff_bytes,
+        "dirty": False,
+        "unmerged_count": 0,
+        "archived": True,
+        "archive_missing": False,
+        "archive_source": archive_source,
+        "source": archive_source,
+        "captured_at": captured_at,
+        "summary": summary,
+    }
+    if archive.get("capture_error") is not None:
+        payload["capture_error"] = str(archive["capture_error"])
+    return payload
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -1742,6 +2160,8 @@ def create_app(
             if default_ch not in channels:
                 channels.append(default_ch)
 
+        human_message_states = _build_human_message_states(database, run_id, status_summary)
+
         return {
             "run": dashboard_run,
             "session_turns": database.list_run_session_turns(run),
@@ -1761,6 +2181,7 @@ def create_app(
             "workflow": status_summary["workflow"],
             "inbox": status_summary["inbox"],
             "native_actions": status_summary["native_actions"],
+            "human_message_states": human_message_states,
             "resume_context": status_summary["resume_context"],
             "plan_readiness": status_summary["plan_readiness"],
             "progress_status": status_summary["progress_status"],
@@ -1944,29 +2365,22 @@ def create_app(
             ws = await asyncio.to_thread(database.get_workspace, workspace_id)
             if ws is None:
                 raise NotFoundError(f"Workspace not found: {workspace_id}")
-            if ws["status"] == "cleaned" and not Path(ws["path"]).exists():
-                return JSONResponse(
-                    {
-                        "workspace_id": workspace_id,
-                        "mode": ws["mode"],
-                        "status": "cleaned",
-                        "branch_name": ws["branch_name"],
-                        "base_commit": ws["base_commit"],
-                        "files": [],
-                        "file_statuses": [],
-                        "status_files": [],
-                        "diff": "",
-                        "commits_ahead": 0,
-                        "dirty": False,
-                        "unmerged_count": 0,
-                        "summary": "Workspace cleaned",
-                    }
-                )
+            ws_path = Path(ws["path"]) if ws.get("path") else None
+            dir_exists = bool(ws_path is not None and ws_path.exists())
+            if ws["status"] == "cleaned" or (ws["status"] == "merged" and not dir_exists):
+                return JSONResponse(_build_archived_workspace_diff(ws))
             diff_data = await asyncio.to_thread(workspace_mgr.workspace_diff, workspace_id)
+            file_statuses = diff_data.get("file_statuses", [])
+            files = diff_data.get("files") or []
             enriched = {
+                "status": ws["status"],
+                "merged_commit": ws.get("merged_commit"),
+                "merged_target_commit": ws.get("merged_target_commit"),
                 **diff_data,
-                "status_files": diff_data.get("file_statuses", []),
-                "unmerged_count": len(diff_data.get("files") or []),
+                "status_files": file_statuses,
+                "unmerged_count": len(files),
+                "archived": False,
+                "archive_missing": False,
             }
             return JSONResponse(enriched)
         except Exception as exc:
